@@ -1,146 +1,92 @@
 # Crab
 
-Crab is a program that plays Scrabble and analyses it. Play a game against it, ask it
+Crab is an engine that plays Scrabble, really well. Play a game against it, ask it
 for the best move in a position, or let it go through one of your games and show what each
 mistake cost.
 
-It is one program for Windows, macOS and Linux, and it needs nothing else. It fetches its
-word list by itself.
+Its architecture is split up, and it can run with and without the neural net.
+It improves on the speed and accuracy of rack inference beyond Bayesian belief by introducing
+RackNet, a net to best estimate rack content which improves with the model's own search.
 
-## Start
-
-**1. Download** the zip for your computer and unzip it.
-
-| Your computer | Download |
-| --- | --- |
-| Windows | [windows-x86_64-v3.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-windows-x86_64-v3.zip) |
-| Mac with an Apple chip (M1 or later) | [osx-arm64.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-osx-arm64.zip) |
-| Linux | [linux-x86_64-v3.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-linux-x86_64-v3.zip) |
-
-These Windows and Linux files need a PC from about 2015 or later. There are [other
-files](#other-downloads) for older PCs, for Arm and for NVIDIA graphics cards.
-
-**2. Start it.**
-
-- **Windows:** open the unzipped folder and double-click `crab.exe`. If Windows says that it
-  protected your PC, choose **More info**, then **Run anyway**. Windows says that about
-  programs without a paid certificate, and Crab has none.
-- **Mac:** double-click `crab`. If macOS refuses to open it, go to **System Settings >
-  Privacy & Security**, choose **Open Anyway**, and double-click `crab` again.
-- **Linux:** open a terminal in the folder and type `./crab`.
-
-A window with text opens, and Crab waits at `crab>` for you to type. The first start
-needs the internet once, to fetch the word list NWL23 (8.6 MB). After that Crab works offline.
-
-**3. Type `new` and press Enter.** That starts a game. `help` shows what else there is, and
-`quit` leaves.
-
-## Play a game
-
-`new` deals the tiles, and either you or Crab begins. To play a word, type its first square and
-the word:
-
-```text
-crab> 8H WORD
-```
-
-`8H WORD` goes across from row 8, column H. `H8 WORD` goes down from the same square. `ex ABC`
-exchanges those tiles, and `pass` passes. Crab answers with its own move and shows the board.
-`hint` shows what Crab would do with your tiles:
-
-```text
-    You: E E O R R T U
-crab> hint
-Crab looks at these tiles for 3 seconds.
-  1  H2 REROUTE           66  keeps nothing wins 70%
-  2  H4 REROUTE           66  keeps nothing wins 70%
-  3  8D REROUTE           66  keeps nothing wins 70%
-commit 1 plays the first of them.
-```
-
-`undo` takes a move back, and `save my-game.gcg` keeps the game. `new clock 25m` plays with a
-tournament clock. `new hand Ann Bob` follows a game between two people, with you typing the moves
-of both.
-
-## Analyse a position
-
-Load a game and go to a turn, then let Crab study it:
-
-```text
-crab> load my-game.gcg
-crab> goto 5
-crab> sim 10s
-```
-
-Without a time, `sim` goes on until you type `stop`. It lists the best moves with their chance to
-win (`win%`), the margin they lead to (`spread`), and the error of each. With an empty bag it finds
-the best move for certain, if there is time enough.
-
-For a position without a game, type `new hand`, enter the moves and the tiles, or paste a CGP, the
-one-line format of other Scrabble programs, after `cgp`.
-
-## Review a game
-
-With a game loaded, type `review`. Crab goes through every turn and shows better moves and what
-yours cost. This takes about two minutes. At the end you get a summary:
-
-```text
-turn 5  Ann  EEFIISU  40-68, 68 in the bag
-  played 10F FEUS 26
-  win 33.6%, spread -52.9; it costs 5.2% and 10.1 points: a medium mistake
-  1. 2I IF                  30  EEISU     38.8%   -42.7
-  2. 2I EF                  30  EIISU     36.2%   -48.0
-  3. 7F FIREE                9  EISU      36.0%   -48.7
-```
-
-Crab reads GCG files, which Woogles, Macondo, Quackle and cross-tables.com write. It also loads a
-Woogles game by its address: `load https://woogles.io/game/...`.
-
-## Word lists
-
-Crab contains no NWL and no CSW word list. Those lists have owners: NWL belongs to NASPA, and
-CSW to Collins. When Crab needs one, your own computer fetches it from woogles.io, where
-Woogles publishes these files, and keeps it. Crab's license does not cover them.
-
-NWL23 is the default. Type `lexicon CSW24` for another list. Crab also knows CSW21, CSW19, NWL20
-and NWL18. It knows NWL23 best, so take its win percentages with other lists as rough.
-[More about word lists](docs/cli.md#word-lists)
-
-## From a terminal
-
-Everything also works as one line in a terminal. Open one in Crab's folder (on Windows:
-click in the address bar of the folder, type `cmd` and press Enter):
-
-```sh
-crab play
-crab review my-game.gcg
-crab sim my-game.gcg --turn 5 --movetime 10s
-crab check QI ZA
-crab anagram "AEINST?"
-```
-
-In PowerShell type `.\crab` in place of `crab`, and on Mac and Linux `./crab`. `crab help`
-lists all commands, and [docs/cli.md](docs/cli.md) explains each with an example.
-
-## The GPU engine
-
-Crab has two engines. The normal one, `crab-deep-v2`, runs on every computer. The other,
-`crab-deep-hybrid`, adds a neural network and needs an NVIDIA graphics card with driver 560 or
-newer.
-
-1. Download the zip that ends in `-cuda` from [the list below](#other-downloads).
-2. Run `crab setup gpu`. It shows NVIDIA's terms, asks, and fetches the NVIDIA libraries that
-   the engine needs (942 MB).
-3. Start Crab with `crab --engine hybrid`, or type `engine hybrid` in the console.
-
-`crab doctor` says what is missing if it does not work. Without a usable card Crab says so and
-plays with its normal engine.
+v0.1 was created as a steered autoresearch project with implementations and orchestration by
+Astra 6.3, Gemini 4 Neon, Fable 5.2, and Opus 5.6. Additionally, it was trained on a single
+RTX 3070 Ti for ~3 weeks of experimentation, though most gains were exhausted after a few hours.
 
 ## Use Crab from other programs
 
-Programs can start Crab and talk to it, over the engine protocol SIU 0.3 or in JSON lines, and there
-is a Python client. [Macondo](https://github.com/domino14/macondo), for example, can use Crab as its
-engine. [docs/integrations.md](docs/integrations.md) shows how.
+Programs can start Crab and talk to it over the engine protocol SIU 0.3 or in JSON lines, and
+there is a Python client. [Macondo](https://github.com/domino14/macondo), for example, can use
+Crab as a drop-in engine in its shell, desktop app, and bot server.
+
+### 1. Download
+
+Download the zip for your computer and unzip it. Keep the executable named `crab` or `crab.exe`
+— under that name, Crab automatically speaks SIU or JSON when started by another program. (If
+Windows SmartScreen or macOS Gatekeeper blocks the unsigned binary on first run, allow it once.)
+
+| Your computer | Download |
+| --- | --- |
+| Windows (PC from ~2015+) | [windows-x86_64-v3.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-windows-x86_64-v3.zip) |
+| Mac (Apple silicon, M1 or later) | [osx-arm64.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-osx-arm64.zip) |
+| Linux (PC from ~2015+) | [linux-x86_64-v3.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-linux-x86_64-v3.zip) |
+
+Need older PCs, Linux Arm, or an NVIDIA GPU build? See [Other downloads](#other-downloads).
+
+### 2. Slot into Macondo 1.0
+
+Point Macondo's `zig-engine` setting at the unzipped Crab binary and restart Macondo:
+
+```text
+# Windows (in Macondo's shell — keep the single quotes)
+setconfig zig-engine 'C:\path\to\crab.exe'
+
+# Linux and macOS
+setconfig zig-engine /path/to/crab
+```
+
+You can also set `MACONDO_ZIG_ENGINE` to the same path (without quotes). Macondo's desktop app
+then shows `Crab` in its engine panel and shares its own word lists with Crab. To switch back:
+`setconfig zig-engine ""`.
+
+### Other protocols & Python
+
+- **SIU 0.3:** start `crab siu` (or `crab` with no arguments).
+- **JSON lines:** start `crab json`.
+- **Python client:** [`tools/crabclient/crab_client.py`](tools/crabclient/crab_client.py) (Python
+  3.9+, standard library only).
+- **Formats:** reads GCG game files (Woogles, Macondo, Quackle, cross-tables.com) and CGP
+  positions, and shares `.kwg` / `.klv2` word lists with Macondo and MAGPIE.
+
+[docs/integrations.md](docs/integrations.md) has the full integration guide: Macondo set-up, the
+GPU engine wrapper, self-hosted Woogles (`liwords`) bots, MAGPIE interoperability, and a Python
+quickstart.
+
+## GPU engine (optional)
+
+Crab has two engines: the default CPU engine (`crab-deep-v2`) runs everywhere, and the GPU engine
+(`crab-deep-hybrid`) adds CrabNet on an NVIDIA GPU (driver 560 or newer).
+
+1. Download the `-cuda` zip from [Other downloads](#other-downloads).
+2. Run `crab setup gpu` once to accept NVIDIA's terms and fetch the CUDA runtime libraries (942 MB).
+3. Start with `crab --engine hybrid` — or in Macondo, point `zig-engine` at a one-line wrapper
+   running `crab siu --engine hybrid` ([instructions](docs/integrations.md#use-the-gpu-engine-in-macondo)).
+
+Run `crab doctor` if something is missing; without a usable GPU, Crab falls back to the CPU engine.
+
+## Word lists
+
+Crab contains no NWL and no CSW word list — NWL belongs to NASPA and CSW to Collins, and Crab's
+license does not cover them. When Crab needs a list (and Macondo does not supply one), your
+computer fetches it once from woogles.io and works offline after that.
+
+NWL23 is the default. Pass `--lexicon CSW24` (or `lexicon CSW24` in the console) for another list;
+Crab also knows CSW21, CSW19, NWL20, and NWL18. Both networks and the win formulas were fitted on
+NWL23, so take win percentages on other lists as rough. [More about word lists](docs/cli.md#word-lists)
+
+## Standalone use
+
+Run `crab` on its own to play, analyse positions, or review GCG and Woogles games from the
+interactive console or CLI. Type `crab help` or see [docs/cli.md](docs/cli.md).
 
 ## Results
 
@@ -163,9 +109,8 @@ Other programs were also using this computer during part of the match, and at ti
 <!-- match-results:end -->
 
 In fast games against the Crab that played this match, the normal engine of 0.1.1 scored 87.6%
-(standard error 1.5) at 1 second a side, and 62.0% (2.3) at 5 seconds, over 240 deals each. We
-have no result for longer games. [docs/benchmarks.md](docs/benchmarks.md) has all results, the settings
-and the commands to play such games yourself.
+(standard error 1.5) at 1 second a side, and 62.0% (2.3) at 5 seconds, over 240 deals each.
+[docs/benchmarks.md](docs/benchmarks.md) has all results, settings, and commands.
 
 ## Other downloads
 
@@ -174,16 +119,15 @@ and the commands to play such games yourself.
 | Windows, any 64-bit PC | [windows-x86_64.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-windows-x86_64.zip) |
 | Windows with an NVIDIA card | [windows-x86_64-cuda.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-windows-x86_64-cuda.zip) |
 | Linux, any 64-bit PC | [linux-x86_64.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-linux-x86_64.zip) |
-| Linux with an NVIDIA card: Ubuntu 22.04, Debian 12 or newer | [linux-x86_64-cuda.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-linux-x86_64-cuda.zip) |
+| Linux with an NVIDIA card (Ubuntu 22.04, Debian 12 or newer) | [linux-x86_64-cuda.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-linux-x86_64-cuda.zip) |
 | Linux on 64-bit Arm | [linux-aarch64.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-linux-aarch64.zip) |
 
-There is no zip for a Mac with an Intel chip: build Crab from source. The [release
-page](https://github.com/Tomodovodoo/Crab/releases/tag/v0.1.1) has `SHA256SUMS`, the checksum of
-each zip.
+Intel Macs: build from source. Checksums (`SHA256SUMS`) are on the
+[release page](https://github.com/Tomodovodoo/Crab/releases/tag/v0.1.1).
 
 ### Build from source
 
-You need Rust 1.98 or later.
+Requires Rust 1.98 or later (`--features spatial` adds the GPU engine without needing the CUDA toolkit):
 
 ```sh
 git clone https://github.com/Tomodovodoo/Crab
@@ -191,32 +135,25 @@ cd Crab
 cargo build --release --locked --manifest-path crab_arena/Cargo.toml --bin crab-arena
 ```
 
-Rename `crab_arena/target/release/crab-arena` to `crab`. `--features spatial` adds the
-GPU engine, and does not need the CUDA toolkit.
+Rename `crab_arena/target/release/crab-arena` to `crab`.
 
-## More
+## Docs
 
-- [docs/cli.md](docs/cli.md): the console, every command and every setting
-- [docs/integrations.md](docs/integrations.md): Crab inside other programs, and the Python client
-- [docs/api](docs/api/README.md): the protocols and file formats in full
-- [docs/benchmarks.md](docs/benchmarks.md): results and speed
-- [docs/architecture.md](docs/architecture.md): how Crab chooses a move, and [where it is
-  weak](docs/architecture.md#known-limits)
-- [docs/training.md](docs/training.md): how the networks were trained, and why you cannot yet
-  retrain them from this repository alone
-- [CHANGELOG.md](CHANGELOG.md): what changed in each version
+- [docs/integrations.md](docs/integrations.md): Macondo, SIU 0.3, JSON lines, and the Python client
+- [docs/cli.md](docs/cli.md): console, CLI commands, and settings
+- [docs/api](docs/api/README.md): protocol and file-format specs
+- [docs/benchmarks.md](docs/benchmarks.md): match results and speed
+- [docs/architecture.md](docs/architecture.md): how Crab searches and [known limits](docs/architecture.md#known-limits)
+- [docs/training.md](docs/training.md): how CrabNet and RackNet were trained
+- [CHANGELOG.md](CHANGELOG.md): release history
 
-## License
+## License & Acknowledgements
 
-Crab is available under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), whichever you
-prefer. Unless you say otherwise, anything you contribute to Crab is licensed the same way.
-Each zip lists the licenses of the Rust libraries it contains in `THIRD-PARTY-NOTICES.txt`.
-The word lists have [their own terms](#word-lists).
-
-## Acknowledgements
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) (each zip includes
+`THIRD-PARTY-NOTICES.txt`; word lists have [their own terms](#word-lists)).
 
 The word graph and leave table formats come from Andy Kurnia's
 [wolges](https://github.com/andy-k/wolges). The engine protocol follows César Del Solar's
 [Macondo](https://github.com/domino14/macondo). Macondo and
 [MAGPIE](https://github.com/jvc56/MAGPIE), by Josh Castellano and contributors, were Crab's
-opponents throughout its development.
+opponents throughout development.
