@@ -1,4 +1,5 @@
 pub mod weights;
+pub mod lexica;
 pub mod arena_record;
 #[cfg(feature = "spatial")]
 pub mod spatial_leaf_archive;

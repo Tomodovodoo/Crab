@@ -194,7 +194,8 @@ fn shuffled_bag(counts: Rack, seed: &mut u64) -> Vec<u8> {
 
 /// The referee's physical bag on its own: the deal, the draws and the exchange
 /// returns of a game from `seed`, in the same order. For offline replay of
-/// recorded games. No player receives it.
+/// recorded games, and the bag of a game in the console. No player receives it.
+#[derive(Clone, Debug)]
 pub struct BagReplay {
     bag: Vec<u8>,
     rng: u64,

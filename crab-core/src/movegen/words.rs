@@ -13,7 +13,7 @@
 use super::{
     ACCEPT, ARC, Action, Cell, END, Kwg, Prepared, VALUE,
     best::{Best, Subsets},
-    premium, value,
+    premium, tiles_left, value,
 };
 use crate::Rack;
 use std::sync::{Arc, Weak};
@@ -322,6 +322,8 @@ struct Search<'a, 'k, W> {
     blocks: &'a [HandBlock],
     /// Blocks for t placed tiles occupy offsets[t]..offsets[t + 1].
     offsets: [usize; 9],
+    /// Points for placing t tiles, on top of score plus leave.
+    placed: [f32; 8],
     best: W,
 }
 
@@ -378,7 +380,7 @@ impl<W: Winners> Search<'_, '_, W> {
             }
             let score = sum * w.word + cross + if n == 7 { 50 } else { 0 };
             self.best
-                .offer(Action::Place(slots), score, score as f32 + leave);
+                .offer(Action::Place(slots), score, score as f32 + self.placed[n] + leave);
         };
         const NONE: u8 = u8::MAX;
         match (wild[0] != 0, wild[1] != 0) {
@@ -444,7 +446,7 @@ impl<W: Winners> Search<'_, '_, W> {
 
     fn window(&mut self, w: &Window) {
         let t = usize::from(w.tiles);
-        let base = (w.existing * w.word + w.fixed + if t == 7 { 50 } else { 0 }) as f32;
+        let base = (w.existing * w.word + w.fixed + if t == 7 { 50 } else { 0 }) as f32 + self.placed[t];
         for idx in self.offsets[t]..self.offsets[t + 1] {
             let block = &self.blocks[idx];
             let mut bits = block.mask(w, base, self.best.threshold());
@@ -472,7 +474,8 @@ impl<W: Winners> Search<'_, '_, W> {
     }
 }
 
-/// The best action, equal to `best::best` on every input.
+/// The best action by static equity, with the value of the tiles it plays and
+/// leaves in the bag. Equal to `best::exhaustive` on every input.
 pub fn best(
     prepared: &Prepared<'_>,
     map: &WordMap,
@@ -482,33 +485,34 @@ pub fn best(
 ) -> Best {
     let subsets = Subsets::new(rack, term);
     let winner = subsets.nonplacement(bag);
-    search(prepared, map, &subsets, winner)
+    search(prepared, map, &subsets, tiles_left::by_played(bag), winner)
 }
 
-/// Best score plus KLV equity, sharing sorted leave prefixes between subsets.
+/// `best` with KLV leaves, sharing sorted leave prefixes between subsets.
 pub fn best_klv(prepared: &Prepared<'_>, rack: &Rack, bag: usize, klv: &crate::klv::Klv) -> Best {
     let subsets = Subsets::with_table(rack, |tiles| klv.subset_values(tiles));
     search(
         prepared,
         prepared.kwg.word_map(),
         &subsets,
+        tiles_left::by_played(bag),
         subsets.nonplacement(bag),
     )
 }
 
 /// Exact highest equity under a nonnegative placement penalty, with the same
-/// constant penalty for all nonplacements. Unadjusted score-plus-leave bounds
-/// still upper-bound every placement that has yet to reach the readout.
+/// constant penalty for all nonplacements. Unpenalized bounds still
+/// upper-bound every placement that has yet to reach the readout.
 pub fn best_penalized_klv(
     prepared: &Prepared<'_>, rack: &Rack, bag: usize, klv: &crate::klv::Klv,
     nonplacement_penalty: f32, placement_penalty: impl Fn(Action) -> f32,
 ) -> Best {
     let subsets = Subsets::with_table(rack, |tiles| klv.subset_values(tiles));
-    penalized(prepared, &subsets, subsets.nonplacement(bag), nonplacement_penalty, placement_penalty)
+    penalized(prepared, &subsets, bag, subsets.nonplacement(bag), nonplacement_penalty, placement_penalty)
 }
 
 fn penalized(
-    prepared: &Prepared<'_>, subsets: &Subsets, mut winner: Best,
+    prepared: &Prepared<'_>, subsets: &Subsets, bag: usize, mut winner: Best,
     nonplacement_penalty: f32, placement_penalty: impl Fn(Action) -> f32,
 ) -> Best {
     struct Penalized<F> { winner: Best, penalty: F }
@@ -524,7 +528,7 @@ fn penalized(
     }
     assert!(nonplacement_penalty.is_finite() && nonplacement_penalty >= 0.);
     winner.equity -= nonplacement_penalty;
-    search(prepared, prepared.kwg.word_map(), subsets,
+    search(prepared, prepared.kwg.word_map(), subsets, tiles_left::by_played(bag),
         Penalized { winner, penalty: placement_penalty }).winner
 }
 
@@ -582,8 +586,9 @@ pub(crate) struct CommonReplies {
     /// Built on the first search and kept for the rack's later replies.
     hands: Option<RackHands>,
     exchange_or_pass: Best,
-    // The exact winner, lanes needed by that winner, and lanes changed from root.
-    previous: Vec<(Best, u32, u32)>,
+    // The exact winner, lanes needed by that winner, lanes changed from root,
+    // and the class of the bag it was found at.
+    previous: Vec<(Best, u32, u32, usize)>,
 }
 
 impl CommonReplies {
@@ -591,7 +596,7 @@ impl CommonReplies {
     /// leave table is independent of the plane and survives that change.
     pub(crate) fn best_mapped(&self, prepared: &Prepared<'_>, bag: usize, plane: &SquareCredits) -> Best {
         let winner = if bag >= 7 { self.exchange_or_pass } else { self.subsets.pass() };
-        penalized(prepared, &self.subsets, winner, plane.penalty(Action::Pass), |a| plane.penalty(a))
+        penalized(prepared, &self.subsets, bag, winner, plane.penalty(Action::Pass), |a| plane.penalty(a))
     }
 
     pub(crate) fn new(rack: &Rack, klv: &crate::klv::Klv) -> Self {
@@ -612,9 +617,11 @@ impl CommonReplies {
             self.subsets.pass()
         };
         let mut lanes = crate::lanes::LaneSet::ALL.0;
-        for &(old, required, changed) in &self.previous {
+        let class = tiles_left::class(bag);
+        for &(old, required, changed, at) in &self.previous {
             let different = changed | dirty;
-            if required & different != 0 || matches!(old.action, Action::Exchange(_) if bag < 7) {
+            // A bag of another class values the same placements differently.
+            if at != class || required & different != 0 {
                 continue;
             }
             // The old winner remains legal with the same score. Every placement
@@ -629,7 +636,7 @@ impl CommonReplies {
             if hands.runs != Arc::as_ptr(&map.runs) as usize {
                 hands.fill(map, &self.subsets);
             }
-            winner = search_lanes_with(prepared, map, &self.subsets, hands, winner, lanes);
+            winner = search_lanes_with(prepared, map, &self.subsets, hands, tiles_left::by_played(bag), winner, lanes);
         }
         let required = match winner.action {
             Action::Place(slots) => {
@@ -646,7 +653,7 @@ impl CommonReplies {
             }
             _ => 0,
         };
-        self.previous.push((winner, required, dirty));
+        self.previous.push((winner, required, dirty, class));
         winner
     }
 }
@@ -681,6 +688,7 @@ pub fn best_out(prepared: &Prepared<'_>, map: &WordMap, rack: &Rack) -> Option<(
         hands: &[],
         blocks: &[],
         offsets: [0; 9],
+        placed: [0.; 8],
         best: Best {
             action: Action::Pass,
             score: 0,
@@ -732,11 +740,11 @@ pub fn top_k(
         rows: vec![subsets.pass()],
     };
     subsets.exchanges(bag, |action, equity| ranked.offer(action, 0, equity));
-    search(prepared, map, &subsets, ranked).rows
+    search(prepared, map, &subsets, tiles_left::by_played(bag), ranked).rows
 }
 
-fn search<W: Winners>(prepared: &Prepared<'_>, map: &WordMap, subsets: &Subsets, best: W) -> W {
-    search_lanes(prepared, map, subsets, best, crate::lanes::LaneSet::ALL.0)
+fn search<W: Winners>(prepared: &Prepared<'_>, map: &WordMap, subsets: &Subsets, placed: [f32; 8], best: W) -> W {
+    search_lanes(prepared, map, subsets, placed, best, crate::lanes::LaneSet::ALL.0)
 }
 
 /// The rack's distinct sub-multisets with their leaves, dictionary masks and
@@ -858,6 +866,7 @@ fn search_lanes<W: Winners>(
     prepared: &Prepared<'_>,
     map: &WordMap,
     subsets: &Subsets,
+    placed: [f32; 8],
     best: W,
     lane_mask: u32,
 ) -> W {
@@ -868,7 +877,7 @@ fn search_lanes<W: Winners>(
         scratch.select_map(map);
         let Scratch { lanes, rack, order, .. } = scratch;
         rack.fill(map, subsets);
-        scan(prepared, map, subsets, rack, lanes, order, best, lane_mask)
+        scan(prepared, map, subsets, rack, lanes, order, placed, best, lane_mask)
     })
 }
 
@@ -878,6 +887,7 @@ fn search_lanes_with<W: Winners>(
     map: &WordMap,
     subsets: &Subsets,
     rack: &RackHands,
+    placed: [f32; 8],
     best: W,
     lane_mask: u32,
 ) -> W {
@@ -888,7 +898,7 @@ fn search_lanes_with<W: Winners>(
     SCRATCH.with_borrow_mut(|scratch| {
         scratch.select_map(map);
         let Scratch { lanes, order, .. } = scratch;
-        scan(prepared, map, subsets, rack, lanes, order, best, lane_mask)
+        scan(prepared, map, subsets, rack, lanes, order, placed, best, lane_mask)
     })
 }
 
@@ -900,6 +910,7 @@ fn scan<W: Winners>(
     rack: &RackHands,
     lanes: &mut [LaneCache; 30],
     order: &mut Vec<(f32, u16, u16)>,
+    placed: [f32; 8],
     best: W,
     lane_mask: u32,
 ) -> W {
@@ -913,6 +924,7 @@ fn scan<W: Winners>(
         hands,
         blocks,
         offsets: *offsets,
+        placed,
         best,
     };
     // Cache the dictionary screen by board letter product and tile count.
@@ -962,7 +974,7 @@ fn scan<W: Winners>(
             } else {
                 subsets.kept_best[t]
             };
-            let bound = score as f32 + leave;
+            let bound = score as f32 + placed[t] + leave;
             if bound < search.best.threshold() {
                 continue;
             }

@@ -9,7 +9,9 @@ NWL23 word graph and leaves, first match wins:
 2. $CRAB_DATA, a data folder;
 3. kwg/klv or data in <cache>/pipeline.toml, a machine-local file;
 4. Macondo 1.0's and MAGPIE's default data folders, as the CLI finds them;
-5. <cache>/NWL23.
+5. <cache>/NWL23;
+6. Crab's own folder of word lists, where `crab fetch NWL23` puts them: the two files
+   side by side.
 
 A data folder holds lexica/gaddag/NWL23.kwg and lexica/NWL23.klv2 (Macondo's and
 MAGPIE-DATA's layout). lexica/gaddag/NWL23.klv2 is a different leave table and is
@@ -87,6 +89,20 @@ def _defaults(env):
     return [(macondo, "Macondo data"), (home / ".magpie" / "data", "MAGPIE data")]
 
 
+def _lexica(env) -> Path | None:
+    """Crab's own folder of word lists."""
+    if _get(env, "CRAB_LEXICA_DIR"):
+        return _get(env, "CRAB_LEXICA_DIR")
+    home = _home(env)
+    if WINDOWS:
+        data = _get(env, "LOCALAPPDATA")
+    elif MACOS:
+        data = home / "Library" / "Application Support" if home else None
+    else:
+        data = _get(env, "XDG_DATA_HOME") or (home / ".local" / "share" if home else None)
+    return data / "crab" / "lexica" if data else None
+
+
 def nwl23(env=None) -> tuple[Path, Path, str]:
     """(kwg, klv, source). Raises FileNotFoundError naming where it looked."""
     env = os.environ if env is None else env
@@ -115,7 +131,13 @@ def nwl23(env=None) -> tuple[Path, Path, str]:
         if found:
             return (*found, what)
         looked.append(str(d))
-    raise FileNotFoundError("no NWL23 files: set CRAB_DATA to a Macondo or MAGPIE data folder "
+    own = _lexica(env)
+    if own:
+        k, l = own / "NWL23.kwg", own / "NWL23.klv2"
+        if k.is_file() and l.is_file():
+            return k, l, "Crab's own folder"
+        looked.append(str(own))
+    raise FileNotFoundError("no NWL23 files: run `crab fetch NWL23`, or set CRAB_DATA to a data folder "
                             f"(or CRAB_KWG and CRAB_KLV); looked in {', '.join(looked)}")
 
 

@@ -1,5 +1,6 @@
 //! The leader a running search publishes as it goes, for a caller that must
-//! answer by a deadline whether or not the search has returned.
+//! answer by a deadline whether or not the search has returned, and the word
+//! back that it has answered.
 //!
 //! A caller installs a [`Board`] for one root position on the thread that
 //! runs the search ([`with`]), and freezes it at the deadline
@@ -7,6 +8,7 @@
 //! - the native cutoff race, after each wave, its pipelined forms (the
 //!   hybrid's bags 8 to 14 among them) after each stage or packet;
 //! - the hybrid's reply halving, after each wave;
+//! - the pre-endgame solver (bags 1 to 4), as its priced racks come in;
 //! - PEG refinement, after each batch of deals and each deepening pass;
 //! - the bag-one search, after its ranking, each solve batch and a
 //!   certificate;
@@ -18,10 +20,18 @@
 //! nothing. Posting reads the search's state and never changes it: the same
 //! worlds, the same order and the same result, with or without a board. With
 //! none installed it costs one thread-local read per post site.
+//!
+//! Once the board is frozen the caller has answered, on a stop or at its
+//! deadline, and nothing more the search finds is read. A search that asks
+//! [`answered`] between waves ends there instead of running to its deadline
+//! with the player, which the next turn needs.
 use super::View;
 use crate::movegen::Action;
 use std::cell::RefCell;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// A search's best move for the root so far: the move, its score, which
 /// search posted it, how far it had got (`rounds`: worlds valued, or the
@@ -56,56 +66,54 @@ impl Key {
     }
 }
 
-#[derive(Debug, Default)]
-struct Posted {
-    latest: Option<Leader>,
-    frozen: bool,
-}
 
 /// Where searches post their leader for one root; read from any thread.
 #[derive(Debug)]
 pub struct Board {
     root: Key,
-    posted: Mutex<Posted>,
+    latest: Mutex<Option<Leader>>,
+    /// Set under the lock of `latest`, so no post lands after it.
+    frozen: Arc<AtomicBool>,
     /// At its latest wave boundary, a search of this root found that no rack
     /// its belief drew could have played the last move
     /// (`belief::snis::IMPOSSIBLE_LAST_MOVE`).
-    impossible: std::sync::atomic::AtomicBool,
+    impossible: AtomicBool,
 }
 
 impl Board {
     /// A board for the moves of `root`'s player in `root`'s position.
     pub fn for_root(root: &View) -> Self {
-        Self { root: Key::of(root), posted: Mutex::default(), impossible: Default::default() }
+        Self { root: Key::of(root), latest: Mutex::default(), frozen: Arc::default(), impossible: Default::default() }
     }
 
     /// Whether a search of this root found its last move impossible, so an
     /// answer from this board says so too.
     pub fn impossible(&self) -> bool {
-        self.impossible.load(std::sync::atomic::Ordering::Acquire)
+        self.impossible.load(Ordering::Acquire)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Posted> {
-        self.posted.lock().unwrap_or_else(|p| p.into_inner())
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Leader>> {
+        self.latest.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// The leader last posted, if any.
     pub fn latest(&self) -> Option<Leader> {
-        self.lock().latest
+        *self.lock()
     }
 
     /// Take no more posts, and return the leader as it stands: what a
-    /// deadline answers with. Posts that come later are dropped.
+    /// deadline or a stop answers with. Posts that come later are dropped,
+    /// and the search learns that it was [`answered`].
     pub fn freeze(&self) -> Option<Leader> {
-        let mut p = self.lock();
-        p.frozen = true;
-        p.latest
+        let latest = self.lock();
+        self.frozen.store(true, Ordering::Release);
+        *latest
     }
 
     fn take(&self, leader: Leader) {
-        let mut p = self.lock();
-        if !p.frozen && !(p.latest.is_some_and(|l| l.proven) && !leader.proven) {
-            p.latest = Some(leader);
+        let mut latest = self.lock();
+        if !self.frozen.load(Ordering::Acquire) && !(latest.is_some_and(|l| l.proven) && !leader.proven) {
+            *latest = Some(leader);
         }
     }
 }
@@ -134,6 +142,17 @@ pub fn with<R>(board: &Arc<Board>, f: impl FnOnce() -> R) -> R {
 /// Whether a board is installed on this thread, so a search should post.
 pub fn wanted() -> bool {
     CURRENT.with(|c| c.borrow().is_some())
+}
+
+/// Whether the caller has answered without the search on this thread, which
+/// may then end: nothing it finds is read. Never true with no board.
+pub fn answered() -> bool {
+    CURRENT.with(|c| c.borrow().as_ref().is_some_and(|b| b.frozen.load(Ordering::Acquire)))
+}
+
+/// The flag behind [`answered`], for a search to give the threads it starts.
+pub fn answered_flag() -> Option<Arc<AtomicBool>> {
+    CURRENT.with(|c| c.borrow().as_ref().map(|b| b.frozen.clone()))
 }
 
 fn post_key(key: Key, leader: Leader) {
@@ -195,17 +214,34 @@ pub(crate) fn post_best(view: &View, source: &'static str, rounds: u64, field: &
 /// ([`Rooted`]): whether the search, at its latest wave boundary, finds its
 /// last move impossible.
 pub(crate) fn note_impossible_here(impossible: bool) {
-    if !wanted() {
-        return;
+    if wanted() && let Some(key) = ROOTS.with(|r| r.borrow().last().copied()) {
+        note_key(key, impossible);
     }
-    let Some(key) = ROOTS.with(|r| r.borrow().last().copied()) else { return };
+}
+
+/// The same for a search of `view` that says so in its reports: call it
+/// before the leader of that report is posted.
+pub fn note_impossible(view: &View, impossible: bool) {
+    if wanted() {
+        note_key(Key::of(view), impossible);
+    }
+}
+
+fn note_key(key: Key, impossible: bool) {
     CURRENT.with(|c| {
         if let Some(board) = &*c.borrow()
             && board.root == key
         {
-            board.impossible.store(impossible, std::sync::atomic::Ordering::Release);
+            board.impossible.store(impossible, Ordering::Release);
         }
     });
+}
+
+/// Post `c` for the innermost entered root ([`Rooted`]).
+pub(crate) fn post_here(source: &'static str, rounds: u64, c: &super::Candidate) {
+    if let Some(key) = ROOTS.with(|r| r.borrow().last().copied()) {
+        post_key(key, Leader { action: c.action, score: c.score, source, rounds, samples: c.samples, mean: c.mean, proven: false });
+    }
 }
 
 /// Post the best of `arms` for the innermost entered root ([`Rooted`]).
@@ -269,9 +305,13 @@ mod tests {
             post(&root, Leader { rounds: 3, ..heuristic });
             assert_eq!(board.latest(), Some(proven), "a heuristic move does not replace a proven one");
             post(&root, Leader { rounds: 4, ..proven });
+            let flag = answered_flag().unwrap();
+            assert!(!answered() && !flag.load(Ordering::Relaxed));
             assert_eq!(board.freeze().map(|l| l.rounds), Some(4));
+            assert!(answered() && flag.load(Ordering::Relaxed), "the search is told");
             post(&root, Leader { rounds: 5, ..proven });
         });
+        assert!(!answered() && answered_flag().is_none(), "only inside `with`");
         assert_eq!(board.latest().map(|l| l.rounds), Some(4), "nothing after the freeze");
     }
 

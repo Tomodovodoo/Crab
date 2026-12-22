@@ -90,9 +90,23 @@ class Workflow(unittest.TestCase):
             body = block or line
             self.assertNotRegex(body, r"\$\{\{\s*(inputs|github\.(ref|head_ref|event))", body)
 
+    def job(self, name):
+        """The text of one job."""
+        return re.search(rf"(?ms)^  {name}:\n.*?(?=^  \S|\Z)", self.text).group(0)
+
+    def platforms(self, job):
+        return re.findall(r"^\s+- platform: (\S+)", self.job(job), re.M)
+
     def test_matrix_names_are_the_platform_list(self):
-        names = re.findall(r"^\s+- platform: (\S+)$", self.text, re.M)
-        self.assertEqual(sorted(names), sorted(package.PLATFORMS))
+        self.assertEqual(sorted(self.platforms("build")), sorted(package.PLATFORMS))
+        self.assertEqual(set(self.platforms("first-run")), set(package.PLATFORMS))
+
+    def test_the_first_run_informs_and_decides_nothing(self):
+        job = self.job("first-run")
+        self.assertIn("\n    continue-on-error: true\n", job)
+        self.assertIn("github.repository == 'Tomodovodoo/Crab'", job)
+        needs = re.findall(r"^    needs: (.*)$", self.text, re.M)
+        self.assertEqual(needs, ["check", "build", "build", "sums"])  # build, first-run, sums, draft-release
 
 
 class Pins(unittest.TestCase):
@@ -159,7 +173,8 @@ class Docs(unittest.TestCase):
             readme = (stage / "README.md").read_text(encoding="utf-8")
             self.assertIn("](docs/cli.md", readme)
             self.assertIn("](LICENSE-MIT)", readme)
-            self.assertIn(f"]({package.PUBLIC_REPO}/blob/v9.9.9/crab_arena/weights.json)", readme)
+            guide = (stage / "docs/cli.md").read_text(encoding="utf-8")
+            self.assertIn(f"]({package.PUBLIC_REPO}/blob/v9.9.9/crab_arena/weights.json)", guide)
             self.assertEqual(package.broken_links(stage), [])
 
     def fake_repo(self, d, files, public=None, untracked=(), source="lists"):

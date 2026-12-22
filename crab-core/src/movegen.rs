@@ -1,6 +1,8 @@
 //! Standard English scalar GADDAG generation. Board bytes are 1..=26,
 //! with bit 7 set for a physical blank. Zero denotes an empty square.
 pub mod best;
+pub mod build;
+pub mod tiles_left;
 pub mod words;
 
 use crate::Rack;
@@ -133,10 +135,22 @@ impl Kwg {
         {
             return Err("invalid English KWG or missing GADDAG".into());
         }
+        // Some published files hold empty nodes as padding. They are that only
+        // if no arc leads to one and no list runs into one (below); else the
+        // file has a hole.
+        if nodes.iter().any(|n| n & ARC != 0 && nodes[(n & ARC) as usize] == 0) {
+            return Err("KWG arc to an empty node".into());
+        }
         // KWG sibling arcs are in machine-letter order. Each suffix mask
         // gives the rank of a letter within its sibling list.
         let mut masks = vec![0; nodes.len()];
         for i in (2..nodes.len()).rev() {
+            if nodes[i] == 0 {
+                if nodes[i - 1] != 0 && nodes[i - 1] & END == 0 {
+                    return Err("KWG list runs into an empty node".into());
+                }
+                continue;
+            }
             let bit = 1u32 << (nodes[i] >> 24);
             let tail = if nodes[i] & END != 0 { 0 } else { masks[i + 1] };
             if tail & (bit | (bit - 1)) != 0 {

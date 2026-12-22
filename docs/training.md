@@ -10,7 +10,7 @@ its own CUDA kernels. Neither needs Python or a deep-learning framework.
 
 ## What you can and cannot do today
 
-Version 0.1.0 publishes the training code, but **you cannot yet retrain
+The training code is public, but **you cannot yet retrain
 CrabNet from a public checkout by following steps**. The programs still expect
 files and a machine set-up from our own training runs. A portable version is
 planned for a later release.
@@ -144,10 +144,12 @@ random draw and multiplies it by a learned correction. If all corrections are
 RackNet V1 is an older model with 976 numbers, built into the program. Crab
 uses it when the V2 file is not available.
 
-Both were trained with Macondo's `NWL23.kwg` and MAGPIE's `NWL23.klv2`. They
-also run with the other NWL23 file of each program, and with no other lists. The file stores the hashes of both, and Crab checks them.
-[The README](../README.md#racknet-and-your-word-lists) explains what happens
-with other files.
+Both were trained with Macondo's `NWL23.kwg`, which is also the file that Crab
+downloads, and MAGPIE's `NWL23.klv2`. They also run with the leave file that Crab
+downloads and with MAGPIE's word graph, and with no other lists. The RackNet file
+stores the hashes of the files it was trained with, and Crab checks them.
+[The command-line guide](cli.md#opponent-rack-models---rack-model) explains what
+happens with other lists.
 
 ### Fit your own
 

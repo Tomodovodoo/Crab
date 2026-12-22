@@ -55,18 +55,8 @@ fn check_calls(m: &mut Match, leg: usize, calls: &[Call], exe: &str) -> Result<u
             !late || call.elapsed_ns >= inner,
             "adapter overhead changed expiry at leg {leg} ply {ply}"
         );
-        let expected = if m.players[0] == HYBRID && bag >= 2 {
-            "challenger"
-        } else {
-            "arena"
-        };
         ensure!(
-            call.source == expected
-                && if expected == "arena" {
-                    call.grant_us == q * 1000
-                } else {
-                    call.grant_us <= d.remaining_ns / 1000
-                },
+            call.source == "clock" && call.grant_us <= (d.remaining_ns / 1000).max(1000),
             "wrong search grant"
         );
         if !late {
@@ -79,6 +69,7 @@ fn check_calls(m: &mut Match, leg: usize, calls: &[Call], exe: &str) -> Result<u
         }
         t.grant = Some(Grant {
             us: call.grant_us,
+            hard_us: None,
             source: call.source.clone(),
             stop: grant_stop(t.elapsed_ns, call.grant_us, late).into(),
         });
@@ -130,7 +121,7 @@ fn dispatch_must_exist_before_each_completed_receipt() -> Result<()> {
         },
         elapsed_ns: 1,
         grant_us: 2,
-        source: "challenger".into(),
+        source: "clock".into(),
         row: "(Pass) 0".into(),
     };
     let mut before = Vec::new();
@@ -173,7 +164,7 @@ fn the_raw_loser_stays_expired_and_ipc_cannot_turn_a_reply_into_a_loss() -> Resu
         },
         elapsed_ns: BANK_NS - 1,
         grant_us: 1_500_000,
-        source: "challenger".into(),
+        source: "clock".into(),
         row: "(Pass) 0".into(),
     };
     let mut m: Match = serde_json::from_value(raw)?;

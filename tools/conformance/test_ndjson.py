@@ -209,6 +209,19 @@ class Session(unittest.TestCase):
         self.assertFalse(turns[0]["fallback"], turns[0])
         self.assertEqual((turns[0]["engine"], turns[0]["move"]), ("crab-deep-v2", QUICK_END_BEST), turns[0])
 
+    def test_play_on_a_game_clock(self):
+        # ndjson.md, play: a clock, a cap on it, a flag that is down.
+        self.j.ask({"cmd": "position", "cgp": cgp(MIDGAME)}, "position")
+        self.j.ask({"cmd": "isready"}, "readyok", timeout=60)
+        for fields, limit in [({"movetime": 200}, 200), ({"time": 5000, "inc": 100, "basetime": 60000}, 5000),
+                              ({"time": 1500000, "movetime": 150}, 150), ({"time": 0}, 2), ({"time": -4000}, 2),
+                              ({"time": 2 ** 64 - 1, "inc": 2 ** 64 - 1, "movetime": 50}, 50)]:
+            clock = self.j.ask({"cmd": "play", **fields}, "turn", timeout=30)["clock"]
+            self.assertTrue(clock["grant_ms"] <= clock["limit_ms"] <= limit, (fields, clock))
+        for bad in [{"inc": 5}, {"basetime": 5}, {"time": 1.5}, {"time": "9"}, {"time": 9, "inc": -1}, {"movetime": 0}]:
+            self.assertTrue(list(REQUEST.iter_errors({"cmd": "play", **bad})), bad)
+            self.j.error({"cmd": "play", **bad}, "bad-request")
+
     def test_cap_zero_endgames_are_static_and_a_small_endgame_proves(self):
         # ndjson.md: at level 0 (node_cap 0) a bag-3 sim plays every endgame
         # out with static moves; it proves nothing and claims nothing.

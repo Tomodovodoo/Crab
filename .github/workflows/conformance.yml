@@ -78,7 +78,7 @@ jobs:
           cp crab_arena/target/release/crab-arena "$GITHUB_WORKSPACE/bin/crab"
       - name: CLI and turn clock unit tests
         run: |
-          cargo test --release --locked --manifest-path crab_arena/Cargo.toml --bin crab-arena -- cli:: crab::clock_tests::
+          cargo test --release --locked --manifest-path crab_arena/Cargo.toml --bin crab-arena -- cli:: crab::clock_tests:: --test-threads 1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: crab-bin
@@ -147,9 +147,9 @@ jobs:
       - name: open-protocols SIU suite
         working-directory: tools/conformance
         run: python run_open_protocols.py --open-protocols "$RUNNER_TEMP/open-protocols"
-      - name: SIU, NDJSON, formats and CLI tests
+      - name: SIU, NDJSON, formats, CLI and clock tests
         working-directory: tools/conformance
-        run: python -m unittest -v test_siu test_ndjson test_formats test_cli test_client test_harness
+        run: python -m unittest -v test_siu test_ndjson test_formats test_cli test_client test_harness test_clock
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ci-lexicon

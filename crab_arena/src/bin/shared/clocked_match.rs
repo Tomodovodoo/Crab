@@ -58,7 +58,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         "switches":{"CRAB_SPATIAL_LEAF_DEPTH":"2","CRAB_SPATIAL_LEAF_BATCH":"128",
             "CRAB_AXIAL_LANES":"1","CRAB_RESIDUAL_NORM":"1","CRAB_PACKED_OPS":"1",
             "CRAB_SPATIAL_LEAF_TOP_TWO":"1","CRAB_SPATIAL_LEAF_SCORE_EMPTY":empty,"CRAB_CLOCKED_EXPECT_EMPTY":empty,"CRAB_CLOCKED_TRACE":"1",
-            "CRAB_SPATIAL_LEAF_CLOCK_PRICE":clock_price.map(|p| p.to_string()),"CRAB_BAG_ONE_STRICT":null}
+            "CRAB_SPATIAL_LEAF_CLOCK_PRICE":clock_price.map(|p| p.to_string())}
     });
     let gate = Gate {
         clocked: true,

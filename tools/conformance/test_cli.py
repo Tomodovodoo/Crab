@@ -84,11 +84,11 @@ class ExitCodes(unittest.TestCase):
             with self.subTest(args=args):
                 self.assertEqual(run(*args).returncode, code)
 
-    def test_an_unknown_first_argument_is_a_research_command(self):
-        # cli.md: not this interface's usage error; status 1.
+    def test_an_unknown_command_is_a_usage_error(self):
+        # cli.md: under the name crab; a research build takes it for one of its own.
         r = run("no-such-mode")
-        self.assertEqual(r.returncode, RUNTIME, r.stderr)
-        self.assertTrue(r.stderr.startswith("Error:"), r.stderr[:80])
+        self.assertEqual(r.returncode, USAGE, r.stderr)
+        self.assertIn("crab help", r.stderr)
 
     def test_repl_on_a_pipe_reads_its_first_line(self):
         r = run("repl", stdin="siu\nquit\n")
@@ -227,6 +227,21 @@ class ExitCodes(unittest.TestCase):
 
 
 class Bot(unittest.TestCase):
+    def test_a_row_takes_a_time_per_move_or_a_clock(self):
+        # cli.md, Time: one reply a row, its clock before ARENA_END.
+        rows = ["200", "time=5000,inc=100,basetime=5000,movetime=250", "time=-1", "inc=5", "soon"]
+        r = run("bot", "--lexicon", LEXICON, stdin="".join(f"mc {t} 56 {cgp(MIDGAME)}\n" for t in rows))
+        self.assertEqual(r.returncode, OK, r.stderr)
+        self.assertIn("crab: ready: crab-deep-v2", r.stderr)
+        replies = r.stdout.split("ARENA_END")[:-1]
+        self.assertEqual(len(replies), len(rows), r.stdout)
+        for reply, limit in zip(replies, [200, 250, 2]):
+            clock = reply.strip().splitlines()[-1].split()
+            self.assertEqual((clock[0], clock[3]), ("ARENA_CLOCK", "limit"), reply)
+            self.assertLessEqual(int(clock[4]), limit)
+        for reply in replies[3:]:
+            self.assertIn("ERROR: expected TIME", reply)
+
     def test_history_past_the_end_is_not_played(self):
         # formats.md, Finished games: six scoreless turns, then a play in the
         # bot's history form. The bot refuses it and plays nothing.

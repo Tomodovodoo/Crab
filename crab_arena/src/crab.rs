@@ -6,7 +6,7 @@ use crab_core::{
     Observation,
     klv::Klv,
     movegen::{Action, Kwg},
-    player::{Candidate, Choice, Config, FixedObjective, View, choose, last_draw::GuardCleanup, search_shortlist, static_choice, unsearched_move},
+    player::{Candidate, Choice, Config, FixedObjective, View, choose, clock::Deadline, pre_endgame, search_shortlist, static_choice, unsearched_move},
     referee::{Draw, Public},
 };
 use crab_inference::{gpu, model::Weights, net2, policy};
@@ -20,20 +20,6 @@ use std::{
 #[cfg(feature = "integrated")]
 #[path = "integrated_actor.rs"]
 pub(crate) mod integrated_actor;
-
-/// Where a turn stands on its player's game clock. Only the neural players
-/// read it.
-#[derive(Clone, Copy)]
-#[cfg_attr(not(feature="spatial"), allow(dead_code))]
-pub struct GameClock {
-    /// When the turn began, the time left then, and the latest it may end.
-    pub start: Instant,
-    pub remaining: Duration,
-    pub hard: Instant,
-    /// The clock the player started the game with, which scales the hybrid's
-    /// schedule.
-    pub initial: Duration,
-}
 
 /// Set once the GPU has failed in a command-line session. A CUDA context that
 /// failed cannot be trusted again, or replaced in the same process, so nothing
@@ -67,7 +53,7 @@ fn render_cuts(trace: crab_core::player::cutoff::RaceTrace) -> String {
         StopReason::RoundLimit => "round-limit",
         StopReason::OnlyCandidate => "only-candidate",
         StopReason::Separated => "separation",
-        StopReason::Halved => "halving",
+        StopReason::Settled => "settled",
     };
     let mut row = format!(" race-stop={reason} race-us={}", trace.elapsed.as_micros());
     if let Some(snis) = &trace.snis {
@@ -121,22 +107,12 @@ pub struct Crab {
     #[cfg(feature = "trajectory")]
     trajectory: Option<(net2::Net, std::sync::Mutex<crab_arena::searched_root::trajectory::Scorer>)>,
     wide_peg: bool,
-    pub(super) guard_last_draw: bool,
-    /// Bag one: after today's move is chosen on its unchanged deadline, the
-    /// time left before that deadline goes to `last_draw::guard_v2`, and the
-    /// move changes only to a rival whose certified lower bound exceeds the
-    /// played move's certified upper bound.
+    /// After an empty-bag proof, spend what is left on the exact spread.
     pub(super) certified_late: bool,
-    pub(super) strict_bag_one: bool,
     /// `crab-deep-v2`: v2 owns the empty-bag turns on one table kept for the
     /// game, cleared when a new game is seen (fewer tiles on the board than at
-    /// the previous empty-bag turn). Bag one takes the certified path.
+    /// the previous empty-bag turn).
     pub(super) v2_primary: Option<V2State>,
-    /// Bag one: price a root pass against the worst of this many of the
-    /// opponent's best static replies (0 keeps today's single reply).
-    pub(super) pass_replies: usize,
-    pub(super) finite_two: bool,
-    pub(super) cached_refills: bool,
     pub(super) seat_draws: bool,
     pub(super) refill_search: bool,
     pub(super) midgame_nested: bool,
@@ -156,10 +132,10 @@ pub struct Crab {
     /// crab-gpu-match: the learned half of the root shortlist is the top 16
     /// by the match-point head instead of by policy logit.
     root_match: bool,
-    /// The deadline the last `choose_with_clock` turn searched to, and its source.
-    grant: std::sync::Mutex<Option<(Instant, &'static str)>>,
     /// Whether the last turn's search read its root with the rack model.
     belief_used: std::sync::Mutex<Option<bool>>,
+    /// Why the last turn's search was crab-deep-v2's and not the net's.
+    handed_over: std::sync::Mutex<Option<&'static str>>,
     /// Set when a neural player runs as crab-deep-v2 without a CUDA device.
     pub cpu_fallback: bool,
     /// See `outlive_gpu`.
@@ -187,11 +163,22 @@ fn settlement_deadline(end: Instant) -> Instant {
     now + left.saturating_sub(reserve)
 }
 
+/// The leaves "path" of a word list that has no table of its own: the general
+/// values built into Crab, never a file.
+pub const GENERAL_LEAVES: &str = "crab-general-leaves";
+
+fn leaves_at(path: &Path) -> Result<Klv> {
+    if path == Path::new(GENERAL_LEAVES) {
+        return Ok(crab_core::leaves::fallback());
+    }
+    Klv::from_bytes(&fs::read(path)?).map_err(|e| anyhow!(e))
+}
+
 impl Crab {
     pub fn start(leaves: &Path, belief: bool) -> Result<Self> {
         Ok(Self {
-            grant: Default::default(),
             belief_used: Default::default(),
+            handed_over: Default::default(),
             cpu_fallback: false,
             outlives_gpu: false,
             model_sha256: None,
@@ -201,7 +188,7 @@ impl Crab {
             rack_prior: None,
             #[cfg(feature = "joint-cutoff")]
             joint: None,
-            klv: Klv::from_bytes(&fs::read(leaves)?).map_err(|e| anyhow!(e))?,
+            klv: leaves_at(leaves)?,
             #[cfg(feature = "integrated")]
             integrated: None,
             gpu: None,
@@ -231,13 +218,8 @@ impl Crab {
             #[cfg(feature = "trajectory")]
             trajectory: None,
             wide_peg: false,
-            guard_last_draw: false,
             certified_late: false,
-            strict_bag_one: false,
             v2_primary: None,
-            pass_replies: 0,
-            finite_two: false,
-            cached_refills: false,
             seat_draws: false,
             refill_search: false,
             midgame_nested: false,
@@ -318,23 +300,15 @@ impl Crab {
         }
         self.outlives_gpu = true;
     }
-    /// The neural hybrid's own search on this observation to `deadline`, with
-    /// its whole candidate table, for analysis. None when this player has no
-    /// spatial actor or the actor does not search this bag.
+    /// The neural hybrid's accumulating analysis: see `spatial_leaf::Actor::analyze`.
     #[cfg(feature="spatial")]
-    pub fn spatial_choice(&self, lexicon: &Kwg, observation: &Observation<'_, Public, Vec<Draw>>, seed: u64,
-        deadline: Instant) -> Result<Option<(crab_core::player::Choice, String, usize)>> {
-        let Some(actor) = &self.spatial_leaf else { return Ok(None) };
-        let mut actor = actor.lock().expect("spatial leaf actor");
-        if !actor.searches_bag(observation.bag_size) {
-            return Ok(None);
-        }
-        actor.set_playing_depth(observation.bag_size);
-        actor.rack_model = self.rack_belief;
-        let view = View::of(observation);
-        let (choice, trace) = actor.turn(lexicon, &self.klv, &view, observation.public, seed, deadline, u64::MAX,
-            self.deep.as_ref().expect("deep workers"), None)?;
-        Ok(Some((choice, trace, actor.depth())))
+    #[allow(clippy::too_many_arguments)]
+    pub fn spatial_analysis(&self, lexicon: &Kwg, view: &View, public: &Public, opening: &crab_core::player::analysis::Report,
+        ask: (usize, u64, Instant), deals: &crab_core::player::cutoff::greedy::anytime::Deals,
+        limits: &crab_core::player::analysis::Limits, report: &mut dyn FnMut(&crab_core::player::analysis::Report))
+        -> Result<crab_core::player::analysis::Report> {
+        let mut actor = self.spatial_leaf.as_ref().ok_or_else(|| anyhow!("x-crab-internal not a neural player"))?.lock().expect("spatial leaf actor");
+        actor.analyze(lexicon, &self.klv, view, public, opening, ask, deals, limits, self.deep.as_ref().expect("deep workers"), report)
     }
     /// See `spatial_leaf::Actor::deepen_probe`. Returns (first, deep, margin, first rounds, deep rounds).
     #[cfg(feature="spatial")]
@@ -774,26 +748,10 @@ impl Crab {
         lexicon: &Kwg,
         observation: &Observation<'_, Public, Vec<Draw>>,
         mode: &str,
-        deadline: Instant,
+        deadline: impl Into<Deadline>,
         seed: u64,
     ) -> String {
-        let mut cleanup = GuardCleanup::default();
-        let row = self.choose_with_clock(lexicon, observation, mode, deadline, seed, None, &mut cleanup);
-        // The move is due now, and freeing the bag-one guard's table has taken
-        // up to 0.84 s on a loaded machine, so a thread of its own frees it.
-        if observation.bag_size == 1 {
-            std::thread::spawn(move || {
-                #[cfg(test)]
-                clock_tests::releasing();
-                drop(cleanup);
-            });
-        }
-        row
-    }
-    /// The deadline the last turn searched to and its source: `arena` for the
-    /// caller's generic grant, else the override that replaced it.
-    pub fn take_grant(&self) -> Option<(Instant, &'static str)> {
-        self.grant.lock().expect("grant").take()
+        self.turn(lexicon, observation, mode, deadline.into(), seed)
     }
     /// Whether the last turn's search read its root with the rack model, by
     /// the search's own account (a prepared belief reached it); None before
@@ -810,14 +768,13 @@ impl Crab {
         observation: &Observation<'_, Public, Vec<Draw>>,
         view: &View,
         seed: u64,
-        deadline: Instant,
-        game_clock: Option<GameClock>,
+        deadline: Deadline,
     ) -> Option<Result<(Choice, String)>> {
         #[cfg(test)]
         {
             let mock = *MOCK_SEARCH.lock().unwrap_or_else(|p| p.into_inner());
             if observation.bag_size >= 8 && let Some(mock) = mock {
-                return Some(mock(deadline).map(|(choice, trace, _)| (choice, trace)));
+                return Some(mock(deadline.target).map(|(choice, trace, _)| (choice, trace)));
             }
         }
         #[cfg(feature="spatial")]
@@ -826,14 +783,17 @@ impl Crab {
             if !actor.searches_bag(observation.bag_size) {
                 return None;
             }
+            let time = self.replay_worlds.is_none().then(|| deadline.target.saturating_duration_since(Instant::now()));
+            let handed = actor.hands_over(observation.bag_size, time);
+            *self.handed_over.lock().expect("handed over") = handed;
+            if handed.is_some() {
+                return None;
+            }
             actor.set_playing_depth(observation.bag_size);
             actor.rack_model = self.rack_belief;
-            let clock = game_clock.map(|c| (c.start, c.remaining, c.hard, observation.bag_size));
-            *self.grant.lock().expect("grant") = Some(actor.granted(deadline, clock));
             let searched = actor.turn(
                 lexicon,&self.klv,view,observation.public,seed,deadline,
                 self.replay_worlds.unwrap_or(u64::MAX),self.deep.as_ref().expect("deep workers"),
-                clock
             );
             if searched.is_ok() {
                 *self.belief_used.lock().expect("belief used") = Some(actor.belief_used);
@@ -842,44 +802,28 @@ impl Crab {
         }
         #[cfg(not(feature="spatial"))]
         {
-            let _ = (lexicon, observation, view, seed, deadline, game_clock);
+            let _ = (lexicon, observation, view, seed, deadline);
             None
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn choose_with_clock(
+    fn turn(
         &self,
         lexicon: &Kwg,
         observation: &Observation<'_, Public, Vec<Draw>>,
         mode: &str,
-        deadline: Instant,
+        deadline: Deadline,
         seed: u64,
-        game_clock: Option<GameClock>,
-        cleanup: &mut GuardCleanup,
     ) -> String {
         #[cfg(feature = "search-profile")]
         let _profile = self.spatial_leaf.as_ref().filter(|_| !gpu_failed()).and_then(|actor| {
-            if !actor.lock().expect("spatial leaf actor").is_hybrid() { return None }
+            if !actor.lock().expect("spatial leaf actor").is_hybrid() || super::spatial_leaf::V2_BAGS.contains(&observation.bag_size) { return None }
             super::search_speed::profile::Live::start(self.deep.as_ref()?, observation.bag_size, seed)
         });
         let view = View::of(observation);
-        *self.grant.lock().expect("grant") = Some((deadline, "arena"));
         *self.belief_used.lock().expect("belief used") = Some(false);
-        #[cfg(feature="spatial")]
-        let deadline = match game_clock {
-            Some(GameClock { start, remaining, hard, initial }) if self.spatial_leaf.is_some() && observation.bag_size >= 2 => {
-                let hybrid = self.spatial_leaf.as_ref().unwrap().lock().expect("spatial leaf actor").is_hybrid();
-                let grant = if hybrid { hybrid_grant(remaining, initial, observation.bag_size) }
-                    else { challenger_grant(remaining, observation.bag_size) };
-                let d = hard.min(start + grant);
-                *self.grant.lock().expect("grant") = Some((d, "challenger"));
-                d
-            }
-            _ => deadline,
-        };
         if mode != "static" && !gpu_failed() {
-            let search = || self.neural_turn(lexicon, observation, &view, seed, deadline, game_clock);
+            let search = || self.neural_turn(lexicon, observation, &view, seed, deadline);
             let searched = if self.outlives_gpu {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(search))
                     .unwrap_or_else(|p| Some(Err(anyhow!("{}", super::cli::panic_text(&*p)))))
@@ -895,6 +839,10 @@ impl Crab {
                 None => {}
             }
         }
+        // An empty-bag proof and the pre-endgame end when their question is
+        // settled, so they may run to `hard`. Every other search ends at `target`.
+        let turn = deadline;
+        let deadline = turn.target;
         #[cfg(feature = "integrated")]
         if mode != "static" && observation.bag_size > 7 && let Some((model, placement, workers)) = &self.integrated {
             let (choice, trace) = integrated_actor::choose(
@@ -907,12 +855,14 @@ impl Crab {
             return render_row(choice.action, choice.score, &trace);
         }
         let (action, score, trace) = if mode != "static" && observation.bag_size == 0 && let Some(state) = &self.v2_primary {
-            v2_late(state, lexicon, &self.klv, &view, observation.bag_size, deadline, self.threads)
+            v2_late(state, lexicon, &view, turn, self.threads)
+        } else if mode != "static" && pre_endgame::BAGS.contains(&observation.bag_size) {
+            self.pre_endgame(lexicon, &view, turn)
         } else if mode != "static" && observation.bag_size == 0 && self.expected_match {
             // At sub-100 ms clocks, a shallow fallback can cost an entire match point.
             // Preserve the single-worker iteration when there is little time to split the root.
-            let workers = if deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(100) { 1 } else { self.threads };
-            let end = crab_core::player::endgame::solve_match_parallel(lexicon, &view, deadline, workers);
+            let workers = if turn.hard.saturating_duration_since(Instant::now()) < Duration::from_millis(100) { 1 } else { self.threads };
+            let end = crab_core::player::endgame::solve_match_parallel(lexicon, &view, turn.hard, workers);
             let outcome = match end.outcome {
                 Some(std::cmp::Ordering::Greater) => "win",
                 Some(std::cmp::Ordering::Equal) => "draw",
@@ -937,7 +887,7 @@ impl Crab {
                     end.spread, end.depth, end.nodes
                 ),
             )
-        } else if mode != "static" && self.refill_search && (2..=14).contains(&observation.bag_size) {
+        } else if mode != "static" && self.refill_search && (5..=14).contains(&observation.bag_size) {
             let pool = self.deep.as_ref().expect("refill search workers");
             let result = crab_core::player::searched_settlement::refill_search::search(
                 lexicon, &self.klv, &view, seed, settlement_deadline(deadline), self.replay_worlds, pool);
@@ -1026,7 +976,7 @@ impl Crab {
                 screen.rounds, race.worlds, race.rank, race.unresolved, race.empty,
                 serde_json::Value::Array(finalists),
             ))
-        } else if mode != "static" && self.depletion_tree && (3..=7).contains(&observation.bag_size) {
+        } else if mode != "static" && self.depletion_tree && (5..=7).contains(&observation.bag_size) {
             let workers = self.deep.as_ref().expect("depletion tree has deep workers");
             let start = Instant::now();
             let rounds = self.replay_worlds.unwrap_or(u64::MAX);
@@ -1050,83 +1000,8 @@ impl Crab {
                 "search=depletion-tree shallow-rounds={} paired-worlds={} selected-rank={} estimated-delta={:.6}",
                 screen.rounds, estimate.worlds, estimate.rank, estimate.difference,
             ))
-        } else if mode != "static" && self.cached_refills && (2..=4).contains(&observation.bag_size) {
-            let workers = self.deep.as_ref().expect("refill actor has deep workers");
-            let choice = crab_core::player::cutoff::search_refills(
-                lexicon, &self.klv, &view, seed, deadline, self.replay_worlds.unwrap_or(u64::MAX), workers,
-            );
-            if let Some(n) = self.replay_worlds {
-                assert_eq!(choice.rounds, n, "incomplete fixed-world replay");
-            }
-            (choice.action, choice.score, format!("search=refill-d6 rounds={}", choice.rounds))
-        } else if mode != "static" && self.finite_two && observation.bag_size == 2 && self.replay_worlds.is_none() {
-            let workers = self.deep.as_ref().expect("finite actor has deep workers");
-            let forecast = crab_core::player::finite::search(lexicon, &self.klv, &view, seed, deadline, workers);
-            let first = &forecast.candidates[0];
-            (first.action, first.score, format!("search=finite-d6 orders={}/{} candidates={} evaluations={} mean={:.8}",
-                forecast.rounds, forecast.population, forecast.candidates.len(), forecast.evaluations, first.mean))
-        } else if mode != "static" && observation.bag_size == 1 && self.wide_peg {
-            let d = crab_core::player::last_draw::choose(lexicon, &self.klv, &view, deadline, self.threads);
-            (d.row.0,d.row.1,format!("last-draw worlds={} mass={} legal={} visited={} lower={} upper={} optimum={:?} action-proved={} leaves-proved={} searches={} nodes={}",
-                d.worlds,d.mass,d.legal,d.visited,d.value[0],d.value[1],d.optimal,d.action_proved,d.leaves_proved,d.searches,d.nodes))
-        } else if mode != "static" && observation.bag_size == 1 && (self.guard_last_draw || self.drain_proof) {
-            let guarded = if self.drain_proof {
-                crab_core::player::last_draw::guarded_with_replies(lexicon, &self.klv, &view, settlement_deadline(deadline), self.deep.as_ref().expect("deep workers"))
-            } else { crab_core::player::last_draw::guarded(lexicon, &self.klv, &view, deadline, self.threads) };
-            let (action, score) = guarded.selected();
-            let narrow = &guarded.incumbent;
-            let detail = guarded.full_field.as_ref().map_or_else(String::new, |d| format!(
-                " legal={} incumbent-bounds={:?} selected-bounds={:?} action-proved={} switched={}",
-                d.legal, d.incumbent_bounds.unwrap(), d.value, d.action_proved, action != narrow.action
-            ));
-            (action, score, format!("one-tile=guarded worlds={} mass={} finalist-order-proved={}{detail}",
-                narrow.worlds, narrow.mass, narrow.ordering_proved))
-        } else if mode != "static" && observation.bag_size == 1 {
-            // The certified player stops the one-tile search early enough that
-            // its 12 workers' solver caches are freed inside the turn: teardown
-            // measured up to 151 ms on the 60-second series. crab-deep is unchanged.
-            let search_deadline = if self.certified_late {
-                bag_one_search_deadline(deadline)
-            } else {
-                deadline
-            };
-            let decision = if self.pass_replies > 0 {
-                crab_core::player::one_tile::choose_parallel_pass_replies(lexicon, &self.klv, &view, search_deadline, self.threads, self.pass_replies)
-            } else {
-                crab_core::player::one_tile::choose_parallel(lexicon, &self.klv, &view, search_deadline, self.threads, true)
-            };
-            let (action, score, certificate) = if self.certified_late {
-                let table = self.strict_bag_one.then(|| &self.v2_primary.as_ref().expect("strict guard requires a v2 actor").0);
-                certified_bag_one(lexicon, &self.klv, &view, deadline, self.threads, &decision, table, cleanup)
-            } else {
-                (decision.action, decision.score, String::new())
-            };
-            // The one-tile winner (nominee) can be replaced or overruled by the
-            // certified guard; its values and certificate never describe another move.
-            let played = decision.candidates.iter().find(|c| c.action == action);
-            (
-                action,
-                score,
-                certificate + &format!(
-                    "one-tile=approx worlds={} mass={} finalists={}/{} searched={} solved={}/{} nominee={} nominee-played={} nominee-spread={:?} nominee-mp={:?} outcome-proofs={} finalist-order-proved={} certificate-us={:?} played-spread={:?} played-mp={:?}",
-                    decision.worlds,
-                    decision.mass,
-                    decision.candidates.len(),
-                    decision.screened,
-                    decision.searched_leaves,
-                    decision.solved_leaves,
-                    decision.postdraw_states,
-                    move_text(decision.action, decision.score),
-                    decision.action == action,
-                    decision.expected_spread,
-                    decision.match_points, decision.outcome_proofs, decision.ordering_proved,
-                    decision.certificate_elapsed.map(|time| time.as_micros()),
-                    played.map(|c| c.expected_spread),
-                    played.map(|c| c.match_points),
-                ),
-            )
         } else {
-            let peg = mode != "static" && self.replay_worlds.is_none() && (2..=7).contains(&observation.bag_size);
+            let peg = mode != "static" && self.replay_worlds.is_none() && (5..=7).contains(&observation.bag_size);
             let turn_deadline = deadline;
             let now = Instant::now();
             if peg && now >= deadline {
@@ -1266,6 +1141,9 @@ impl Crab {
                     lexicon, &self.klv, &view, seed, deadline, self.replay_worlds.unwrap_or(u64::MAX),
                     workers, self.six_ply_weights.as_ref().filter(|_| observation.bag_size >= 8), deals.as_ref());
                 race_trace = render_cuts(trace);
+                if let Some(why) = self.handed_over.lock().expect("handed over").take() {
+                    race_trace.push_str(&format!(" handed-over={why}"));
+                }
                 *self.belief_used.lock().expect("belief used") = Some(deals.is_some());
                 if deals.is_some() {
                     let model = if self.kept_head.is_some() { "kept-ar" } else { self.rack_belief.as_str() };
@@ -1372,10 +1250,11 @@ impl Crab {
                 let turn_deadline = if self.drain_proof { settlement_deadline(turn_deadline) } else { turn_deadline };
                 let field_size = choice.candidates.len();
                 let branches: u64 = choice.candidates.iter().map(|c| c.samples).sum();
-                let d = crab_core::player::depletion::refine_replies(lexicon, &self.klv, &view, choice, seed, turn_deadline, threads, finalists, self.search_peg_replies);
+                let racks = late_racks(lexicon, &self.klv, &view, self.rack_belief, turn_deadline, threads);
+                let d = crab_core::player::depletion::refine_replies(lexicon, &self.klv, &view, &racks, choice, seed, turn_deadline, threads, finalists, self.search_peg_replies);
                 let pair_proved = d.bounds[0] > 0. || d.bounds[1] <= 0.;
-                let trace = format!("candidates={field_size} candidate-worlds={branches} peg-pairs={} complete={} pair-proved={pair_proved} bounds={:?} empty-solves={}/{} shallow={} switched={} finalists={} selected-rank={} total-pairs={} deepened={} pruned={} reply-proofs={}/{} rival-delta={:.4} shallow-ms={:.2} refine-ms={:.2}",
-                    d.worlds, d.completed, d.bounds, d.proofs, d.solves, d.screened, d.switched,
+                let trace = format!("candidates={field_size} candidate-worlds={branches} draws={} peg-pairs={} complete={} pair-proved={pair_proved} bounds={:?} empty-solves={}/{} shallow={} switched={} finalists={} selected-rank={} total-pairs={} deepened={} pruned={} reply-proofs={}/{} rival-delta={:.4} shallow-ms={:.2} refine-ms={:.2}",
+                    racks.label(), d.worlds, d.completed, d.bounds, d.proofs, d.solves, d.screened, d.switched,
                     d.finalists, d.selected_rank + 1, d.total_pairs, d.deepened, d.pruned, d.reply_proofs, d.reply_solves, d.estimated_delta,
                     (refine_start - now).as_secs_f64() * 1000., refine_start.elapsed().as_secs_f64() * 1000.);
                 return render_row(d.action, d.score, &(trace + &race_trace));
@@ -1411,6 +1290,44 @@ impl Crab {
     }
 }
 
+impl Crab {
+    /// One to four tiles in the bag. A turn too short to look at every move
+    /// still plays its best static placement. With replay worlds the work is
+    /// fixed instead: the passes that price every move, whatever the clock.
+    fn pre_endgame(&self, lexicon: &Kwg, view: &View, turn: Deadline) -> (Action, i32, String) {
+        // The workers' last steps and their joining.
+        const RESERVE: Duration = Duration::from_millis(20);
+        const FIXED: usize = 10;
+        let start = Instant::now();
+        let less = |end: Instant| {
+            let left = end.saturating_duration_since(start);
+            start + left.saturating_sub(RESERVE.min(left / 8))
+        };
+        let deadline = Deadline { start: turn.start, target: less(turn.target), hard: less(turn.hard) };
+        let fixed = self.replay_worlds.is_some();
+        if !fixed && start >= turn.hard {
+            let (action, score) = unsearched_move(lexicon, &self.klv, view);
+            return (action, score, "search=pre-endgame passes=0 fallback=expired".into());
+        }
+        let until = if fixed { start + Duration::from_secs(3600) } else { deadline.hard };
+        let racks = late_racks(lexicon, &self.klv, view, self.rack_belief, until, self.threads);
+        *self.belief_used.lock().expect("belief used") = Some(!racks.is_uniform());
+        let settings = pre_endgame::Settings {
+            threads: self.threads,
+            deadline: (!fixed).then_some(deadline),
+            passes: fixed.then_some(FIXED),
+            racks: Some(&racks),
+            ..Default::default()
+        };
+        let r = pre_endgame::solve(lexicon, &self.klv, view, &settings, |_| {});
+        let best = r.best();
+        (best.action, best.score, format!(
+            "search=pre-endgame win={:.4} bounds=[{:.4},{:.4}] spread={:.1} proved={} finished={} passes={} level={} priced={:.3} legal={} draws={} playouts={} solves={} nodes={} us={}",
+            best.win, best.bounds[0], best.bounds[1], best.spread, r.proved, r.finished, r.passes, best.level, best.priced,
+            r.lines.len(), racks.label(), r.playouts, r.solves, r.nodes, start.elapsed().as_micros()))
+    }
+}
+
 pub(super) fn control_summary(d: &crab_core::player::midgame::ControlDiagnostics) -> serde_json::Value {
     let estimate = |e: Option<crab_core::player::midgame::Estimate>| e.map(|x|
         serde_json::json!({"n":x.worlds, "mean":x.mean, "se":x.standard_error}));
@@ -1420,17 +1337,21 @@ pub(super) fn control_summary(d: &crab_core::player::midgame::ControlDiagnostics
 
 pub(super) type V2State = (crab_core::player::endgame::v2::Table, std::sync::atomic::AtomicUsize);
 
-/// A `crab-deep-v2` turn at bag one or an empty bag. The table is cleared, on
-/// the turn clock, at the first late turn of a new game.
-pub(super) fn v2_late(
-    (table, tiles): &V2State,
-    lexicon: &Kwg,
-    klv: &crab_core::klv::Klv,
-    view: &crab_core::player::View,
-    bag: usize,
-    deadline: Instant,
-    threads: usize,
-) -> (Action, i32, String) {
+/// The weight of each rack the opponent can hold at bags 1 to 7, in at most
+/// a tenth of the time left. Bounds and proofs under it are about that
+/// belief: a trace names it (`draws=`).
+pub(super) fn late_racks(
+    lexicon: &Kwg, klv: &crab_core::klv::Klv, view: &crab_core::player::View, belief: crab_core::belief::RackBelief,
+    deadline: Instant, threads: usize,
+) -> crab_core::belief::late::RackWeights {
+    let now = Instant::now();
+    let until = now + deadline.saturating_duration_since(now) / 10;
+    crab_core::belief::late::RackWeights::of(lexicon, klv, view, belief, None, until, threads)
+}
+
+/// A `crab-deep-v2` turn at an empty bag. The table is cleared, on the turn
+/// clock, at the first late turn of a new game.
+pub(super) fn v2_late((table, tiles): &V2State, lexicon: &Kwg, view: &View, deadline: Deadline, threads: usize) -> (Action, i32, String) {
     let start = Instant::now();
     let on_board = view.board.iter().filter(|&&t| t != 0).count();
     let previous = tiles.swap(on_board, std::sync::atomic::Ordering::Relaxed);
@@ -1439,16 +1360,13 @@ pub(super) fn v2_late(
         table.clear();
     }
     let clear = format!("table-cleared={cleared} clear-us={} ", start.elapsed().as_micros());
-    let (action, score, trace) = if bag == 0 {
-        v2_empty(table, lexicon, view, deadline, threads)
-    } else {
-        v2_bag_one(table, lexicon, klv, view, deadline, threads)
-    };
+    let (action, score, trace) = v2_empty(table, lexicon, view, deadline, threads);
     (action, score, clear + &trace)
 }
 
-/// Empty bag for `crab-deep-v2`. v2 certifies win, draw or loss on the whole
-/// budget less a reserve, then spends what is left on the exact final spread.
+/// Empty bag for `crab-deep-v2`. v2 certifies win, draw or loss by the hard
+/// limit less a reserve. What is left before the target goes to the exact final
+/// spread, which cannot change the result.
 /// The maximum-spread move also maximises the match result, so a certified
 /// spread whose sign agrees with the WDL proof decides the move; otherwise the
 /// WDL solve's move is played (proved best for a win or draw; for a proved loss
@@ -1461,7 +1379,7 @@ pub(super) fn v2_empty(
     table: &crab_core::player::endgame::v2::Table,
     lexicon: &Kwg,
     view: &crab_core::player::View,
-    deadline: Instant,
+    deadline: Deadline,
     threads: usize,
 ) -> (Action, i32, String) {
     use crab_core::player::endgame::v2;
@@ -1470,15 +1388,18 @@ pub(super) fn v2_empty(
     const RESERVE: Duration = Duration::from_millis(100);
     const FLOOR: Duration = Duration::from_millis(20);
     let start = Instant::now();
-    let left = deadline.saturating_duration_since(start);
-    let until = start + left.saturating_sub(RESERVE.min(left / 4));
-    let threads = if left < Duration::from_millis(100) { 1 } else { threads };
-    let w = v2::solve_wdl_threads_in(table, lexicon, view, until, u64::MAX, threads);
+    let less_reserve = |end: Instant| {
+        let left = end.saturating_duration_since(start);
+        start + left.saturating_sub(RESERVE.min(left / 4))
+    };
+    let threads = if deadline.hard.saturating_duration_since(start) < Duration::from_millis(100) { 1 } else { threads };
+    let w = v2::solve_wdl_threads_in(table, lexicon, view, less_reserve(deadline.hard), u64::MAX, threads);
     let wdl_us = start.elapsed().as_micros();
     let head = format!("v2-empty candidates={} wdl={:?} depth={} nodes={} wdl-us={wdl_us} wdl-lag-us={:?}", w.root_candidates, w.wdl, w.depth, w.nodes, w.lag_us);
     let Some(proved) = w.wdl else {
         return (w.best.0, w.best.1, head + " spread=unproved");
     };
+    let until = less_reserve(deadline.target);
     if until.saturating_duration_since(Instant::now()) < FLOOR {
         return (w.best.0, w.best.1, head + " spread=no-time");
     }
@@ -1506,34 +1427,6 @@ pub(super) fn v2_empty(
     } else {
         (w.best.0, w.best.1, format!("{head} spread=incomplete deepest=unconfirmed({keeps:?}) total-us={us}"))
     }
-}
-
-/// Bag one for `crab-deep-v2`: the full-field v2 last-draw search on the
-/// game's table, with the no-pass rule inside the search (Pass is played only
-/// when certified strictly better than every legal non-pass).
-pub(super) fn v2_bag_one(
-    table: &crab_core::player::endgame::v2::Table,
-    lexicon: &Kwg,
-    klv: &crab_core::klv::Klv,
-    view: &crab_core::player::View,
-    deadline: Instant,
-    threads: usize,
-) -> (Action, i32, String) {
-    // Work after the search's own deadline (joining workers, the last leaf
-    // solves) measured up to 12.1 ms for the v2 guard on the 60-second series.
-    const RESERVE: Duration = Duration::from_millis(50);
-    let start = Instant::now();
-    let left = deadline.saturating_duration_since(start);
-    let until = start + left.saturating_sub(RESERVE.min(left / 4));
-    let d = crab_core::player::last_draw::choose_v2_in(table, lexicon, klv, view, until, threads);
-    let us = start.elapsed().as_micros();
-    if d.pass_certified {
-        assert_eq!(d.row.0, Action::Pass);
-    }
-    let pass = if d.pass_certified { "certified" } else if d.pass_replaced { "replaced" } else { "none" };
-    (d.row.0, d.row.1, format!(
-        "v2-bag-one pass={pass} legal={} visited={} value={:?} optimal={:?} action-proved={} regret={} blockers={:?} searches={} nodes={} us={us}",
-        d.legal, d.visited, d.value, d.optimal, d.action_proved, d.regret, d.blockers, d.searches, d.nodes))
 }
 
 /// After a proved empty-bag result, spend only the time left before
@@ -1614,104 +1507,6 @@ fn played_exact_spread(
     child.spread.map(|x| -x)
 }
 
-/// When the certified player's one-tile search at bag one stops, so that its
-/// workers free their caches inside the turn: 200 ms before `deadline`, or a
-/// quarter of the time left if that is less, so a short turn still searches.
-pub(super) fn bag_one_search_deadline(deadline: Instant) -> Instant {
-    let left = deadline.saturating_duration_since(Instant::now());
-    deadline - Duration::from_millis(200).min(left / 4)
-}
-
-/// Bag one for `crab-deep-certified`. Today's move is the one-tile choice,
-/// except that a pass is replaced by D6's best-ranked legal non-pass (by match
-/// points, then expected spread; the best static placement if none was ranked).
-/// Live forks at 78 recorded passes found that move better against all three
-/// opponents. The certified guard then runs on that move,
-/// so a pass is played only where the guard proves it strictly better.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn certified_bag_one(
-    lexicon: &Kwg,
-    klv: &crab_core::klv::Klv,
-    view: &crab_core::player::View,
-    deadline: Instant,
-    threads: usize,
-    decision: &crab_core::player::one_tile::Decision,
-    table: Option<&crab_core::player::endgame::v2::Table>,
-    cleanup: &mut GuardCleanup,
-) -> (Action, i32, String) {
-    let mut played = (decision.action, decision.score);
-    let mut note = String::new();
-    if played.0 == Action::Pass {
-        let field = crab_core::player::shortlist(lexicon, klv, view, usize::MAX);
-        let ranked = decision
-            .candidates
-            .iter()
-            .filter(|c| c.action != Action::Pass)
-            .max_by(|a, b| a.match_points.total_cmp(&b.match_points).then(a.expected_spread.total_cmp(&b.expected_spread)))
-            .and_then(|c| field.iter().find(|f| f.action == c.action));
-        if let Some(c) = ranked.or_else(|| field.iter().find(|f| f.action != Action::Pass)) {
-            played = (c.action, c.score);
-            note = "pass-replaced ".into();
-        }
-    }
-    let (action, score, trace) = certify_last_draw(lexicon, klv, view, deadline, threads, played, table, cleanup);
-    if table.is_some() { note.push_str("strict-bag-one=1 "); }
-    (action, score, note + &trace)
-}
-
-/// Keep `played` unless the v2 last-draw guard, run only in the time left
-/// before `deadline`, certifies a rival strictly better than it: the rival's
-/// lower bound exceeds the played move's upper bound under the guard's model
-/// (uniform last draw, exact empty-bag leaves). Returns the move to play and a
-/// trace prefix.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn certify_last_draw(
-    lexicon: &Kwg,
-    klv: &crab_core::klv::Klv,
-    view: &crab_core::player::View,
-    deadline: Instant,
-    threads: usize,
-    played: (Action, i32),
-    table: Option<&crab_core::player::endgame::v2::Table>,
-    cleanup: &mut GuardCleanup,
-) -> (Action, i32, String) {
-    // All workers must return within the reserve. Only the private table's
-    // destruction can wait until the arena has received the move.
-    const RESERVE: Duration = Duration::from_millis(50);
-    const FLOOR: Duration = Duration::from_millis(20);
-    if deadline.saturating_duration_since(Instant::now()) < FLOOR + RESERVE {
-        return (played.0, played.1, "certified=no-time ".into());
-    }
-    let start = Instant::now();
-    let guard = cleanup.guard_v2_in(table, lexicon, klv, view, deadline - RESERVE, threads, played.0);
-    let us = start.elapsed().as_micros();
-    let bounds = guard.incumbent_bounds.expect("guard_v2 protects the played move");
-    let reason = if guard.row.0 != played.0 { "strict-certificate" }
-        else if guard.action_proved { "proved" } else if guard.deadline_reached { "deadline" }
-        else { "field-exhausted" };
-    let work = format!("guard-stop={reason} guard-candidates={} guard-searches={} guard-nodes={} guard-proved={} guard-deadline={}",
-        guard.legal, guard.searches, guard.nodes, guard.action_proved, guard.deadline_reached);
-    // `protected` is the move the guard defended; `played-bounds` always belong
-    // to the move actually played.
-    let protected = move_text(played.0, played.1);
-    if guard.row.0 == played.0 {
-        return (played.0, played.1, format!(
-            "certified=kept protected={protected} protected-bounds={bounds:?} played-bounds={bounds:?} guard-us={us} {work} "));
-    }
-    // `select` departs only on a strict certificate; check it again here so a
-    // departure without one cannot reach play.
-    assert!(guard.value[0] > bounds[1], "uncertified last-draw departure");
-    (guard.row.0, guard.row.1, format!(
-        "certified=departed protected={protected} protected-bounds={bounds:?} played-bounds={:?} guard-us={us} {work} ", guard.value))
-}
-
-/// The move alone, as `render_row` writes it with spaces as underscores, for
-/// naming moves inside a whitespace-separated trace.
-fn move_text(action: Action, score: i32) -> String {
-    let row = render_row(action, score, "");
-    row.strip_suffix(" []").unwrap_or(&row).replace(' ', "_")
-}
-
 pub(super) fn render_row(action: Action, score: i32, trace: &str) -> String {
     let row = match action {
         Action::Pass => "(Pass) 0".into(),
@@ -1780,7 +1575,7 @@ mod tests {
             let mut game = Referee::new(pair.seed);
             for (ply, t) in g.turns.iter().enumerate() {
                 let obs = game.observation(if ply % 2 == 0 { Seat::First } else { Seat::Second });
-                let peg = (2..=7).contains(&obs.bag_size);
+                let peg = (5..=7).contains(&obs.bag_size);
                 if peg && late == 0 {
                     let mut replay = Crab::start(Path::new(&leaves), false)?;
                     replay.set_replay_worlds(4)?;
@@ -1805,229 +1600,6 @@ mod tests {
             }
         }
         assert!(late > 0);
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "set CRAB_KWG and CRAB_KLV"]
-    fn certified_bag_one_keeps_a_proved_pass() -> Result<()> {
-        // Constructed bag-one position. The board holds only BRR (no vowel to
-        // hook), D6 holds I and leads by 20 after four scoreless turns, and the
-        // unseen tiles are Q and X (one in the opponent's rack, one in the bag).
-        // D6's only placement is BI. It draws the last tile and opens QI/XI, so
-        // the opponent goes out and wins in both deals. A pass leaves the
-        // opponent no legal move; its forced pass is the sixth scoreless turn
-        // and D6 wins in both deals. The no-pass rule must replace the pass with
-        // BI, and the guard must certify the pass back.
-        use crab_core::player::{View, one_tile, shortlist};
-        let kwg = Kwg::from_bytes(&fs::read(std::env::var("CRAB_KWG")?)?).map_err(|e| anyhow!(e))?;
-        let klv = crab_core::klv::Klv::from_bytes(&fs::read(std::env::var("CRAB_KLV")?)?).map_err(|e| anyhow!(e))?;
-        let idx = |c: u8| usize::from(c - b'A');
-        let mut board = [0u8; 225];
-        for (k, c) in b"BRR".iter().enumerate() {
-            board[7 * 15 + 7 + k] = c - b'A' + 1;
-        }
-        let mut rack = [0u8; 27];
-        rack[idx(b'I')] = 1;
-        let mut unseen = [0u8; 27];
-        unseen[idx(b'Q')] = 1;
-        unseen[idx(b'X')] = 1;
-        let view = View { board, rack, unseen, opponent_rack_size: 1, scores: [120, 100], scoreless: 4, last: None };
-        let field = shortlist(&kwg, &klv, &view, usize::MAX);
-        let placements: Vec<_> = field.iter().filter(|c| c.action != Action::Pass).collect();
-        assert_eq!(placements.len(), 1, "the construction expects BI as the only placement");
-        let decision = one_tile::choose_parallel(&kwg, &klv, &view, Instant::now() + Duration::from_secs(2), 2, true);
-        let (a, _, trace) = super::certified_bag_one(&kwg, &klv, &view, Instant::now() + Duration::from_secs(5), 2, &decision, None, &mut Default::default());
-        eprintln!("one-tile chose {:?}; certified: {a:?} {trace}", decision.action);
-        assert_eq!(a, Action::Pass, "{trace}");
-        assert!(trace.contains("certified=departed"), "{trace}");
-        // crab-deep-v2 reaches the same pass inside its own search.
-        let table = crab_core::player::endgame::v2::Table::new(1 << 16);
-        let (a, _, trace) = super::v2_bag_one(&table, &kwg, &klv, &view, Instant::now() + Duration::from_secs(5), 2);
-        let (strict, _, strict_trace) = super::certified_bag_one(&kwg, &klv, &view,
-            Instant::now() + Duration::from_secs(2), 2, &decision, Some(&table), &mut Default::default());
-        assert_eq!(strict, Action::Pass, "{strict_trace}");
-        assert!(strict_trace.contains("certified=departed"), "{strict_trace}");
-        eprintln!("v2: {a:?} {trace}");
-        assert_eq!(a, Action::Pass, "{trace}");
-        assert!(trace.contains("pass=certified"), "{trace}");
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "set CRAB_PASS_PAIRS to recorded pairs (';'-separated) plus CRAB_KWG and CRAB_KLV"]
-    fn guard_keeps_a_certified_pass() -> Result<()> {
-        // Real bag-one positions: force each position's worst legal non-pass and
-        // let the guard depart. Every departure to Pass must carry a strict
-        // certificate, and at least one must occur, so the branch that plays a
-        // pass on a certificate is exercised.
-        use crab_core::player::{View, shortlist};
-        let kwg = Kwg::from_bytes(&fs::read(std::env::var("CRAB_KWG")?)?).map_err(|e| anyhow!(e))?;
-        let klv = crab_core::klv::Klv::from_bytes(&fs::read(std::env::var("CRAB_KLV")?)?).map_err(|e| anyhow!(e))?;
-        let mut to_pass = 0;
-        for path in std::env::var("CRAB_PASS_PAIRS")?.split(';') {
-            let pair: Match = serde_json::from_slice(&fs::read(path)?)?;
-            for g in &pair.games {
-                let mut game = Referee::new(pair.seed);
-                for (ply, t) in g.turns.iter().enumerate() {
-                    let obs = game.observation(if ply % 2 == 0 { Seat::First } else { Seat::Second });
-                    if obs.bag_size == 0 {
-                        break;
-                    }
-                    if obs.bag_size == 1 {
-                        let view = View::of(&obs);
-                        let field = shortlist(&kwg, &klv, &view, usize::MAX);
-                        if let Some(worst) = field.iter().rev().find(|c| c.action != Action::Pass) {
-                            let (a, _, trace) = super::certify_last_draw(&kwg, &klv, &view,
-                                Instant::now() + Duration::from_secs(1), 2, (worst.action, worst.score), None, &mut Default::default());
-                            if a == Action::Pass {
-                                assert!(trace.starts_with("certified=departed"), "{trace}");
-                                to_pass += 1;
-                            }
-                        }
-                    }
-                    let (a, s) = action(t.row.as_deref().unwrap(), &obs.public.board, false)?;
-                    assert_eq!(game.play(a, |w| kwg.contains_word(w)), Ok(s));
-                }
-            }
-        }
-        // On the first 25 pass pairs no worst-move position produced one; a
-        // constructed position is still needed to force this branch.
-        eprintln!("certified departures to pass {to_pass}");
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "set CRAB_PASS_PAIRS to recorded pairs (path list separated by ';') with bag-one turns, plus CRAB_KWG and CRAB_KLV"]
-    fn certified_bag_one_passes_only_on_certificate() -> Result<()> {
-        use crab_core::player::{View, one_tile};
-        let kwg = Kwg::from_bytes(&fs::read(std::env::var("CRAB_KWG")?)?).map_err(|e| anyhow!(e))?;
-        let klv = crab_core::klv::Klv::from_bytes(&fs::read(std::env::var("CRAB_KLV")?)?).map_err(|e| anyhow!(e))?;
-        let (mut replaced, mut certified_passes, mut turns) = (0, 0, 0);
-        for path in std::env::var("CRAB_PASS_PAIRS")?.split(';') {
-            let pair: Match = serde_json::from_slice(&fs::read(path)?)?;
-            for g in &pair.games {
-                let mut game = Referee::new(pair.seed);
-                for (ply, t) in g.turns.iter().enumerate() {
-                    let obs = game.observation(if ply % 2 == 0 { Seat::First } else { Seat::Second });
-                    if obs.bag_size == 0 {
-                        break;
-                    }
-                    if obs.bag_size == 1 {
-                        let view = View::of(&obs);
-                        let deadline = Instant::now() + Duration::from_secs(2);
-                        let decision = one_tile::choose_parallel(&kwg, &klv, &view, deadline, 2, true);
-                        let (a, _, trace) = super::certified_bag_one(&kwg, &klv, &view, Instant::now() + Duration::from_secs(2), 2, &decision, None, &mut Default::default());
-                        turns += 1;
-                        replaced += usize::from(trace.starts_with("pass-replaced"));
-                        if a == Action::Pass {
-                            // A pass reaches play only as a certified departure from the
-                            // non-pass that replaced it, or when no non-pass exists.
-                            let only_pass = crab_core::player::shortlist(&kwg, &klv, &view, usize::MAX)
-                                .iter().all(|c| c.action == Action::Pass);
-                            assert!(only_pass || trace.contains("certified=departed"), "uncertified pass: {trace}");
-                            certified_passes += usize::from(!only_pass);
-                        }
-                    }
-                    let (a, s) = action(t.row.as_deref().unwrap(), &obs.public.board, false)?;
-                    assert_eq!(game.play(a, |w| kwg.contains_word(w)), Ok(s));
-                }
-            }
-        }
-        eprintln!("bag-one turns {turns} passes replaced {replaced} certified passes {certified_passes}");
-        assert!(turns > 0);
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "set CRAB_CERTIFIED_PAIR to a recorded pair with a bag-one turn, plus CRAB_KWG and CRAB_KLV"]
-    fn certified_last_draw_departs_only_on_certificate() -> Result<()> {
-        use crab_core::player::{View, last_draw, shortlist};
-        let kwg = Kwg::from_bytes(&fs::read(std::env::var("CRAB_KWG")?)?).map_err(|e| anyhow!(e))?;
-        let klv = crab_core::klv::Klv::from_bytes(&fs::read(std::env::var("CRAB_KLV")?)?).map_err(|e| anyhow!(e))?;
-        let pair: Match = serde_json::from_slice(&fs::read(std::env::var("CRAB_CERTIFIED_PAIR")?)?)?;
-        let (mut kept, mut departed) = (0, 0);
-        for g in &pair.games {
-            let mut game = Referee::new(pair.seed);
-            for (ply, t) in g.turns.iter().enumerate() {
-                let obs = game.observation(if ply % 2 == 0 { Seat::First } else { Seat::Second });
-                if obs.bag_size == 0 {
-                    break;
-                }
-                if obs.bag_size == 1 {
-                    let view = View::of(&obs);
-                    let field = shortlist(&kwg, &klv, &view, usize::MAX);
-                    // The best static move and the worst legal one, so both outcomes occur.
-                    for c in [field.first().unwrap(), field.last().unwrap()] {
-                        let deadline = Instant::now() + Duration::from_secs(2);
-                        let (a, s, trace) = super::certify_last_draw(&kwg, &klv, &view, deadline, 2, (c.action, c.score), None, &mut Default::default());
-                        if a == c.action {
-                            assert!(trace.starts_with("certified=kept") || trace.starts_with("certified=no-time"));
-                            kept += 1;
-                            continue;
-                        }
-                        departed += 1;
-                        assert!(trace.starts_with("certified=departed"), "{trace}");
-                        // Independent v1-leaf bounds must not contradict the certificate.
-                        assert!(field.iter().any(|r| r.action == a && r.score == s), "illegal rival");
-                        let guard = last_draw::guard_v2(&kwg, &klv, &view, Instant::now() + Duration::from_secs(2), 2, c.action);
-                        let played = guard.incumbent_bounds.unwrap();
-                        let rival = field.iter().find(|r| r.action == guard.row.0).expect("legal rival").clone();
-                        let r = last_draw::evaluate(&kwg, &klv, &view, Instant::now() + Duration::from_secs(5), rival);
-                        let p = last_draw::evaluate(&kwg, &klv, &view, Instant::now() + Duration::from_secs(5), c.clone());
-                        assert!(r[1] >= guard.value[0] && p[0] <= played[1], "bounds contradict: {r:?} {p:?} {:?} {played:?}", guard.value);
-                    }
-                }
-                let (a, s) = action(t.row.as_deref().unwrap(), &obs.public.board, false)?;
-                assert_eq!(game.play(a, |w| kwg.contains_word(w)), Ok(s));
-            }
-        }
-        assert!(kept + departed > 0);
-        eprintln!("kept {kept} departed {departed}");
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "set CRAB_ONE_TILE_PAIR to a recorded pair with a one-tile turn, plus CRAB_KWG and CRAB_KLV"]
-    fn recorded_one_tile() -> Result<()> {
-        let kwg =
-            Kwg::from_bytes(&fs::read(std::env::var("CRAB_KWG")?)?).map_err(|e| anyhow!(e))?;
-        let engine = Crab::start(Path::new(&std::env::var("CRAB_KLV")?), false)?;
-        let pair: Match = serde_json::from_slice(&fs::read(std::env::var("CRAB_ONE_TILE_PAIR")?)?)?;
-        let mut positions = 0;
-        for (leg, g) in pair.games.iter().enumerate() {
-            let mut game = Referee::new(pair.seed);
-            for (ply, t) in g.turns.iter().enumerate() {
-                let obs = game.observation(if ply % 2 == 0 {
-                    Seat::First
-                } else {
-                    Seat::Second
-                });
-                assert_eq!(t.bag_count, obs.bag_size);
-                if obs.bag_size == 0 {
-                    break;
-                }
-                if obs.bag_size == 1 {
-                    let mut fork = game.clone();
-                    let start = Instant::now();
-                    let row =
-                        engine.choose(&kwg, &obs, "mc", start + Duration::from_millis(100), 42);
-                    eprintln!(
-                        "seed {} leg {leg} ply {ply} {:?}: {row}",
-                        pair.seed,
-                        start.elapsed()
-                    );
-                    let worlds = obs.unseen.iter().filter(|&&n| n != 0).count();
-                    assert!(row.contains(&format!("one-tile=approx worlds={worlds} mass=8")));
-                    let (a, s) = action(&row, &obs.public.board, false)?;
-                    assert_eq!(fork.play(a, |w| kwg.contains_word(w)), Ok(s));
-                    positions += 1;
-                }
-                let (a, s) = action(t.row.as_deref().unwrap(), &obs.public.board, false)?;
-                assert_eq!(game.play(a, |w| kwg.contains_word(w)), Ok(s));
-            }
-        }
-        assert!(positions > 0);
         Ok(())
     }
 
@@ -2208,44 +1780,3 @@ pub(super) fn shortlist(
     shortlist_by_equity(moves, &equity, logits, admit, k)
 }
 
-/// The hybrid's share of its game clock at bags 2 and above. The schedule is
-/// written for a 60-second clock and scaled to `initial`, the clock the player
-/// started with; at 60 seconds the scaling is exact. It keeps 8 seconds in 60
-/// for bags 0 and 1, so it runs dry just above that. Below 10 seconds in 60 a
-/// turn gets at least the arena's ordinary share, as crab-deep-v2 does.
-#[cfg(any(feature="spatial", test))]
-fn hybrid_grant(remaining: Duration, initial: Duration, bag: usize) -> Duration {
-    // `ms` of a 60-second clock, on this one.
-    let part = |ms: u32| initial * ms / 60_000;
-    // Game allowances in seconds from early to late: 19, 10, 10, 13, 8.
-    let available = remaining.saturating_sub(part(8_000));
-    let share = |lower: usize, stride: usize, reserve: u32, cap: u32| {
-        let visits = 1 + (bag - lower) / stride;
-        (remaining.saturating_sub(part(reserve)) / visits as u32)
-            .max(part(1_500)).min(part(cap)).min(available / 3)
-    };
-    let grant = match bag {
-        31.. => share(31, 8, 41_000, 3_750),
-        15..=30 => share(15, 8, 31_000, 6_000),
-        8..=14 => share(8, 7, 21_000, 10_000),
-        _ => (available * 4 / 5).min(part(13_000)),
-    };
-    if remaining >= part(10_000) {
-        return grant;
-    }
-    grant.max(remaining * 3 / (4 * (bag.div_ceil(9) as u32 + 4)))
-}
-
-/// The spatial-leaf challenger's own share of its game clock at bags 2 and
-/// above. It keeps five seconds for bags 0-1 and splits the rest over its
-/// estimated turns left: about one per eight tiles above bag seven plus one
-/// at bags 8-14, and one per three tiles at bags 2-7. No turn takes more than a
-/// third of what is left. Replayed over 128 recorded
-/// 60-second games, this spends about 52 of 60 seconds against 37 under the
-/// arena's shared grant.
-#[cfg(feature="spatial")]
-fn challenger_grant(remaining: Duration, bag: usize) -> Duration {
-    const FINAL: Duration = Duration::from_secs(5);
-    let turns = if bag >= 8 { (bag - 7).div_ceil(8) + 1 } else { bag.div_ceil(3) };
-    (remaining.saturating_sub(FINAL) / turns as u32).max(Duration::from_millis(300)).min(remaining / 3)
-}

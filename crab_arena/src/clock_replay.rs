@@ -1,7 +1,7 @@
-//! Search both clocks on the same archived public trajectory. Different
+//! Search both arms on the same archived public trajectory. Different
 //! actions are graded on fresh common deals after the timed choices are fixed.
 use super::{
-    Action, Kwg, Match, Referee, Seat, action, clock, crab::Crab, game_with_observer, hash,
+    Action, Kwg, Match, Referee, Seat, action, crab::Crab, game_with_observer, hash,
     strong_threads, turn_search_seed,
 };
 use anyhow::{Context, Result, ensure};
@@ -171,7 +171,6 @@ pub(super) fn run(
     paths: &[String],
     mode: &str,
 ) -> Result<()> {
-    let peg = mode != "clock-replay";
     ensure!(
         worlds > 0,
         "positive number of common grading deals required"
@@ -200,16 +199,10 @@ pub(super) fn run(
             } else {
                 "crab-q50k-expect"
             })?,
-            make(if peg {
-                "crab-q50k-peg"
-            } else {
-                "crab-q50k-expect"
-            })?,
+            make("crab-q50k-peg")?,
         ];
         players[1].search_peg_replies = mode == "reply-peg-replay";
         for (leg, game) in pair.games.iter().enumerate() {
-            let mut bank = clock::Bank::default();
-            let mut remaining = [pair.clock_ns; 2];
             let mut ply = 0;
             game_with_observer(&pair, leg, &lex, None, Some(game), |obs, _, _| {
                 let i = ply;
@@ -223,22 +216,7 @@ pub(super) fn run(
                 {
                     return Ok(());
                 }
-                if remaining.contains(&0) {
-                    return Ok(());
-                }
-                let start_balance = bank.saved;
-                let hard = pair.cap_ms.unwrap_or(u64::MAX);
-                let plan = bank.plan(remaining[1] / 1_000_000, bag, pair.cap_ms);
-                let budgets = if peg {
-                    [t.budget_ms.context("missing recorded turn clock")?; 2]
-                } else {
-                    [
-                        clock::ordinary(remaining[0] / 1_000_000, bag)
-                            .max(1)
-                            .min(hard),
-                        plan.total,
-                    ]
-                };
+                let budget = t.budget_ms.context("missing recorded turn clock")?;
                 let policy_seed = turn_search_seed(
                     &pair.players,
                     pair.policy_seed.context("missing policy seed")?,
@@ -257,17 +235,10 @@ pub(super) fn run(
                         &lex,
                         obs,
                         "mc",
-                        start + Duration::from_millis(budgets[j]),
+                        start + Duration::from_millis(budget),
                         policy_seed,
                     );
                     elapsed[j] = start.elapsed().as_nanos() as u64;
-                }
-                let expired = [0, 1].map(|j| !peg && elapsed[j] >= remaining[j]);
-                if !peg {
-                    bank.debit(plan, bag, elapsed[1]);
-                    for j in 0..2 {
-                        remaining[j] = remaining[j].saturating_sub(elapsed[j]);
-                    }
                 }
                 let a = action(&rows[0], &obs.public.board, false)?;
                 let b = action(&rows[1], &obs.public.board, false)?;
@@ -286,25 +257,11 @@ pub(super) fn run(
                 } else {
                     None
                 };
-                let verdict = if expired.contains(&true) {
-                    serde_json::Value::Null
-                } else {
-                    grade(
-                        &lex,
-                        &leaves,
-                        obs.public,
-                        obs.own.rack,
-                        bag,
-                        &[a, b],
-                        holdout,
-                        worlds,
-                    )?
-                };
+                let verdict = grade(&lex, &leaves, obs.public, obs.own.rack, bag, &[a, b], holdout, worlds)?;
                 println!(
                     "{}",
                     json!({"seed":pair.seed,"leg":leg,"ply":i,"bag":bag,"rows":rows,
-                    "budget_ms":budgets,"elapsed_ns":elapsed,"remaining_ns":remaining,
-                    "last_draw_children":witnesses,"expired":expired,"bank_before_ms":start_balance,"bank_after_ms":bank.saved,"grade":verdict})
+                    "budget_ms":[budget, budget],"elapsed_ns":elapsed,"last_draw_children":witnesses,"grade":verdict})
                 );
                 Ok(())
             })?;

@@ -4,6 +4,7 @@ pub mod batching;
 pub mod belief;
 pub mod klv;
 pub mod lanes;
+pub mod leaves;
 pub mod movegen;
 pub mod packet;
 pub mod pipeline_data;
@@ -12,6 +13,7 @@ pub mod referee;
 pub mod sampling;
 #[cfg(feature = "search-profile")]
 pub mod search_profile;
+pub(crate) mod tuned;
 
 // Keep the ordinary engine free of TLS accesses and hot-path clock reads.
 #[cfg(not(feature = "search-profile"))]

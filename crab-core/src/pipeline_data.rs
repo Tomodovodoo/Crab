@@ -9,7 +9,9 @@
 //! 2. `$CRAB_DATA`, a data folder;
 //! 3. `kwg`/`klv` or `data` in `<cache>/pipeline.toml`, a machine-local file;
 //! 4. Macondo 1.0's and MAGPIE's default data folders, as the CLI finds them;
-//! 5. `<cache>/NWL23`.
+//! 5. `<cache>/NWL23`;
+//! 6. Crab's own folder of word lists, where `crab fetch NWL23` puts them:
+//!    the two files side by side.
 //!
 //! A data folder holds `lexica/gaddag/NWL23.kwg` and `lexica/NWL23.klv2`
 //! (Macondo's and MAGPIE-DATA's layout). `lexica/gaddag/NWL23.klv2` is a
@@ -63,6 +65,21 @@ impl Sources<'_> {
         out
     }
 
+    /// Crab's own folder of word lists (`crab_arena::lexica::dir`).
+    fn lexica(&self) -> Option<PathBuf> {
+        if let Some(d) = self.path("CRAB_LEXICA_DIR") {
+            return Some(d);
+        }
+        let data = if cfg!(windows) {
+            self.path("LOCALAPPDATA")
+        } else if cfg!(target_os = "macos") {
+            self.home().map(|h| h.join("Library/Application Support"))
+        } else {
+            self.path("XDG_DATA_HOME").or_else(|| self.home().map(|h| h.join(".local/share")))
+        };
+        data.map(|d| d.join("crab").join("lexica"))
+    }
+
     /// The NWL23 word graph and leaves, and which source named them.
     pub fn nwl23(&self) -> Result<(PathBuf, PathBuf, String), String> {
         if let (Some(k), Some(l)) = (self.path("CRAB_KWG"), self.path("CRAB_KLV")) {
@@ -92,8 +109,15 @@ impl Sources<'_> {
             }
             looked.push(dir.display().to_string());
         }
+        if let Some(dir) = self.lexica() {
+            let (k, l) = (dir.join("NWL23.kwg"), dir.join("NWL23.klv2"));
+            if k.is_file() && l.is_file() {
+                return Ok((k, l, "Crab's own folder".into()));
+            }
+            looked.push(dir.display().to_string());
+        }
         Err(format!(
-            "no NWL23 files: set CRAB_DATA to a Macondo or MAGPIE data folder (or CRAB_KWG and CRAB_KLV); looked in {}",
+            "no NWL23 files: run `crab fetch NWL23`, or set CRAB_DATA to a data folder (or CRAB_KWG and CRAB_KLV); looked in {}",
             looked.join(", ")
         ))
     }

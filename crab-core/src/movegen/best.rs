@@ -3,14 +3,15 @@
 //! `best` is the entry point. `walk` and `exhaustive` are the slower searches
 //! it is checked against.
 //!
-//! Equity is `score as f32 + term(leave)`, where the caller's `term` values
-//! the tiles kept. Ties go to the smallest `Action`, the same total order the
+//! Equity is `score as f32 + placed + term(leave)`, where the caller's `term`
+//! values the tiles kept and `placed` the tiles a placement leaves in the bag
+//! (`tiles_left`, zero for passes and exchanges). Ties go to the smallest `Action`, the same total order the
 //! exhaustive shortlist uses, so pruning cannot change the answer.
 //!
 //! `walk` values every sub-multiset of the rack once. It then bounds each
 //! anchor from above, walks anchors from the highest bound down, and stops at
 //! the first anchor whose bound is below the best equity found.
-use super::{ACCEPT, ARC, Action, Play, Prepared, VALUE, nonplacements, premium, step, value};
+use super::{ACCEPT, ARC, Action, Play, Prepared, VALUE, nonplacements, premium, step, tiles_left, value};
 use crate::Rack;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -49,9 +50,11 @@ pub fn exhaustive(
         score: 0,
         equity: term(rack),
     };
+    let placed = tiles_left::by_played(bag);
     for lane in 0..30 {
         prepared.walk_lane(lane, *rack, |action, score, leave: Rack| {
-            best.offer(action, score, score as f32 + term(&leave))
+            let placed = placed[usize::from(action.consumed().iter().sum::<u8>())];
+            best.offer(action, score, score as f32 + placed + term(&leave))
         });
     }
     nonplacements(*rack, bag, |action| {
@@ -188,6 +191,8 @@ struct Search<'a, 'k> {
     full: u8,
     /// `term` of the tiles kept, indexed by the kept-slot mask.
     table: [f32; 128],
+    /// Points for placing t tiles, on top of score plus leave.
+    placed: [f32; 8],
     best: Best,
     /// For the anchor being walked: the highest equity any play of at least
     /// this many tiles can reach.
@@ -302,7 +307,7 @@ impl Search<'_, '_> {
                     slots[..p.count].reverse();
                 }
                 let score = p.sum * p.mult + p.cross + if p.count == 7 { 50 } else { 0 };
-                let equity = score as f32 + self.table[usize::from(self.full & !hand.used)];
+                let equity = score as f32 + self.placed[p.count] + self.table[usize::from(self.full & !hand.used)];
                 self.best.offer(Action::Place(slots), score, equity);
             }
             if !forward && n & ARC != 0 {
@@ -448,6 +453,7 @@ pub fn walk(prepared: &Prepared<'_>, rack: &Rack, bag: usize, term: impl Fn(&Rac
         base,
         full,
         table,
+        placed: tiles_left::by_played(bag),
         best: subsets.nonplacement(bag),
         reach: [f32::NEG_INFINITY; 8],
     };
@@ -484,7 +490,7 @@ pub fn walk(prepared: &Prepared<'_>, rack: &Rack, bag: usize, term: impl Fn(&Rac
             let scores = score_bounds(prepared, v, q, &values[..n], &cap);
             let mut reach = [f32::NEG_INFINITY; 8];
             for t in (1..=n).rev() {
-                reach[t] = (scores[t] + kept_best[t]).max(if t < 7 {
+                reach[t] = (scores[t] + search.placed[t] + kept_best[t]).max(if t < 7 {
                     reach[t + 1]
                 } else {
                     f32::NEG_INFINITY

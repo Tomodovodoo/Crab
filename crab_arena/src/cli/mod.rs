@@ -2,14 +2,23 @@
 //! SIU engine (Macondo front ends), REPL, JSON stream, arena bot, one shot.
 //! Analysis uses `crab_core::player::analysis`; a game turn calls the
 //! champion `crab-deep-v2` unchanged.
+mod clock;
 pub mod position;
 mod format;
 mod peg;
 mod siu;
 mod repl;
+mod game;
+mod help;
 mod json;
 mod bot;
+mod lexica;
+mod import;
+mod leaves;
 mod hybrid;
+mod source;
+mod commands;
+pub mod setup;
 #[cfg(test)]
 mod tests;
 
@@ -18,8 +27,10 @@ use crab_core::{
     klv::Klv,
     movegen::{Action, Kwg},
     player::{
-        Rng,
+        Rng, View,
         analysis::{self, Limits, Report, Settings},
+        clock::Deadline,
+        published::{self, Leader},
     },
 };
 use position::{Position, Turn};
@@ -27,36 +38,18 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+use lexica::data_roots;
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CHAMPION: &str = "crab-deep-v2";
-
-const USAGE: &str = "crab: a crossword game engine (NWL23, CSW24 and other English lexica)
-
-usage: crab [MODE] [--data DIR] [--lexicon NWL23] [--threads N] [--rack-model uniform|racknet|bayesian[:T]] [--engine v2|hybrid] [--weights FILE]
-modes:
-  repl      interactive shell (the default on a terminal)
-  siu       SIU 0.3 engine on stdin/stdout (Macondo front ends); started with no
-            arguments and fed `siu` on a pipe, crab answers SIU as well
-  json      one JSON command per line in, one JSON object per line out
-  bot       the arena line protocol (`mode ms bag cgp`) for match runners
-  analyze   one shot: crab analyze --cgp \"...\" [--gcg FILE --turn N] [--movetime MS]
-            [--worlds N] [--multipv N] [--moves \"8D.WORD,ex.ABC\"] [--json]
-            [--opp-kept TILES] [--opp-drawn TILES] [--opp-known TILES]
-rack model: bayesian (the default) reweighs RackNet V2's rack proposal by the opponent's
-  last play while the search runs; uniform deals the opponent's rack uniformly.
-data: crab ships no word lists. It finds <LEXICON>.kwg and <LEXICON>.klv2 in, in order:
-  --data DIR (several separated by ';'), $CRAB_KWG with $CRAB_KLV (both named for the
-  lexicon), $CRAB_DATA, the config file's `data = DIR`, ./data beside crab, Macondo's
-  data folder, and MAGPIE's data folder.
-exit codes: 0 ok, 1 runtime error, 2 usage, 3 word lists not found or invalid,
-  4 neural weights unavailable.";
 
 /// The word graph and leaves of one lexicon, loaded once.
 pub struct Data {
@@ -65,153 +58,6 @@ pub struct Data {
     pub klv: Klv,
     pub klv_path: PathBuf,
     pub dir: String,
-}
-
-fn exists(p: &Path) -> bool {
-    p.is_file()
-}
-
-fn home() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from)
-}
-
-/// The user's configuration folder, as each system keeps it.
-fn config_dir() -> Option<PathBuf> {
-    if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        home().map(|h| h.join("Library/Application Support"))
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| home().map(|h| h.join(".config")))
-    }
-}
-
-/// Where crab's own config file lives: `<config>/crab/config.toml`, a line
-/// `data = "DIR"` (or several DIRs separated by `;`).
-pub fn config_file() -> Option<PathBuf> {
-    config_dir().map(|d| d.join("crab").join("config.toml"))
-}
-
-fn config_value(path: &Path, keys: &[&str]) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    text.lines().find_map(|line| {
-        let (k, v) = line.split_once(['=', ':'])?;
-        keys.contains(&k.trim()).then(|| v.trim().trim_matches('"').trim_matches('\'').to_string())
-    })
-}
-
-fn split_dirs(s: &str) -> Vec<PathBuf> {
-    s.split(';').map(str::trim).filter(|d| !d.is_empty()).map(PathBuf::from).collect()
-}
-
-/// Every folder crab may read word lists from, in order of preference.
-pub fn data_roots(explicit: Option<&str>) -> Vec<(PathBuf, &'static str)> {
-    let mut roots = Vec::new();
-    if let Some(d) = explicit {
-        roots.extend(split_dirs(d).into_iter().map(|p| (p, "--data")));
-    }
-    if let Ok(d) = std::env::var("CRAB_DATA") {
-        roots.extend(split_dirs(&d).into_iter().map(|p| (p, "CRAB_DATA")));
-    }
-    if let Some(f) = config_file()
-        && let Some(d) = config_value(&f, &["data", "data-path", "data_path"])
-    {
-        roots.extend(split_dirs(&d).into_iter().map(|p| (p, "config file")));
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        roots.push((dir.join("data"), "beside crab"));
-    }
-    roots.push((PathBuf::from("data"), "./data"));
-    // Macondo 1.0: its config's data-path, else its installer's data folder.
-    if let Some(cfg) = config_dir()
-        && let Some(d) = config_value(&cfg.join("macondo").join("config.yaml"), &["data-path"])
-    {
-        roots.push((PathBuf::from(d), "Macondo config"));
-    }
-    let macondo = if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("Macondo").join("data"))
-    } else if cfg!(target_os = "macos") {
-        home().map(|h| h.join("Library/Application Support/Macondo/data"))
-    } else {
-        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| home().map(|h| h.join(".local/share")))
-            .map(|d| d.join("macondo").join("data"))
-    };
-    if let Some(d) = macondo {
-        roots.push((d, "Macondo data"));
-    }
-    // MAGPIE: %LOCALAPPDATA%\MAGPIE\data on Windows, ~/.magpie/data
-    // elsewhere (MAGPIE src/impl/exec.c).
-    if cfg!(windows) {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            roots.push((PathBuf::from(local).join("MAGPIE").join("data"), "MAGPIE data"));
-        }
-    } else if let Some(h) = home() {
-        roots.push((h.join(".magpie").join("data"), "MAGPIE data"));
-    }
-    // MAGPIE keeps data/ beside its binary; Macondo's shell, beside its own.
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            for exe in ["magpie", "magpie.exe", "macondo", "macondo.exe"] {
-                if dir.join(exe).is_file() {
-                    roots.push((dir.join("data"), "beside magpie or macondo on PATH"));
-                    if let Some(up) = dir.parent() {
-                        roots.push((up.join("data"), "beside magpie or macondo on PATH"));
-                    }
-                }
-            }
-        }
-    }
-    roots
-}
-
-impl Data {
-    /// Load `lexicon` (`NWL23`, `CSW24`, ...) from the first folder that has
-    /// both its word graph and its leaves.
-    pub fn find(explicit: Option<&str>, lexicon: &str) -> Result<Self> {
-        let lexicon = lexicon.to_ascii_uppercase();
-        ensure!(!lexicon.is_empty() && lexicon.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'), "bad-option lexicon {lexicon}");
-        let roots = data_roots(explicit);
-        let search = |root: &Path, source: &str| {
-            let kwg = [format!("lexica/gaddag/{lexicon}.kwg"), format!("lexica/{lexicon}.kwg")]
-                .into_iter().map(|f| root.join(f)).find(|p| exists(p));
-            let klv = [format!("lexica/{lexicon}.klv2"), format!("lexica/gaddag/{lexicon}.klv2"), format!("strategy/{lexicon}/leaves.klv2")]
-                .into_iter().map(|f| root.join(f)).find(|p| exists(p));
-            Some((kwg?, klv?, format!("{} ({source})", root.display())))
-        };
-        // --data first; then files named directly, a pair both named for
-        // this lexicon; then the other folders in order.
-        let named = |v: &str| std::env::var(v).ok().filter(|p| Path::new(p).file_stem().is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case(&lexicon)));
-        let pair = match (named("CRAB_KWG"), named("CRAB_KLV")) {
-            (Some(k), Some(l)) => Some((PathBuf::from(k), PathBuf::from(l), "CRAB_KWG and CRAB_KLV".to_string())),
-            _ => None,
-        };
-        let found = roots.iter().filter(|(_, s)| *s == "--data").find_map(|(r, s)| search(r, s))
-            .or(pair)
-            .or_else(|| roots.iter().filter(|(_, s)| *s != "--data").find_map(|(r, s)| search(r, s)));
-        let Some((kwg, klv, dir)) = found else {
-            let mut msg = format!(
-                "data-not-found {lexicon}: crab ships no word lists. Put {lexicon}.kwg and {lexicon}.klv2 in a folder laid out as Macondo's or MAGPIE's data folder (lexica/gaddag/{lexicon}.kwg and lexica/{lexicon}.klv2), then give it with --data DIR, set CRAB_DATA, or write `data = \"DIR\"` in {}. Installing Macondo 1.0 or MAGPIE and fetching their data also works. Looked in:",
-                config_file().map_or("crab's config file".into(), |p| p.display().to_string())
-            );
-            for (root, source) in &roots {
-                msg += &format!("\n  {} ({source})", root.display());
-            }
-            bail!(msg);
-        };
-        let read = |p: &Path| std::fs::read(p).map_err(|e| anyhow!("x-crab-data-read-failed {}: {e}", p.display()));
-        let words = Kwg::from_bytes(&read(&kwg)?).map_err(|e| anyhow!("x-crab-data-invalid {}: {e}", kwg.display()))?;
-        // The word map (most of a load's time) is built afterwards on its own
-        // thread (`build_words`), so the reader stays free to take `stop`.
-        Ok(Self {
-            kwg: words,
-            klv: Klv::from_bytes(&read(&klv)?).map_err(|e| anyhow!("x-crab-data-invalid {}: {e}", klv.display()))?,
-            klv_path: klv,
-            lexicon,
-            dir,
-        })
-    }
 }
 
 /// How sampled worlds deal the opponent's rack: `crab_core::belief`'s
@@ -353,6 +199,9 @@ pub struct Request {
     pub moves: Vec<String>,
     /// Moves added to the static field (SIU `also`).
     pub also: Vec<String>,
+    /// Moves valued beside the field, legal or not: a review's played move,
+    /// which may be a phony that stood.
+    pub actions: Vec<(Action, i32)>,
     /// Moves are in SIU notation, read strictly.
     pub strict: bool,
     pub max_level: Option<usize>,
@@ -374,7 +223,7 @@ pub struct Request {
 impl Default for Request {
     fn default() -> Self {
         Self {
-            movetime: None, worlds: None, threshold_z: None, multipv: 5, width: None, moves: Vec::new(), also: Vec::new(),
+            movetime: None, worlds: None, threshold_z: None, multipv: 5, width: None, moves: Vec::new(), also: Vec::new(), actions: Vec::new(),
             strict: false, max_level: None, plies: None, seed: 1, interval_ms: 400, threads: None, rack_model: None,
             start: Instant::now(),
             summaries: false,
@@ -394,12 +243,10 @@ impl Request {
         self.movetime.map(|ms| self.start + Duration::from_millis(ms))
     }
 
-    /// It asks for something only the classical analyser does: given
-    /// moves, an iteration or threshold limit, a field width, a level or a
-    /// rollout depth. The hybrid honours time, `stop` and the interval only.
+    /// It asks for something only the classical analyser does: a level or a
+    /// rollout depth, or an answer too soon for the net to add anything.
     pub fn classical_only(&self) -> bool {
-        !self.moves.is_empty() || !self.also.is_empty() || self.worlds.is_some() || self.threshold_z.is_some()
-            || self.width.is_some() || self.max_level.is_some() || self.plies.is_some()
+        self.max_level.is_some() || self.plies.is_some() || self.movetime.is_some_and(|ms| ms < hybrid::SHORTEST_MS)
     }
 }
 
@@ -426,63 +273,156 @@ pub struct Running {
     pub limited: bool,
 }
 
-/// What the player's worker brings back to the turn.
+/// A game turn asked for.
+pub struct TurnRequest {
+    /// What the host states about time; `default_ms` a move if nothing.
+    pub time: clock::Stated,
+    pub default_ms: u64,
+    /// When the command arrived: the turn's clock runs from here.
+    pub arrived: Instant,
+    pub seed: u64,
+    /// This turn's threads and rack model, when they differ from the session's.
+    pub threads: Option<usize>,
+    pub rack_model: Option<RackBelief>,
+    /// Let the analyser, which deals worlds that hold them, play a position
+    /// whose opponent tiles are known in part. The arena's bot keeps the
+    /// game path.
+    pub conditional: bool,
+}
+
+/// A turn's one answer.
+pub struct Played {
+    pub action: Action,
+    pub score: i32,
+    /// Nothing searched the move: it is the best static one.
+    pub fallback: bool,
+    pub trace: String,
+    /// Why the search failed, if it did.
+    pub error: Option<anyhow::Error>,
+    /// Who chose the move, and its model tag.
+    pub player: (String, String),
+    pub clock: clock::Spent,
+}
+
+/// What a turn's search brings back.
 enum Got {
-    Moved(Action, i32, String, (String, String)),
-    /// The build outlasted the deadline.
+    Moved(Action, i32, String),
+    /// The search valued no world: its first move, and why.
+    Unvalued(Action, i32, String),
+    /// The word lists or the player were still loading at the end.
     Loading,
-    /// The grant was spent (waiting for a stopped search) before the search.
-    Expired,
-    Stopped,
-    /// The search ran well past the deadline (never in a sound build).
-    Overran,
-    /// A stopped search was still finishing at the deadline.
+    /// An earlier, stopped search was still running at the end.
     Busy,
+    /// No time was left when the search could have started.
+    Spent,
     Failed(anyhow::Error),
+}
+
+/// How far a turn's search has got, for the thread that answers the turn.
+#[derive(Clone, Default)]
+struct Progress {
+    /// When the word lists and the player were there.
+    loaded: Option<Instant>,
+    /// When no earlier search was running any more.
+    free: Option<Instant>,
+    /// Who searches, once loaded.
+    searcher: (String, String),
+}
+
+/// A turn's search, run on a thread of its own with the turn's
+/// [`published::Board`] installed.
+struct Search {
+    data: Arc<Data>,
+    pos: Position,
+    /// The player, or `None` for the analyser.
+    source: Option<Source>,
+    orphans: Orphans,
+    progress: Arc<Mutex<Progress>>,
+    deadline: Deadline,
+    seed: u64,
+    threads: usize,
+    model: RackBelief,
+}
+
+impl Search {
+    fn run(self) -> Got {
+        let answered = published::answered_flag().unwrap_or_default();
+        let end = self.deadline.hard;
+        let note = |f: &dyn Fn(&mut Progress)| f(&mut self.progress.lock().unwrap_or_else(|p| p.into_inner()));
+        let player = match self.source {
+            None => None,
+            Some(Ok(built)) => Some(built),
+            Some(Err((builder, key))) => match builder.wait(&key, Some(end), Some(&answered), false) {
+                Some(Ok(built)) => Some(built),
+                Some(Err(e)) => return Got::Failed(e),
+                None => return Got::Loading,
+            },
+        };
+        // Searches use the word map and cannot see a stop while it builds.
+        if !self.data.words_ready(Some(end), &answered) {
+            return Got::Loading;
+        }
+        let searcher = player.as_ref().map_or_else(|| (ANALYSER.into(), String::new()), |(_, actual)| actual.clone());
+        note(&|p| {
+            p.loaded.get_or_insert_with(Instant::now);
+            p.searcher = searcher.clone();
+        });
+        if !wait_orphans(&self.orphans, end, &answered) {
+            return Got::Busy;
+        }
+        let now = Instant::now();
+        note(&|p| {
+            p.free.get_or_insert(now);
+        });
+        if now >= end {
+            return Got::Spent;
+        }
+        // A search that starts after its target still has until its end.
+        let deadline = if now < self.deadline.target { self.deadline } else { Deadline { target: end, ..self.deadline } };
+        // Only the search itself runs as an ordinary thread: one that is still
+        // waiting ends at once when its turn does, however loaded the machine,
+        // and holds up no later turn.
+        let ordinary = clock::Prompt::ordinary();
+        let got = match &player {
+            Some((player, _)) => champion_move(&self.data, player, &self.pos, deadline, self.seed, self.model).map(|(a, s, trace)| {
+                if trace.contains("crab-rounds=0 ") {
+                    Got::Unvalued(a, s, format!("the player ran past its deadline: no world finished in time ({trace})"))
+                } else {
+                    Got::Moved(a, s, trace)
+                }
+            }),
+            None => conditional_turn(&self.data, &self.pos, deadline.target, self.seed, self.threads, self.model).map(|(a, s, trace)| match trace {
+                Some(trace) => Got::Moved(a, s, trace),
+                None => Got::Unvalued(a, s, "no world finished in time".into()),
+            }),
+        };
+        drop(ordinary);
+        #[cfg(test)]
+        std::thread::sleep(Duration::from_millis(RETURN_DELAY_MS.load(Ordering::Relaxed)));
+        #[cfg(test)]
+        if HOLD_SEARCH.load(Ordering::Acquire) {
+            HELD.fetch_add(1, Ordering::AcqRel);
+            while HOLD_SEARCH.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            HELD.fetch_sub(1, Ordering::AcqRel);
+        }
+        got.unwrap_or_else(|e| if e.to_string() == BUSY { Got::Busy } else { Got::Failed(e) })
+    }
+}
+
+/// How a trace describes the leader a search had published.
+fn leader_text(l: &Leader, board: &published::Board) -> String {
+    // The search found the last move impossible: said here as its own trace
+    // would have.
+    let impossible = if board.impossible() { format!(" {}", crab_core::belief::snis::IMPOSSIBLE_LAST_MOVE) } else { String::new() };
+    format!("source={} rounds={} samples={} value={:.4}{impossible}", l.source, l.rounds, l.samples, l.mean)
 }
 
 /// The name a turn answered by the best static move goes by: nothing
 /// searched it.
 pub const STATIC: &str = "static-fallback";
 
-/// What a game-turn job reports at its end.
-pub enum TurnEnd {
-    /// The player's own move: (action, score, trace).
-    Played(Action, i32, String),
-    /// Stopped: the analyser's best valued move so far, with its trace.
-    Stopped(Action, i32, String),
-    /// The best static move, and why: stopped before a player that cannot
-    /// report early finished, no world valued in time, or the player's
-    /// build outlasted the grant.
-    Static(Action, i32, String),
-    /// The player failed: the error and the best static move.
-    Failed(anyhow::Error, Action, i32),
-}
-
-impl TurnEnd {
-    /// The same end, with `note` appended to its trace.
-    fn noting(self, note: &str) -> Self {
-        match self {
-            TurnEnd::Played(a, s, t) => TurnEnd::Played(a, s, format!("{t} {note}")),
-            TurnEnd::Stopped(a, s, t) => TurnEnd::Stopped(a, s, format!("{t} {note}")),
-            TurnEnd::Static(a, s, t) => TurnEnd::Static(a, s, format!("{t} {note}")),
-            failed @ TurnEnd::Failed(..) => failed,
-        }
-    }
-
-    /// (action, score, the static fallback, trace)
-    pub fn parts(self) -> (Action, i32, bool, String, Option<anyhow::Error>) {
-        match self {
-            TurnEnd::Played(a, s, t) => (a, s, false, t, None),
-            TurnEnd::Stopped(a, s, t) => (a, s, false, t, None),
-            TurnEnd::Static(a, s, why) => (a, s, true, format!("the best static move: {why}"), None),
-            TurnEnd::Failed(e, a, s) => (a, s, true, "the turn failed: the best static move".into(), Some(e)),
-        }
-    }
-}
-
-/// The best static move (score plus leave), pass only when nothing else is
-/// legal: the answer when a search cannot give its own.
 impl Data {
     /// Build the word map on a thread of its own. Searches use it and cannot
     /// see `stop` while it builds, so they wait for it first (`words_ready`).
@@ -501,16 +441,10 @@ impl Data {
     }
 }
 
+/// The best move by static equity, pass only when nothing else is legal: the
+/// answer when a search cannot give its own.
 pub fn static_best(data: &Data, pos: &Position) -> (Action, i32) {
     pos.view().map_or((Action::Pass, 0), |v| crab_core::player::unsearched_move(&data.kwg, &data.klv, &v))
-}
-
-/// A one-line final report on the best static move, for a search that
-/// failed (`stop` "error") before it could report. The line is unvalued
-/// (`worlds` 0) and shows the static fallback: a gain of its score and an
-/// even chance.
-pub fn static_report(data: &Data, pos: &Position, start: Instant, stop: &'static str) -> Report {
-    static_report_among(data, pos, &[], start, stop)
 }
 
 /// The best static move among `moves` (the request's candidate list), or
@@ -528,7 +462,10 @@ fn static_best_among(data: &Data, pos: &Position, moves: &[(Action, i32)]) -> (A
         .unwrap_or(first)
 }
 
-/// [`static_report`] restricted to `moves`, if any are given.
+/// A one-line final report on the best static move (among `moves`, if any are
+/// given), for a search that failed (`stop` "error") before it could report.
+/// The line is unvalued (`worlds` 0) and shows the static fallback: a gain of
+/// its score and an even chance.
 fn static_report_among(data: &Data, pos: &Position, moves: &[(Action, i32)], start: Instant, stop: &'static str) -> Report {
     let (action, score) = static_best_among(data, pos, moves);
     let mut leave = pos.racks()[0];
@@ -559,10 +496,10 @@ pub fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
 pub type Orphans = Arc<Mutex<Vec<JoinHandle<()>>>>;
 
 /// The one wait every deadline goes through: `ready` is polled until it
-/// gives a value, `until` passes, or `stop` is set. Windows' timed waits
-/// wake in ~15.6 ms steps, so this sleeps 1 ms at a time only while more
-/// than 20 ms remain and yields for the rest: it returns within
-/// microseconds of `until`. Without `until` it sleeps between polls.
+/// gives a value, `until` passes, or `stop` is set. It sleeps 1 ms at a time
+/// while more than 3 ms remain and gives way to other threads for the rest:
+/// it returns within microseconds of `until`. Without `until` it sleeps
+/// between polls.
 pub(super) fn wait_until<T>(until: Option<Instant>, stop: Option<&AtomicBool>, ready: impl FnMut() -> Option<T>) -> Option<T> {
     wait_for(until, true, stop, ready)
 }
@@ -584,25 +521,16 @@ fn wait_for<T>(until: Option<Instant>, precise: bool, stop: Option<&AtomicBool>,
         let now = Instant::now();
         match until {
             Some(u) if now >= u => return None,
-            Some(u) if precise && u - now <= Duration::from_millis(20) => std::thread::yield_now(),
+            Some(u) if precise && u - now <= Duration::from_millis(3) => clock::pause(),
             _ => std::thread::sleep(Duration::from_millis(1)),
         }
     }
 }
 
 /// Wait until no stopped search is still running, so at most one search
-/// runs at a time, charged to `deadline`. `stop` ends the wait. A search
-/// still running at `deadline` is the error `BUSY`: the turn then answers
-/// with the best static move, never with an error.
-pub(super) fn wait_orphans(orphans: &Orphans, deadline: Instant, stop: Option<&AtomicBool>) -> Result<()> {
-    let free = wait_until(Some(deadline), stop, || orphans.lock().expect("orphans").iter().all(JoinHandle::is_finished).then_some(()));
-    ensure!(!stop.is_some_and(|s| s.load(Ordering::Relaxed)), "busy stopped while a stopped search was finishing");
-    free.context(BUSY)
-}
-
-/// A twentieth of a grant (1 to 20 ms), kept back to send the answer.
-fn reserve(deadline: Instant) -> Duration {
-    (deadline.saturating_duration_since(Instant::now()) / 20).clamp(Duration::from_millis(1), Duration::from_millis(20))
+/// runs at a time: whether that came by `deadline`. `stop` ends the wait.
+fn wait_orphans(orphans: &Orphans, deadline: Instant, stop: &AtomicBool) -> bool {
+    wait_until(Some(deadline), Some(stop), || orphans.lock().expect("orphans").iter().all(JoinHandle::is_finished).then_some(())).is_some()
 }
 
 /// A built player and who it really runs as, with its model tag.
@@ -888,15 +816,88 @@ fn build_player(player: &str, klv: &Path, threads: usize) -> Result<Built> {
     Ok((Arc::new(Mutex::new(built)), (actual.player, tag)))
 }
 
-/// The opponent's tiles are known in part with tiles still in the bag: only
-/// the classical analyser deals worlds that hold them. (With the bag empty
-/// the opponent holds every unseen tile in any case.)
+/// The opponent's tiles are known in part with tiles still in the bag: the
+/// analysers deal worlds that hold them, and play the turn too. (With the
+/// bag empty the opponent holds every unseen tile in any case.)
 pub fn knows_opponent_tiles(pos: &Position) -> bool {
     !pos.opponent_pins().is_empty()
 }
 
 /// The analyser's name on the wire.
 pub const ANALYSER: &str = "anytime-analysis";
+
+/// The search a report's numbers come from: the hybrid's net, or the
+/// classical analysis (the hybrid's opening included).
+fn searched_by(who: &(String, String)) -> &str {
+    if who.0 == CHAMPION { ANALYSER } else { &who.0 }
+}
+
+/// The table's heading in the text modes when the hybrid was asked for.
+fn searched_line(r: &Report, who: &(String, String)) -> String {
+    if who.0 == CHAMPION && who.1.is_empty() {
+        return String::new();
+    }
+    let failed = if r.stop.is_some() && gpu_failure_untold() { format!("{}\n", gpu_failed_notice()) } else { String::new() };
+    format!("{failed}searched by {}{}\n", searched_by(who), who.1)
+}
+
+/// How an analysis deals the opponent's rack: by the rack model, around the
+/// tiles known to be on it. The default deals uniformly.
+#[derive(Default)]
+struct RootDeals {
+    /// A weighted mode on a pinned position runs SNIS over the pinned deal's
+    /// joint (split, L') densities. A deal without them, and every unweighted
+    /// mode, deals the pinned law unweighted (a weighted mode then reads as
+    /// its unweighted counterpart in `PinnedRack::prepare`).
+    pinned_snis: Option<crab_core::belief::snis::Pinned>,
+    pinned: Option<crab_core::belief::pins::PinnedRack>,
+    belief: Option<crab_core::belief::RootBelief>,
+}
+
+impl RootDeals {
+    /// Read the opponent's last move. Inference stops at its rack limit or a
+    /// share of the time to `deadline`; a search without a time limit gives
+    /// it a fixed minute, which the rack limit ends first in practice.
+    /// Tiles known on the opponent's rack (the CGP's opponent field and the
+    /// analyst's pins) are on it in every world, and the rack model deals
+    /// the rest given them (crab_core::belief::pins).
+    fn prepare(data: &Data, pos: &Position, view: &crab_core::player::View, model: RackBelief, seed: u64, deadline: Instant) -> Self {
+        use crab_core::belief::{RootBelief, pins::PinnedRack, snis};
+        let pins = pos.opponent_pins();
+        if pins.is_empty() {
+            return Self { pinned_snis: None, pinned: None, belief: RootBelief::prepare(&data.kwg, &data.klv, view, model, seed, deadline) };
+        }
+        let pinned_snis = snis::Pinned::prepare(&data.kwg, &data.klv, view, model, &pins, seed, deadline);
+        let pinned = pinned_snis.is_none().then(|| PinnedRack::prepare(&data.kwg, &data.klv, view, model, &pins, seed, deadline));
+        Self { pinned_snis, pinned, belief: None }
+    }
+
+    /// World `world`'s rack, or `None` for a uniform deal.
+    fn sample(&self, world: u64, rng: &mut Rng) -> Option<crab_core::belief::snis::TracedLeave> {
+        match (&self.pinned_snis, &self.pinned) {
+            (Some(p), _) => Some(p.sample_world(world, rng)),
+            (None, Some(p)) => Some(crab_core::belief::snis::TracedLeave { rack: p.sample(rng), leave: [0; 27], log_ratio: 0., scored: false }),
+            (None, None) => self.belief.as_ref().map(|b| b.sample_world(world, rng)),
+        }
+    }
+
+    /// The worlds are not dealt uniformly.
+    fn informed(&self) -> bool {
+        self.pinned_snis.is_some() || self.pinned.is_some() || self.belief.is_some()
+    }
+
+    fn weigher<'a>(&'a self, data: &'a Data) -> Option<crab_core::belief::snis::Weigher<'a>> {
+        use crab_core::belief::snis;
+        match &self.pinned_snis {
+            Some(p) => Some(p.weigher(&data.kwg, &data.klv, snis::threads())),
+            None => self.belief.as_ref().and_then(|b| b.weigher(&data.kwg, &data.klv, snis::threads())),
+        }
+    }
+
+    fn approximate(&self) -> bool {
+        self.pinned.as_ref().is_some_and(|p| p.approximate())
+    }
+}
 
 /// A classical analysis of `pos`, run on this thread: the move list, the
 /// known opponent tiles in every world, and otherwise the rack model's deals.
@@ -937,41 +938,23 @@ fn classical(
         answer(&r);
         tick += interval;
     }
-    // The posterior over the opponent's rack from their last move.
-    // Inference stops at its rack limit or a share of the time; a search
-    // without a time limit gives it a fixed minute, which the rack limit
-    // ends first in practice.
     let deadline = until.unwrap_or(start + Duration::from_secs(60));
-    // Tiles known on the opponent's rack (the CGP's opponent field and the
-    // analyst's pins) are on it in every world, and the rack model deals
-    // the rest given them (crab_core::belief::pins).
-    let pins = pos.opponent_pins();
-    // A weighted mode on a pinned position runs SNIS over the pinned deal's
-    // joint (split, L') densities. A deal without them, and every unweighted
-    // mode, deals the pinned law unweighted (a weighted mode then reads as
-    // its unweighted counterpart in `PinnedRack::prepare`).
-    use crab_core::belief::snis;
-    let pinned_snis = (!pins.is_empty())
-        .then(|| snis::Pinned::prepare(&data.kwg, &data.klv, &view, model, &pins, req.seed, deadline))
-        .flatten();
-    let pinned = (!pins.is_empty() && pinned_snis.is_none())
-        .then(|| crab_core::belief::pins::PinnedRack::prepare(&data.kwg, &data.klv, &view, model, &pins, req.seed, deadline));
-    let belief = if pins.is_empty() {
-        crab_core::belief::RootBelief::prepare(&data.kwg, &data.klv, &view, model, req.seed, deadline)
-    } else {
-        None
-    };
-    let sampler = |world: u64, rng: &mut Rng| match (&pinned_snis, &pinned) {
-        (Some(p), _) => Some(p.sample_world(world, rng)),
-        (None, Some(p)) => Some(snis::TracedLeave { rack: p.sample(rng), leave: [0; 27], log_ratio: 0., scored: false }),
-        (None, None) => belief.as_ref().map(|b| b.sample_world(world, rng)),
-    };
+    // At bags 1 to 7 every rack the opponent can hold is weighed, in a
+    // quarter of the time at most.
+    use crab_core::belief::late;
+    let racks = (1..=late::MOST_BAG).contains(&pos.bag()?).then(|| {
+        let by = until.map_or(deadline, |u| start + u.saturating_duration_since(start) / 4);
+        let pins = pos.opponent_pins();
+        late::RackWeights::of(&data.kwg, &data.klv, &view, model, (!pins.is_empty()).then_some(&pins), by, threads)
+    });
+    // Read in time and still without the static part: no rack could have
+    // played the last move.
+    let unread = racks.as_ref().is_some_and(|r| r.basis() == late::Basis::Proposal) && until.is_none_or(|u| Instant::now() < u);
+    let deals = if racks.is_some() { RootDeals::default() } else { RootDeals::prepare(data, pos, &view, model, req.seed, deadline) };
+    let sampler = |world: u64, rng: &mut Rng| deals.sample(world, rng);
     // A weighted belief's worlds are scored for their likelihood as the
     // analysis runs; every mean, gap and SE applies the weights.
-    let weigher = match &pinned_snis {
-        Some(p) => Some(p.weigher(&data.kwg, &data.klv, snis::threads())),
-        None => belief.as_ref().and_then(|b| b.weigher(&data.kwg, &data.klv, snis::threads())),
-    };
+    let weigher = deals.weigher(data);
     let settings = Settings {
         width,
         moves,
@@ -981,16 +964,19 @@ fn classical(
         interval: Duration::from_millis(req.interval_ms.clamp(50, 60_000)),
         max_level: req.max_level,
         plies: req.plies,
-        sampler: (belief.is_some() || pinned.is_some() || pinned_snis.is_some()).then_some(&sampler as &analysis::RackSampler),
+        sampler: deals.informed().then_some(&sampler as &analysis::RackSampler),
         weigher: weigher.as_ref(),
+        racks: racks.as_ref(),
+        // A width the user named is kept.
+        widen: req.width.is_none(),
         summaries: req.summaries,
         ..Settings::default()
     };
     let limits = Limits { stop: flag, until, leader_worlds: req.worlds, threshold_z: req.threshold_z };
     // Every report's time runs from `start` (the request's arrival), set-up
     // included.
-    let rack_approximate = pinned.as_ref().is_some_and(|p| p.approximate());
-    let impossible = || weigher.as_ref().is_some_and(|w| w.likelihood.impossible());
+    let rack_approximate = deals.approximate();
+    let impossible = || unread || weigher.as_ref().is_some_and(|w| w.likelihood.impossible());
     let mut timed = |r: &Report| {
         let mut r = r.clone();
         r.elapsed = start.elapsed();
@@ -1023,6 +1009,8 @@ pub struct Engine {
     pub cursor: usize,
     pub running: Option<Running>,
     pub orphans: Orphans,
+    /// The thread that sees to the running analysis's answer.
+    watch: Option<JoinHandle<()>>,
     /// Builds the game player, one at a time, and keeps the one finished
     /// player with who it really runs as (read once when built: a stopped
     /// search may still hold the player's lock, and the reader never waits
@@ -1031,7 +1019,14 @@ pub struct Engine {
     pub builder: Arc<Builder>,
     /// This session's timed turns answered late: see [`Late`].
     pub late: Arc<Late>,
+    /// The best static move of the last position asked about, and what it is
+    /// the best move of.
+    still: Option<(Arc<Data>, View, Still)>,
 }
+
+/// A position's best static move, worked out on a thread of its own as soon as
+/// the position is set, so that a turn of a millisecond has it at hand.
+type Still = Arc<OnceLock<(Action, i32)>>;
 
 /// Timed turns whose search had not returned at the deadline: answered with
 /// the leader the search had published (`partial`), or, with none published,
@@ -1048,6 +1043,20 @@ impl Late {
     }
 }
 
+/// How long after its `movetime` or a `stop` an analysis may still answer by itself: the
+/// worlds in progress then usually finish within a few ms.
+const GRACE: Duration = Duration::from_millis(20);
+
+/// What an analysis shares with the thread that watches its time and `stop`.
+struct Answers<F> {
+    sink: F,
+    latest: Option<(Report, (String, String))>,
+    /// When a progress report last went out.
+    sent: Instant,
+    /// The final report is out, or on its way.
+    ended: bool,
+}
+
 /// Tests only: hold a turn's search result this long after the search
 /// returns, as a loaded scheduler can.
 #[cfg(test)]
@@ -1060,31 +1069,13 @@ pub(super) static HOLD_SEARCH: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 pub(super) static HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Tests only: while set, a classical analysis holds back its final report.
+#[cfg(test)]
+pub(super) static HOLD_ANALYSIS: AtomicBool = AtomicBool::new(false);
+
 /// Why a turn answers with the best static move when its grant was spent
-/// before it could search: already at its start, or behind a stopped search
-/// that ended after the turn could still have started its own.
+/// before it could search.
 pub(super) const SPENT: &str = "the player ran past its deadline: the grant was spent before it could search";
-
-/// Whether a stopped search is still running.
-fn orphans_running(orphans: &Orphans) -> bool {
-    orphans.lock().expect("orphans").iter().any(|h| !h.is_finished())
-}
-
-/// A turn behind a stopped search: None once it has ended in time to
-/// search (by `deadline` less the answer's reserve), else why the turn
-/// answers with the best static move, decided at `deadline` itself: busy
-/// while the stopped search still runs then, else the grant was spent.
-/// `stop` ends the wait.
-fn blocked_until(orphans: &Orphans, deadline: Instant, stop: &AtomicBool) -> Option<String> {
-    let free = || (!orphans_running(orphans)).then_some(());
-    let start_by = deadline.checked_sub(reserve(deadline)).unwrap_or(deadline);
-    if wait_until(Some(start_by), Some(stop), &free).is_some() {
-        return None;
-    }
-    let stopped = || stop.load(Ordering::Relaxed);
-    let freed = !stopped() && wait_until(Some(deadline), Some(stop), &free).is_some();
-    Some(if stopped() { "stopped before the player finished".into() } else if freed { SPENT.into() } else { busy_notice() })
-}
 
 impl Engine {
     /// Which RackNet runs for the loaded lexicon, or ignoring the lexicon
@@ -1106,13 +1097,30 @@ impl Engine {
             lexicon: opts.lexicon.to_ascii_uppercase(),
             data: None, data_dir: opts.data.clone(), library: Default::default(), threads: opts.threads, rack_model: opts.rack_model,
             player: opts.player.clone(), position: None, game: Vec::new(), cursor: 0, running: None,
-            orphans: Default::default(), builder: Arc::new(Builder::new()), late: Default::default(),
+            orphans: Default::default(), watch: None, builder: Arc::new(Builder::new()), late: Default::default(), still: None,
+        }
+    }
+
+    /// A second engine on this one's word lists, player, settings and game,
+    /// for a job that runs several searches while the reader stays free. It
+    /// waits for this engine's stopped searches, and this one for its.
+    pub fn twin(&self) -> Self {
+        Self {
+            data: self.data.clone(), data_dir: self.data_dir.clone(), library: self.library.clone(), lexicon: self.lexicon.clone(),
+            threads: self.threads, rack_model: self.rack_model, player: self.player.clone(), position: self.position.clone(),
+            game: self.game.clone(), cursor: self.cursor, running: None, orphans: self.orphans.clone(), watch: None,
+            builder: self.builder.clone(), late: self.late.clone(), still: None,
         }
     }
 
     /// The current data: the lexicon of the position, or the one last set.
     pub fn data(&self) -> Result<Arc<Data>> {
         self.data.clone().context("no-position")
+    }
+
+    /// The name of the word list in use.
+    pub fn lexicon_here(&self) -> String {
+        self.data.as_ref().map_or_else(|| self.lexicon.clone(), |d| d.lexicon.clone())
     }
 
     /// The data for `lexicon`, loaded the first time; the current data and
@@ -1176,10 +1184,15 @@ impl Engine {
     }
 
     pub fn busy(&mut self) -> bool {
-        self.reap();
-        if self.running.as_ref().is_some_and(|r| r.done.load(Ordering::Acquire) || r.handle.is_finished()) {
-            Self::join(self.running.take().unwrap());
+        // A job that has answered may still be ending: the next search waits
+        // for it, the reader does not.
+        if let Some(r) = self.running.take_if(|r| r.done.load(Ordering::Acquire) || r.handle.is_finished()) {
+            self.orphans.lock().expect("orphans").push(r.handle);
         }
+        if self.running.is_none() {
+            self.orphans.lock().expect("orphans").extend(self.watch.take());
+        }
+        self.reap();
         self.running.is_some()
     }
 
@@ -1194,10 +1207,10 @@ impl Engine {
     /// searching. Errors wait for the turn that needs the player.
     /// Before any position, the session's lexicon is read here too, so a
     /// `position` and `go` sent together after `readyok` find it loaded.
-    pub fn warm(&mut self) {
-        if self.data.is_none() {
-            let _ = self.use_lexicon(&self.lexicon.clone());
-        }
+    /// The error when it cannot be read or fetched: `isready` says it, and
+    /// answers all the same.
+    pub fn warm(&mut self) -> Option<anyhow::Error> {
+        let missing = if self.data.is_none() { self.use_lexicon(&self.lexicon.clone()).err() } else { None };
         if let Some(d) = &self.data {
             d.kwg.word_map();
         }
@@ -1207,17 +1220,49 @@ impl Engine {
                 let _ = self.builder.wait(&key, None, None, false);
             }
         }
+        missing
     }
 
-    /// Start building the player the current settings need, without
-    /// waiting: `position` and setting the engine call it, so the reader
-    /// stays free and a `go` sent at once finds it loaded or loading.
+    /// The best static move of `view`, worked out or on its way.
+    fn still(&mut self, data: &Arc<Data>, view: &View) -> Still {
+        let key = |v: &View| (v.board, v.rack, v.unseen, v.opponent_rack_size, v.scores, v.scoreless);
+        if let Some((d, v, still)) = &self.still
+            && Arc::ptr_eq(d, data)
+            && key(v) == key(view)
+        {
+            return still.clone();
+        }
+        let still = Still::default();
+        self.still = Some((data.clone(), view.clone(), still.clone()));
+        let (cell, data, view) = (still.clone(), data.clone(), view.clone());
+        clock::Prompt::spawn(move || {
+            cell.get_or_init(|| crab_core::player::unsearched_move(&data.kwg, &data.klv, &view));
+        });
+        still
+    }
+
+    /// Start building the player the current settings need, and working out
+    /// the position's best static move, without waiting: `position` and
+    /// setting the engine call it, so the reader stays free and a `go` sent
+    /// at once finds them there or on their way.
     pub fn start_load(&mut self) {
+        if let (Ok(data), Some(Ok(view))) = (self.data(), self.position.as_ref().map(Position::view)) {
+            self.still(&data, &view);
+        }
         if !self.busy() {
             if let Ok(key) = self.key(self.threads) {
                 self.builder.request(&key);
             }
         }
+    }
+
+    /// Who plays a turn on the current settings, once the word lists and the
+    /// player are loaded.
+    pub fn ready(&self) -> Option<String> {
+        let data = self.data.as_ref()?;
+        data.kwg.cached_word_map()?;
+        let (name, tag) = runs_as(self.builder.ready(&self.key(self.threads).ok()?)?.1);
+        Some(format!("{name}{tag}, {}, {} threads", data.lexicon, self.threads))
     }
 
     /// The running job ends on its own.
@@ -1229,20 +1274,26 @@ impl Engine {
     pub fn finish(&mut self) {
         match self.running.take() {
             Some(r) if r.limited => Self::join(r),
-            Some(r) => {
-                r.stop.store(true, Ordering::Relaxed);
-                Self::join(r);
+            endless => {
+                self.running = endless;
+                self.stop();
             }
-            None => {}
         }
     }
 
-    /// Stop the running job; it answers at once (a game turn with its
-    /// fallback move) and is joined.
+    /// Stop the running job, and return once its answer is out: a game turn's
+    /// with its leader, an analysis's with its latest report. An analysis may
+    /// then still be ending, as `busy` says.
     pub fn stop(&mut self) {
         if let Some(r) = self.running.take() {
             r.stop.store(true, Ordering::Relaxed);
-            Self::join(r);
+            match self.watch.take() {
+                Some(watch) => {
+                    let _ = watch.join();
+                    self.orphans.lock().expect("orphans").push(r.handle);
+                }
+                None => Self::join(r),
+            }
         }
         self.reap();
     }
@@ -1344,42 +1395,23 @@ impl Engine {
         Ok(pos)
     }
 
-    /// The game player for the current data, built for `threads`, and who
-    /// it really runs as (a neural player without a usable GPU runs as
-    /// crab-deep-v2) with ` model=<sha8>` for a net; waited for.
-    fn built(&mut self, threads: usize) -> Result<Built> {
+    /// The game player for the current data, built for `threads`, waited for.
+    #[cfg(test)]
+    pub fn champion(&mut self, threads: usize) -> Result<Arc<Mutex<crate::crab::Crab>>> {
         let key = self.key(threads)?;
         self.builder.request(&key);
-        self.builder.wait(&key, None, None, false).context("x-crab-internal the player build was replaced")?
-    }
-
-    pub fn champion(&mut self, threads: usize) -> Result<Arc<Mutex<crate::crab::Crab>>> {
-        Ok(self.built(threads)?.0)
-    }
-
-    pub fn actual(&mut self, threads: usize) -> Result<(String, String)> {
-        Ok(runs_as(self.built(threads)?.1))
-    }
-
-    /// Who plays a game turn on the current position: the analyser when the
-    /// opponent's tiles are known in part, else the player.
-    pub fn turn_player(&mut self, threads: usize) -> Result<(String, String)> {
-        if knows_opponent_tiles(self.position()?) {
-            return Ok((ANALYSER.into(), String::new()));
-        }
-        self.actual(threads)
+        Ok(self.builder.wait(&key, None, None, false).context("x-crab-internal the player build was replaced")??.0)
     }
 
     /// Where an analysis goes, without waiting: `None` for the classical
     /// analyser (crab-deep-v2's), else the hybrid's player, built or still
-    /// building. The hybrid takes bags 8 and up on its own field when the
-    /// request asks only what it does; its job waits for a build itself,
-    /// watching `stop` and its time, and runs the classical analysis on the
-    /// time left if the player turns out to be crab-deep-v2 (no usable GPU).
+    /// building. The hybrid takes bags 8 and up unless the request is
+    /// `classical_only`; its job waits for a build itself, analysing
+    /// classically meanwhile, and goes on so if the player turns out to be
+    /// crab-deep-v2 (no usable GPU).
     fn route(&mut self, req: &Request) -> Result<Option<Source>> {
         let pos = self.position()?;
-        let (bag, known) = (pos.bag()?, knows_opponent_tiles(pos));
-        if self.player == CHAMPION || bag < 8 || known || req.classical_only() {
+        if self.player == CHAMPION || pos.bag()? < 8 || req.classical_only() {
             return Ok(None);
         }
         let key = self.key(req.threads.unwrap_or(self.threads))?;
@@ -1405,282 +1437,248 @@ impl Engine {
         })
     }
 
-    /// The player's move for the current position within `ms`, blocking.
-    /// Returns (action, score, trace). With `conditional`, a position whose
-    /// opponent tiles are known in part is played by the analyser, which
-    /// deals worlds that hold them; the arena's bot keeps the game path.
-    /// The clock starts once the word map and the player are loaded, so a
-    /// session's first turn has its whole time to search.
-    pub fn champion_turn(&mut self, ms: u64, seed: u64, conditional: bool) -> Result<(Action, i32, String)> {
-        let pos = self.position()?.clone();
-        pos.whole_rack()?;
-        let data = self.data()?;
-        let conditional = conditional && knows_opponent_tiles(&pos);
-        data.kwg.word_map();
-        let player = if conditional { None } else { Some(self.champion(self.threads)?) };
-        let deadline = Instant::now() + Duration::from_millis(ms.max(1));
-        // Behind a stopped search: the best static move, found first so it
-        // is ready at the deadline, unless the search ends in time.
-        if orphans_running(&self.orphans) {
-            let (a, s) = static_best(&data, &pos);
-            if let Some(why) = blocked_until(&self.orphans, deadline, &AtomicBool::new(false)) {
-                return Ok((a, s, format!("the best static move: {why}")));
-            }
-        }
-        let Some(player) = player else {
-            let r = conditional_turn(&data, &pos, deadline, seed, self.threads, self.rack_model, &AtomicBool::new(false))?;
-            let l = &r.lines[0];
-            return Ok((l.action, l.score, conditional_trace(&r)));
-        };
-        let (action, score, mut trace) = champion_move(&data, &player, &pos, deadline, seed, self.rack_model)?;
-        if gpu_failure_untold() {
-            trace += &format!(" {GPU_FAILED}");
-        }
-        Ok((action, score, trace))
+    /// Play a turn and wait for its answer.
+    pub fn play(&mut self, turn: TurnRequest) -> Result<Played> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.start_turn(turn, move |played| {
+            let _ = tx.send(played);
+        })?;
+        rx.recv().context("x-crab-internal the turn ended without an answer")
     }
 
-    /// Start the player's turn in the background. `stop` answers at once
-    /// with the best static move; the player's search, which cannot be
-    /// interrupted without changing the game path, finishes on its own and is
-    /// joined later. `deadline` runs from the command's arrival: building
-    /// the player and waiting for a stopped search are charged to it, and a
-    /// build that outlasts it answers with the static fallback. `end` gets
-    /// exactly one TurnEnd.
-    pub fn start_turn(&mut self, deadline: Instant, seed: u64, threads: Option<usize>, model: Option<RackBelief>, end: impl FnOnce(TurnEnd, (String, String)) + Send + 'static) -> Result<()> {
+    /// Start a game turn in the background; `end` gets its one answer, in time
+    /// whatever the search does. A search still running then (after a `stop`,
+    /// or late) is told so and ends on its own; the turn answers with the
+    /// leader it had published, or with the best static move, and the next
+    /// search waits for it. Loading the player and waiting for a stopped
+    /// search are on the turn's clock, and its report says how much they took.
+    pub fn start_turn(&mut self, turn: TurnRequest, end: impl FnOnce(Played) + Send + 'static) -> Result<()> {
         ensure!(!self.busy(), "busy");
         // A root that dealt from the fallback while RackNet V2 resolved
         // marks the turn's trace.
         let base = crab_core::belief::multiset::resolving_fallbacks();
-        let end = move |outcome: TurnEnd, player| {
-            let resolving = crab_core::belief::multiset::resolving_fallbacks() > base;
-            let outcome = if resolving { outcome.noting(RACKNET_RESOLVING) } else { outcome };
-            end(if gpu_failure_untold() { outcome.noting(GPU_FAILED) } else { outcome }, runs_as(player))
-        };
         let pos = self.position()?.clone();
         pos.whole_rack()?;
+        let view = pos.view()?;
         let data = self.data()?;
-        let model = model.unwrap_or(self.rack_model);
+        let model = turn.rack_model.unwrap_or(self.rack_model);
         if uses_racknet(model) {
             crab_core::belief::multiset::resolve_in_background();
         }
-        let threads = threads.unwrap_or(self.threads);
+        let threads = turn.threads.unwrap_or(self.threads);
+        // The analyser, or the player: built, or still building (from
+        // `position`), in which case the turn waits for it on its own clock.
+        let source = if turn.conditional && knows_opponent_tiles(&pos) {
+            None
+        } else {
+            let key = self.key(threads)?;
+            if let Some(e) = self.builder.take_failure(&key) {
+                bail!(e);
+            }
+            self.builder.request(&key);
+            Some(self.builder.ready(&key).ok_or_else(|| (self.builder.clone(), key)))
+        };
+        let allotted = turn.time.allot(turn.arrived, turn.default_ms, &view);
+        let still = self.still(&data, &view);
+        // Nothing to load or to wait for: said now, not when the search's
+        // thread first runs.
+        let now = Instant::now();
+        let mut progress = Progress::default();
+        let here = match &source {
+            None => Some((ANALYSER.to_string(), String::new())),
+            Some(Ok(built)) => Some(built.1.clone()),
+            Some(Err(_)) => None,
+        };
+        if let Some(searcher) = here
+            && data.kwg.cached_word_map().is_some()
+        {
+            let free = self.orphans.lock().expect("orphans").iter().all(JoinHandle::is_finished);
+            progress = Progress { loaded: Some(now), free: free.then_some(now), searcher };
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
-        let (flag, finished) = (stop.clone(), done.clone());
-        if knows_opponent_tiles(&pos) {
-            // The analyser plays it, conditioned on the known tiles; it
-            // answers `stop` itself with its best move so far. Behind a
-            // stopped search it waits for it as the player's turn does.
-            let orphans = self.orphans.clone();
-            let handle = std::thread::spawn(move || {
-                if orphans_running(&orphans) {
-                    let fallback = {
-                        let (data, pos) = (data.clone(), pos.clone());
-                        std::thread::spawn(move || static_best(&data, &pos))
-                    };
-                    if let Some(why) = blocked_until(&orphans, deadline, &flag) {
-                        let (a, s) = fallback.join().unwrap_or_else(|_| static_best(&data, &pos));
-                        finished.store(true, Ordering::Release);
-                        end(TurnEnd::Static(a, s, why), (STATIC.into(), String::new()));
-                        return;
-                    }
-                }
-                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| conditional_turn(&data, &pos, deadline, seed, threads, model, &flag)));
-                let outcome = match ran.unwrap_or_else(|p| Err(anyhow!("x-crab-internal {}", panic_text(&*p)))) {
-                    // No world valued any move: its first line is the static
-                    // order's, and says so.
-                    Ok(r) if r.lines[0].worlds == 0 => TurnEnd::Static(r.lines[0].action, r.lines[0].score, "no world finished in time".into()),
-                    Ok(r) if r.stop == Some("stop") => TurnEnd::Stopped(r.lines[0].action, r.lines[0].score, format!("stopped: {}", conditional_trace(&r))),
-                    Ok(r) => TurnEnd::Played(r.lines[0].action, r.lines[0].score, conditional_trace(&r)),
-                    Err(e) => {
-                        let (fallback, fallback_score) = static_best(&data, &pos);
-                        TurnEnd::Failed(e, fallback, fallback_score)
-                    }
-                };
-                finished.store(true, Ordering::Release);
-                let by = if matches!(outcome, TurnEnd::Static(..) | TurnEnd::Failed(..)) { STATIC } else { ANALYSER };
-                end(outcome, (by.into(), String::new()));
-            });
-            self.running = Some(Running { stop, done, handle, limited: true });
-            return Ok(());
-        }
-        // The player: built, or still building (from `position`), in which
-        // case the turn waits for it on its own clock.
-        let key = self.key(threads)?;
-        if let Some(e) = self.builder.take_failure(&key) {
-            bail!(e);
-        }
-        self.builder.request(&key);
-        let source = self.builder.ready(&key).ok_or_else(|| (self.builder.clone(), key.clone()));
-        let orphans = self.orphans.clone();
-        // A twentieth of the grant (1 to 20 ms) is kept back to send the
-        // answer: the search ends then, the answer by the deadline.
-        let search_until = deadline.checked_sub(reserve(deadline)).unwrap_or(deadline);
-        // A grant already spent when the turn starts searches nothing, and
-        // its answer says so (not an overrun).
-        let spent = Instant::now() >= search_until;
-        // The search posts its leader here as it goes; a turn whose search
-        // has not returned by the deadline answers with it.
-        let board = Arc::new(crab_core::player::published::Board::for_root(&pos.view()?));
-        let searcher: Arc<Mutex<Option<(String, String)>>> = Arc::default();
-        let late = self.late.clone();
-        let handle = std::thread::spawn(move || {
+        let (flag, finished, orphans, late) = (stop.clone(), done.clone(), self.orphans.clone(), self.late.clone());
+        let handle = clock::Prompt::spawn(move || {
+            // The search posts its leader here as it goes, and learns here
+            // that the turn was answered.
+            let board = Arc::new(published::Board::for_root(&view));
+            let progress = Arc::new(Mutex::new(progress));
             let (tx, rx) = std::sync::mpsc::channel();
-            let (d, p, waiting, stopped) = (data.clone(), pos.clone(), orphans.clone(), flag.clone());
-
-            let (posted, who) = (board.clone(), searcher.clone());
-            let worker = std::thread::spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Got {
-                    let (player, actual) = match source {
-                        Ok(built) => built,
-                        Err((builder, key)) => match builder.wait(&key, Some(deadline), Some(&stopped), true) {
-                            Some(Ok(built)) => built,
-                            Some(Err(e)) => return Got::Failed(e),
-                            None if stopped.load(Ordering::Relaxed) => return Got::Stopped,
-                            // Still loading at the deadline: the static move.
-                            None => return Got::Loading,
-                        },
-                    };
-                    *who.lock().unwrap_or_else(|p| p.into_inner()) = Some(actual.clone());
-                    let played = wait_orphans(&waiting, search_until, Some(&stopped)).and_then(|()| {
-                        // Checked again just before the search: a stop or a
-                        // spent grant never starts one.
-                        // The word map first (it may still be building after
-                        // a load); waiting for it watches the stop and the clock.
-                        let ready = d.words_ready(Some(search_until), &stopped);
-                        ensure!(!stopped.load(Ordering::Relaxed), "stopped");
-                        ensure!(ready && Instant::now() < search_until, "x-crab-expired");
-                        let moved = crab_core::player::published::with(&posted, || champion_move(&d, &player, &p, search_until, seed, model));
-                        #[cfg(test)]
-                        std::thread::sleep(Duration::from_millis(RETURN_DELAY_MS.load(Ordering::Relaxed)));
-                        #[cfg(test)]
-                        if HOLD_SEARCH.load(Ordering::Acquire) {
-                            HELD.fetch_add(1, Ordering::AcqRel);
-                            while HOLD_SEARCH.load(Ordering::Acquire) {
-                                std::thread::sleep(Duration::from_millis(1));
-                            }
-                            HELD.fetch_sub(1, Ordering::AcqRel);
-                        }
-                        moved
-                    });
-                    match played {
-                        Ok((a, s, trace)) => Got::Moved(a, s, trace, actual),
-                        Err(e) if format!("{e}") == "x-crab-expired" => Got::Expired,
-                        Err(e) if format!("{e}") == BUSY && !stopped.load(Ordering::Relaxed) => Got::Busy,
-                        // A stop while waiting is a stop, not a failure.
-                        Err(_) if stopped.load(Ordering::Relaxed) => Got::Stopped,
-                        Err(e) => Got::Failed(e),
-                    }
-                }));
-                // Stamped when it completed: only a result in time is used.
-                let _ = tx.send((result.unwrap_or_else(|e| Got::Failed(anyhow!("x-crab-internal {}", panic_text(&*e)))), Instant::now()));
-            });
-            // The answer to a stop, a failure or an overrun, found on its own
-            // thread while the player works, so the wait below starts at once.
-            let fallback_job = {
-                let (data, pos) = (data.clone(), pos.clone());
-                std::thread::spawn(move || static_best(&data, &pos))
-            };
-            let fallback_player = (STATIC.to_string(), String::new());
-            // The player searches until `search_until`; at the deadline the
-            // turn answers with what it has, and a later result is dropped
-            // (its worker kept as an orphan).
-            // Timed waits on Windows wake in ~15.6 ms steps, so the last
-            // 20 ms are spun (yielding) and the deadline is met to the
-            // microsecond; earlier, a coarse sleep is safe.
-            // A worker that found a stopped search still running reports it
-            // ahead of the deadline; the turn still waits for the deadline,
-            // and decides there (below).
-            let mut blocked = false;
-            let mut poll = || match rx.try_recv() {
-                Ok((Got::Busy, _)) => {
-                    blocked = true;
-                    None
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                // A blocked worker has ended: nothing more comes.
-                Err(std::sync::mpsc::TryRecvError::Disconnected) if blocked => None,
-                other => Some(other),
-            };
-            // Until the result, the deadline or a stop, precisely.
-            let woke = match poll() {
-                Some(got) => Some(got),
-                None => wait_until(Some(deadline), Some(&flag), &mut poll),
-            };
-            let got = match woke {
-                Some(Ok((g, at))) if at <= deadline => Some(g),
-                // Completed after the deadline: dropped.
-                Some(Ok(_)) => Some(Got::Overran),
-                Some(Err(_)) => Some(Got::Failed(anyhow!("x-crab-internal the turn ended without a move"))),
-                None if flag.load(Ordering::Relaxed) => None,
-                None => Some(Got::Overran),
-            };
-            // At the deadline the board takes no more posts. An overrun is
-            // answered with its leader, read now, before any wait on the
-            // static fallback (which is then left to finish on its own).
-            let posted = board.freeze();
-            // No result at the deadline, and a stopped search still running:
-            // this turn's search could not start, however late its worker
-            // would say so. One that ended after the worker gave up spent
-            // the grant.
-            let got = match got {
-                Some(Got::Overran) if orphans_running(&orphans) => Some(Got::Busy),
-                Some(Got::Overran) if blocked || spent => Some(Got::Expired),
-                got => got,
-            };
-            let partial = if matches!(&got, Some(Got::Overran)) { posted } else { None };
-            let needs_fallback = !matches!(&got, Some(Got::Moved(..))) && partial.is_none();
-            let (fallback, fallback_score) = if needs_fallback {
-                fallback_job.join().unwrap_or_else(|_| static_best(&data, &pos))
+            let worker = if Instant::now() >= allotted.search.hard {
+                let _ = tx.send(Got::Spent);
+                None
             } else {
-                (Action::Pass, 0)
+                let search = Search {
+                    data: data.clone(), pos, source, orphans: orphans.clone(), progress: progress.clone(),
+                    deadline: allotted.search, seed: turn.seed, threads, model,
+                };
+                let board = board.clone();
+                Some(clock::Prompt::spawn(move || {
+                    let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| published::with(&board, || search.run())))
+                        .unwrap_or_else(|p| Got::Failed(anyhow!("x-crab-internal {}", panic_text(&*p))));
+                    let _ = tx.send(got);
+                }))
             };
-            let (outcome, player) = match got {
-                // A search that valued no world is a static answer too.
-                Some(Got::Moved(a, s, trace, _)) if trace.contains("crab-rounds=0 ") => {
-                    (TurnEnd::Static(a, s, format!("the player ran past its deadline: no world finished in time ({trace})")), fallback_player)
+            let got = wait_until(Some(allotted.cut()), Some(&flag), || match rx.try_recv() {
+                Ok(got) => Some(got),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Got::Failed(anyhow!("x-crab-internal the turn ended without a move"))),
+            });
+            let now = Instant::now();
+            // From here on nothing the search finds is read.
+            let leader = board.freeze();
+            let progress = progress.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let loading = progress.loaded.unwrap_or(now).saturating_duration_since(turn.arrived);
+            let waiting = progress.loaded.map_or(Duration::ZERO, |from| progress.free.unwrap_or(now).saturating_duration_since(from));
+            // The search had not answered: it was stopped, or is late.
+            let got = match got {
+                Some(got) => Some(got),
+                None if flag.load(Ordering::Relaxed) => None,
+                None if progress.loaded.is_none() => Some(Got::Loading),
+                None if progress.free.is_none() => Some(Got::Busy),
+                None => None,
+            };
+            let stopped = flag.load(Ordering::Relaxed) && !matches!(got, Some(Got::Moved(..) | Got::Failed(_)));
+            let ran_out = now >= allotted.search.target;
+            let unsearched = |why: &str| {
+                let (a, s) = *still.get_or_init(|| crab_core::player::unsearched_move(&data.kwg, &data.klv, &view));
+                (a, s, true, format!("the best static move: {why}"))
+            };
+            let (reason, (action, score, fallback, mut trace), error) = match got {
+                _ if stopped => ("stop", match leader {
+                    Some(l) => (l.action, l.score, false, format!("stopped: the search's leader so far: {}", leader_text(&l, &board))),
+                    None => unsearched("stopped before the player finished"),
+                }, None),
+                Some(Got::Moved(a, s, trace)) => {
+                    let reason = if ran_out || trace.contains("race-stop=deadline") { "time" } else { "done" };
+                    (reason, (a, s, false, trace), None)
                 }
-                Some(Got::Moved(a, s, trace, actual)) => (TurnEnd::Played(a, s, trace), actual),
-                Some(Got::Loading) => (TurnEnd::Static(fallback, fallback_score, "the player was still loading at the deadline".into()), fallback_player),
-                Some(Got::Busy) => (TurnEnd::Static(fallback, fallback_score, busy_notice()), fallback_player),
-                Some(Got::Expired) => (TurnEnd::Static(fallback, fallback_score, SPENT.into()), fallback_player),
-                // No result at the deadline: the leader the search published,
-                // or the static move if it had published none.
-                Some(Got::Overran) => match partial {
+                Some(Got::Unvalued(a, s, why)) => ("time", (a, s, true, format!("the best static move: {why}")), None),
+                Some(Got::Loading) => ("loading", unsearched("the player was still loading at the deadline"), None),
+                Some(Got::Busy) => ("busy", unsearched(&busy_notice()), None),
+                Some(Got::Spent) => ("spent", unsearched(SPENT), None),
+                Some(Got::Failed(e)) => {
+                    let (a, s, fallback, _) = unsearched("");
+                    ("error", (a, s, fallback, "the turn failed: the best static move".into()), Some(e))
+                }
+                None => ("late", match leader {
                     Some(l) => {
                         late.partial.fetch_add(1, Ordering::Relaxed);
-                        // The search found the last move impossible: said
-                        // here as its own trace would have.
-                        let impossible = if board.impossible() { format!(" {}", crab_core::belief::snis::IMPOSSIBLE_LAST_MOVE) } else { String::new() };
-                        let trace = format!("x-crab-partial the search's leader at the deadline: source={} rounds={} samples={} value={:.4}; {}{impossible}", l.source, l.rounds, l.samples, l.mean, late.tally());
-                        let by = searcher.lock().unwrap_or_else(|p| p.into_inner()).clone().unwrap_or_else(|| fallback_player.clone());
-                        (TurnEnd::Played(l.action, l.score, trace), by)
+                        (l.action, l.score, false, format!("x-crab-partial the search's leader at the deadline: {}; {}", leader_text(&l, &board), late.tally()))
                     }
                     None => {
                         late.overran.fetch_add(1, Ordering::Relaxed);
-                        (TurnEnd::Static(fallback, fallback_score, format!("the player ran past its deadline; {}", late.tally())), fallback_player)
+                        unsearched(&format!("the player ran past its deadline; {}", late.tally()))
                     }
-                },
-                Some(Got::Stopped) | None => (TurnEnd::Static(fallback, fallback_score, "stopped before the player finished".into()), fallback_player),
-                Some(Got::Failed(e)) => (TurnEnd::Failed(e, fallback, fallback_score), fallback_player),
+                }, None),
             };
-            // Still searching (a stop or an overrun): it holds the player
-            // until it ends, and the next search waits for it. A finished
-            // worker is joined only after the answer is written: its
-            // teardown is not on the turn's clock.
-            let ended = if worker.is_finished() {
-                Some(worker)
-            } else {
-                orphans.lock().expect("orphans").push(worker);
+            if error.is_none() {
+                if racknet_resolved_late(base) {
+                    trace += &format!(" {RACKNET_RESOLVING}");
+                }
+                if gpu_failure_untold() {
+                    trace += &format!(" {GPU_FAILED}");
+                }
+            }
+            let player = if fallback { (STATIC.into(), String::new()) } else { runs_as(progress.searcher) };
+            // A search still running holds the player until it ends, and the
+            // next one waits for it. A finished worker is joined only after
+            // the answer is written: its teardown is not on the turn's clock.
+            let ended = worker.and_then(|w| {
+                if w.is_finished() {
+                    return Some(w);
+                }
+                orphans.lock().expect("orphans").push(w);
                 None
-            };
+            });
+            let clock = allotted.spent(loading, waiting, reason);
             finished.store(true, Ordering::Release);
-            end(outcome, player);
+            end(Played { action, score, fallback, trace, error, player, clock });
             if let Some(worker) = ended {
                 let _ = worker.join();
             }
         });
         self.running = Some(Running { stop, done, handle, limited: true });
+        Ok(())
+    }
+
+    /// `start_analysis`, answered on time however loaded the machine: an
+    /// analysis whose search has not ended [`GRACE`] after its `movetime` or
+    /// after a stop is answered with its latest report, or the
+    /// unvalued static move before there is one. Its search ends on its own.
+    pub fn analyse(&mut self, mut req: Request, sink: impl FnMut(&Report, &Position, &(String, String)) + Send + 'static) -> Result<()> {
+        ensure!(!self.busy(), "busy");
+        let (pos, data, start, until) = (self.position()?.clone(), self.data()?, req.start, req.until());
+        let listed: Vec<(Action, i32)> = req.moves.iter()
+            .filter_map(|m| if req.strict { pos.find_siu(m, &data.kwg) } else { pos.find_move(m, &data.kwg) }.ok())
+            .collect();
+        // The search reports often enough that the latest is a fresh one, and
+        // only those due on the asked interval go out. An endgame also reports
+        // each level it finishes, and all of those do.
+        let every = Duration::from_millis(req.interval_ms.clamp(50, 60_000));
+        let often = until.map_or(100, |u| (u.saturating_duration_since(start).as_millis() as u64 / 4).max(50));
+        let thinned = pos.bag()? > 0 && often < req.interval_ms;
+        if thinned {
+            req.interval_ms = often;
+        }
+        let answers = Arc::new(Mutex::new(Answers { sink, latest: None, sent: start, ended: false }));
+        let shared = answers.clone();
+        // Started ahead of the search's own threads: Windows starts them one
+        // at a time, and those can be held up on a loaded machine.
+        let (tell, told) = std::sync::mpsc::channel::<(Arc<AtomicBool>, Arc<AtomicBool>)>();
+        let watch = clock::Prompt::spawn(move || {
+            // A refused analysis has nothing to answer.
+            let Ok((stop, done)) = told.recv() else { return };
+            let locked = || answers.lock().unwrap_or_else(|p| p.into_inner());
+            let ended = || locked().ended.then_some(());
+            let due = until.map(|u| u + GRACE);
+            if wait_until(due, Some(&stop), ended).is_some() {
+                return;
+            }
+            let mut why = "movetime";
+            if stop.load(Ordering::Relaxed) {
+                why = "stop";
+                let by = Instant::now() + GRACE;
+                if wait_until(Some(due.map_or(by, |d| d.min(by))), None, ended).is_some() {
+                    return;
+                }
+            }
+            let mut a = locked();
+            if a.ended {
+                return;
+            }
+            a.ended = true;
+            let (mut r, who) = a.latest.take()
+                .unwrap_or_else(|| (static_report_among(&data, &pos, &listed, start, why), (ANALYSER.into(), String::new())));
+            r.stop = Some(why);
+            r.elapsed = start.elapsed();
+            done.store(true, Ordering::Release);
+            (a.sink)(&r, &pos, &who);
+            stop.store(true, Ordering::Relaxed);
+        });
+        self.start_analysis(req, move |r, pos, who| {
+            // Never held up while it writes, with the lock the watch needs.
+            let _prompt = clock::Prompt::raise();
+            // A job ends with a final report, which waits here while the
+            // watch writes its own: the answer is out before the job ends.
+            let mut a = shared.lock().unwrap_or_else(|p| p.into_inner());
+            if a.ended {
+                return;
+            }
+            if r.stop.is_some() {
+                a.ended = true;
+            } else {
+                a.latest = Some((r.clone(), who.clone()));
+                if thinned && a.sent.elapsed() < every {
+                    return;
+                }
+                a.sent = Instant::now();
+            }
+            (a.sink)(r, pos, who);
+        })?;
+        let running = self.running.as_ref().expect("an analysis was started");
+        let _ = tell.send((running.stop.clone(), running.done.clone()));
+        self.watch = Some(watch);
         Ok(())
     }
 
@@ -1690,7 +1688,7 @@ impl Engine {
     pub fn start_analysis(
         &mut self,
         req: Request,
-        mut sink: impl FnMut(&Report, &Position, &(String, String)) + Send + 'static,
+        sink: impl FnMut(&Report, &Position, &(String, String)) + Send + 'static,
     ) -> Result<()> {
         ensure!(!self.busy(), "busy");
         let pos = self.position()?.clone();
@@ -1700,11 +1698,7 @@ impl Engine {
             bag > 0 || (req.worlds.is_none() && req.threshold_z.is_none()),
             "bad-go iterations and stopcondition need tiles in the bag: an endgame ends on its time, its level or its proof"
         );
-        if let Some(source) = self.route(&req)? {
-            return hybrid::start(self, req, source, sink);
-        }
-        let classical_analyser = (CHAMPION.to_string(), String::new());
-        let sink = move |r: &Report, p: &Position| sink(r, p, &classical_analyser);
+        let source = self.route(&req)?;
         let data = self.data()?;
         let find = |m: &str| if req.strict { pos.find_siu(m, &data.kwg) } else { pos.find_move(m, &data.kwg) };
         let mut moves: Vec<(Action, i32)> = Vec::new();
@@ -1727,6 +1721,30 @@ impl Engine {
                 moves.push(found);
             }
         }
+        // The field stays as it is when it holds them already: at bags 1 to 4
+        // that is every legal move.
+        if !req.actions.is_empty() {
+            let whole = if crab_core::player::pre_endgame::BAGS.contains(&bag) { usize::MAX >> 1 } else { width };
+            let mut field = moves.clone();
+            if field.is_empty() {
+                field.extend(crab_core::player::static_field(&data.kwg, &data.klv, &view, whole).into_iter().map(|c| (c.action, c.score)));
+            }
+            let held = field.len();
+            for &a in &req.actions {
+                if !field.iter().any(|&(b, _)| b == a.0) {
+                    field.push(a);
+                }
+            }
+            if field.len() > held {
+                moves = field;
+            }
+        }
+        if let Some(source) = source {
+            return hybrid::start(self, req, moves, source, sink);
+        }
+        let classical_analyser = (CHAMPION.to_string(), String::new());
+        let mut sink = sink;
+        let sink = move |r: &Report, p: &Position| sink(r, p, &classical_analyser);
         let model = req.rack_model.unwrap_or(self.rack_model);
         // A model switched for this search alone (SIU `useinference`)
         // resolves in the background as a session's does: never a wait.
@@ -1739,10 +1757,16 @@ impl Engine {
         let (flag, finished) = (stop.clone(), done.clone());
         let limited = req.limited();
         let sink = Arc::new(Mutex::new(sink));
-        let handle = std::thread::spawn(move || {
+        // It starts and ends raised, so that it never holds up the answer of
+        // another (see `Prompt::ordinary`).
+        let handle = clock::Prompt::spawn(move || {
             let start = req.start;
             let mut answer = |r: &Report| {
                 if r.stop.is_some() {
+                    #[cfg(test)]
+                    while HOLD_ANALYSIS.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                     finished.store(true, Ordering::Release);
                 }
                 let mut s = sink.lock().unwrap_or_else(|p| p.into_inner());
@@ -1750,6 +1774,7 @@ impl Engine {
             };
             let listed = moves.clone();
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ordinary = clock::Prompt::ordinary();
                 classical(&data, &pos, &req, moves, width, model, threads, &flag, start, None, &mut answer)
             }));
             let failed = match ran {
@@ -1819,13 +1844,22 @@ impl Engine {
 }
 
 /// A game turn on a position whose opponent tiles are known in part: the
-/// classical analysis for `ms`, its worlds dealt around the known tiles.
-fn conditional_turn(data: &Data, pos: &Position, deadline: Instant, seed: u64, threads: usize, model: RackBelief, flag: &AtomicBool) -> Result<Report> {
-    // A twentieth of the grant (1 to 20 ms) is kept back to send the answer.
-    let now = Instant::now();
-    let reserve = (deadline.saturating_duration_since(now) / 20).clamp(Duration::from_millis(1), Duration::from_millis(20));
-    let req = Request { seed, multipv: 1, interval_ms: 60_000, ..Request::default() };
-    classical(data, pos, &req, Vec::new(), 64, model, threads, flag, now, Some(deadline - reserve), &mut |_| {})
+/// classical analysis until `until`, its worlds dealt around the known tiles.
+/// It posts its leader as it goes, and ends early once the turn is answered.
+/// A move no world has valued has a trace of `None`.
+fn conditional_turn(data: &Data, pos: &Position, until: Instant, seed: u64, threads: usize, model: RackBelief) -> Result<(Action, i32, Option<String>)> {
+    let view = pos.view()?;
+    let answered = published::answered_flag().unwrap_or_default();
+    let req = Request { seed, multipv: 1, interval_ms: 100, ..Request::default() };
+    let mut post = |r: &Report| {
+        if let Some(l) = r.lines.first().filter(|l| l.worlds > 0) {
+            published::note_impossible(&view, r.belief_impossible);
+            published::post(&view, Leader { action: l.action, score: l.score, source: "analysis", rounds: r.level as u64, samples: l.worlds, mean: l.win, proven: false });
+        }
+    };
+    let r = classical(data, pos, &req, Vec::new(), 64, model, threads, &answered, Instant::now(), Some(until), &mut post)?;
+    let l = &r.lines[0];
+    Ok((l.action, l.score, (l.worlds > 0).then(|| conditional_trace(&r))))
 }
 
 fn conditional_trace(r: &Report) -> String {
@@ -1839,17 +1873,17 @@ fn conditional_trace(r: &Report) -> String {
 /// The player's turn on `pos`, as a game would play it, ending by
 /// `deadline`. Waiting for the player's lock (a stopped search may hold it)
 /// is charged to the same deadline.
-pub fn champion_move(data: &Data, player: &Mutex<crate::crab::Crab>, pos: &Position, deadline: Instant, seed: u64, model: RackBelief) -> Result<(Action, i32, String)> {
+fn champion_move(data: &Data, player: &Mutex<crate::crab::Crab>, pos: &Position, deadline: Deadline, seed: u64, model: RackBelief) -> Result<(Action, i32, String)> {
     let public = pos.public();
     let own = crab_core::Player { rack: pos.racks()[0], private_history: Vec::new() };
     let obs = pos.observation(&public, &own)?;
     pos.whole_rack()?;
-    let mut player = wait_until(Some(deadline), None, || match player.try_lock() {
+    let mut player = wait_until(Some(deadline.hard), None, || match player.try_lock() {
         Ok(p) => Some(p),
         Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
         Err(std::sync::TryLockError::WouldBlock) => None,
     })
-    .context("busy a stopped search still holds the player")?;
+    .context(BUSY)?;
     player.rack_belief = model;
     let row = player.choose(&data.kwg, &obs, "mc", deadline, seed);
     drop(player);
@@ -1958,8 +1992,9 @@ fn die(e: anyhow::Error) -> ! {
     let coded = first == "usage" || first.starts_with("x-crab-") || siu::CODES.contains(&first);
     eprintln!("crab: error: {}{text}", if coded { "" } else { "x-crab-internal " });
     if first == "usage" {
-        eprintln!("{USAGE}");
+        eprintln!("crab help lists the commands, and crab help COMMAND its options");
     }
+    repl::hold_window();
     std::process::exit(exit_code(&e));
 }
 
@@ -1971,18 +2006,45 @@ pub fn allow_fallback(_mode: &str) {
     crate::ALLOW_CPU_FALLBACK.store(true, Ordering::Relaxed);
 }
 
+/// The program goes by its release name, not as the arena's.
+fn called_crab() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()))
+        .is_some_and(|s| s == "crab")
+}
+
+/// Nothing took the arguments: `crab` says so and exits 2. The arena's own
+/// binary goes on to its usage.
+pub fn no_such_command(args: &[String]) {
+    if called_crab() {
+        commands::unknown(args.first().map_or("", String::as_str));
+    }
+}
+
 /// Run `crab` if the arguments name a release mode or the binary is
 /// called `crab`. Returns false to leave the arena commands alone; a
 /// release mode never returns an error, it exits with its code.
 pub fn dispatch(args: &[String]) -> Result<bool> {
-    let called_crab = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()))
-        .is_some_and(|s| s == "crab");
+    let called_crab = called_crab();
     let mode = args.first().map(String::as_str);
+    setup::restart_with_libraries();
+    if commands::run(args) || setup::dispatch(args) {
+        return Ok(true);
+    }
+    if let [file] = args
+        && called_crab
+        && Path::new(file).is_file()
+    {
+        let opts = options(&[], false).unwrap_or_else(|e| die(e));
+        if let Err(e) = repl::open_file(&opts, file, Arc::new(Mutex::new(Box::new(std::io::stdout())))) {
+            die(e);
+        }
+        return Ok(true);
+    }
     // Anything else (bench, run, deep-turn, ...) is an arena subcommand,
     // left to main before any of the command line's flag checks.
-    let named = matches!(mode, Some("siu" | "repl" | "json" | "bot" | "analyze" | "--version" | "version" | "help" | "--help" | "-h"));
+    let named = matches!(mode, Some("siu" | "repl" | "json" | "bot" | "analyze" | "fetch" | "lexica" | "import" | "leaves" | "--version" | "version"));
     if !named && !(called_crab && (args.is_empty() || args[0].starts_with('-'))) {
         return Ok(false);
     }
@@ -1990,12 +2052,8 @@ pub fn dispatch(args: &[String]) -> Result<bool> {
         println!("crab {VERSION} (champion {CHAMPION})");
         return Ok(true);
     }
-    if matches!(mode, Some("help" | "--help" | "-h")) {
-        println!("{USAGE}");
-        return Ok(true);
-    }
     let (mode, rest) = if named { (args[0].as_str(), &args[1..]) } else { ("", args) };
-    let opts = options(rest, mode == "analyze").unwrap_or_else(|e| die(e));
+    let opts = options(rest, matches!(mode, "analyze" | "fetch" | "lexica" | "import" | "leaves")).unwrap_or_else(|e| die(e));
     if opts.player != CHAMPION && opts.lexicon != "NWL23" {
         eprintln!("note: the hybrid's neural weights were trained on NWL23 only");
     }
@@ -2012,6 +2070,13 @@ pub fn dispatch(args: &[String]) -> Result<bool> {
             json::run(&opts, out)
         }
         "bot" => bot::run(&opts, out),
+        "fetch" => lexica::fetch_command(&opts.rest).map(|t| emit(&out, &t)),
+        "import" => import::run(&opts.rest),
+        "leaves" => leaves::run(&opts),
+        "lexica" => match opts.rest.first() {
+            Some(a) => Err(anyhow!("usage unknown flag {a}")),
+            None => lexica::list_command(opts.data.as_deref()).map(|t| emit(&out, &t)),
+        },
         "analyze" => {
             let job = repl::OneShot::parse(&opts).unwrap_or_else(|e| die(e));
             allow_fallback(mode);

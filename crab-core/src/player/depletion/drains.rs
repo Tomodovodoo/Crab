@@ -1,6 +1,7 @@
 //! Match-point bounds for a draining challenger and an incumbent that leaves at most one tile.
 use super::{Candidate, Choice, Rng, View, count, endgame};
 use crate::{
+    belief::late::RackWeights,
     klv::Klv,
     movegen::{Action, Kwg},
 };
@@ -79,6 +80,7 @@ pub fn compare_peg_nominee(
         lex,
         klv,
         v,
+        &RackWeights::uniform(v),
         screen.clone(),
         seed,
         pilot_end,

@@ -9,7 +9,6 @@ mod rack_recovery_net;
 mod crab;
 #[cfg(feature="searched-axial")]
 mod midgame_square;
-mod clock;
 mod clock_replay;
 #[cfg(feature = "training-data")]
 mod trajectory;
@@ -50,7 +49,6 @@ mod searched_union;
 mod searched_workstation;
 mod challenge_replay;
 mod depletion_fork;
-mod certified_replay;
 mod decision_survey;
 mod decision_gap;
 mod decision_fork;
@@ -64,7 +62,7 @@ mod greedy_leaf_replay;
 mod spatial_leaf;
 #[cfg(feature="spatial")]
 mod search_speed;
-#[cfg(feature = "stage2")]
+#[cfg(feature = "spatial")]
 mod pinned_seat;
 #[cfg(all(feature="spatial",feature="training-data"))]
 mod fixed_pair;
@@ -84,9 +82,10 @@ use anyhow::{Context, Result, anyhow, ensure};
 use crab_core::{
     Rack, Seat,
     movegen::Kwg,
+    player::{View, clock::{Clock, Deadline, OVERHEAD}},
     referee::{Action, Board, Placed, Public, PublicMove, Referee, Tile},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::{
     env, fs,
     io::Write,
@@ -95,17 +94,28 @@ use std::{
 };
 
 use crab_arena::arena_record::*;
-/// Why a turn ended, measured against the grant the player searched to.
-/// A search that polls its deadline returns a few ms past it, so anything
-/// within 10 ms of the grant counts as running to it.
-fn grant_stop(elapsed_ns: u64, grant_us: u64, late: bool) -> &'static str {
+/// Why a turn ended, measured against its target. A search that polls its
+/// deadline returns a few ms past it, so anything within 10 ms before the
+/// target, or the usual overhead after it, counts as running to it.
+fn grant_stop(elapsed_ns: u64, target_us: u64, late: bool) -> &'static str {
+    let (elapsed, target) = (Duration::from_nanos(elapsed_ns), Duration::from_micros(target_us));
     if late {
         "expired"
-    } else if elapsed_ns.saturating_add(10_000_000) < grant_us.saturating_mul(1000) {
+    } else if elapsed + Duration::from_millis(10) < target {
         "early"
-    } else {
+    } else if elapsed <= target + OVERHEAD {
         "grant"
+    } else {
+        "extended"
     }
+}
+
+/// What an outside engine is offered for a turn, in milliseconds: the share
+/// the reference opponents have always had. Crab's own turns go through
+/// `crab_core::player::clock`.
+fn opponent_ms(remaining: u64, increment: u64, bag: usize) -> u64 {
+    let turns = bag.div_ceil(9) as u64 + 4;
+    (remaining * 3 / (4 * turns) + increment * 3 / 4).min(remaining).max(1)
 }
 
 #[test]
@@ -113,13 +123,14 @@ fn grant_stop_classifies_against_the_effective_grant() {
     assert_eq!(grant_stop(4_000_000_000, 5_000_000, false), "early");
     assert_eq!(grant_stop(4_995_000_000, 5_000_000, false), "grant");
     assert_eq!(grant_stop(5_040_000_000, 5_000_000, false), "grant");
+    assert_eq!(grant_stop(7_000_000_000, 5_000_000, false), "extended");
     assert_eq!(grant_stop(9_000_000_000, 5_000_000, true), "expired");
 }
 
 fn matched_search(players: &[String; 2]) -> bool {
     matches!((players[0].as_str(), players[1].as_str()),
         ("crab-deep-v2", "crab-deep-spatial-leaf" | "crab-deep-hybrid") | ("crab-deep-spatial-leaf" | "crab-deep-hybrid", "crab-deep-v2") | ("crab-q50k-expect", "crab-q50k-spread") | ("crab-q50k-spread", "crab-q50k-expect")
-        | ("crab-deep","crab-deep-kept" | "crab-counterplay" | "crab-counterplay-uniform" | "crab-deep-boundary" | "crab-deep-seat-draws" | "crab-deep-nested" | "crab-deep-drain-proof" | "crab-deep-depletion" | "crab-deep-refills" | "crab-deep-finite" | "crab-deep-certified" | "crab-deep-v2" | "crab-deep-refill-search" | "crab-deep-pass-replies" | "crab-deep-last-draw" | "crab-deep-state" | "crab-deep-joint" | "crab-deep-spatial-leaf" | "crab-deep-hybrid" | "crab-deep-axial" | "crab-afterfield" | "crab-afterfield-nested" | "crab-afterfield-terminal" | "crab-afterfield-cutoff" | "crab-afterfield-counterplay" | "crab-trajectory" | "crab-reply-backup" | "crab-move-value" | "crab-distribution" | "crab-deep-admission" | "crab-searched-policy" | "crab-cached-response") | ("crab-deep-kept" | "crab-counterplay" | "crab-counterplay-uniform" | "crab-deep-boundary" | "crab-deep-seat-draws" | "crab-deep-nested" | "crab-deep-drain-proof" | "crab-deep-depletion" | "crab-deep-refills" | "crab-deep-finite" | "crab-deep-certified" | "crab-deep-v2" | "crab-deep-refill-search" | "crab-deep-pass-replies" | "crab-deep-last-draw" | "crab-deep-state" | "crab-deep-joint" | "crab-deep-spatial-leaf" | "crab-deep-hybrid" | "crab-deep-axial" | "crab-afterfield" | "crab-afterfield-nested" | "crab-afterfield-terminal" | "crab-afterfield-cutoff" | "crab-afterfield-counterplay" | "crab-trajectory" | "crab-reply-backup" | "crab-move-value" | "crab-distribution" | "crab-deep-admission" | "crab-searched-policy" | "crab-cached-response","crab-deep")
+        | ("crab-deep","crab-deep-kept" | "crab-counterplay" | "crab-counterplay-uniform" | "crab-deep-boundary" | "crab-deep-seat-draws" | "crab-deep-nested" | "crab-deep-drain-proof" | "crab-deep-depletion" | "crab-deep-certified" | "crab-deep-v2" | "crab-deep-refill-search" | "crab-deep-state" | "crab-deep-joint" | "crab-deep-spatial-leaf" | "crab-deep-hybrid" | "crab-deep-axial" | "crab-afterfield" | "crab-afterfield-nested" | "crab-afterfield-terminal" | "crab-afterfield-cutoff" | "crab-afterfield-counterplay" | "crab-trajectory" | "crab-reply-backup" | "crab-move-value" | "crab-distribution" | "crab-deep-admission" | "crab-searched-policy" | "crab-cached-response") | ("crab-deep-kept" | "crab-counterplay" | "crab-counterplay-uniform" | "crab-deep-boundary" | "crab-deep-seat-draws" | "crab-deep-nested" | "crab-deep-drain-proof" | "crab-deep-depletion" | "crab-deep-certified" | "crab-deep-v2" | "crab-deep-refill-search" | "crab-deep-state" | "crab-deep-joint" | "crab-deep-spatial-leaf" | "crab-deep-hybrid" | "crab-deep-axial" | "crab-afterfield" | "crab-afterfield-nested" | "crab-afterfield-terminal" | "crab-afterfield-cutoff" | "crab-afterfield-counterplay" | "crab-trajectory" | "crab-reply-backup" | "crab-move-value" | "crab-distribution" | "crab-deep-admission" | "crab-searched-policy" | "crab-cached-response","crab-deep")
         | ("crab-searched-root","crab-q50k-four") | ("crab-q50k-four","crab-searched-root")
         | ("crab-rack-prior","crab-rack-native") | ("crab-rack-native","crab-rack-prior"))
 }
@@ -336,9 +347,9 @@ pub(crate) fn neural_device() -> std::result::Result<(), String> {
     if crab::gpu_failed() {
         Err("the GPU failed earlier in this session".into())
     } else if cfg!(feature = "spatial") {
-        crab_inference::device_check::neural_device()
+        cli::setup::gpu_ready()
     } else {
-        Err("this build has no CUDA support".into())
+        Err(cli::setup::CPU_BUILD.into())
     }
 }
 
@@ -371,7 +382,7 @@ fn deep_variant_with(name: &str, klv: &std::path::Path, threads: usize, model: O
 /// `deep_variant_with`, with the CPU fallback allowed or not by `fallback`
 /// (`ALLOW_CPU_FALLBACK` there).
 fn deep_variant_allowing(name: &str, klv: &std::path::Path, threads: usize, model: Option<&std::path::Path>, fallback: bool) -> Result<Option<crab::Crab>> {
-    if !matches!(name, "crab-deep" | "crab-deep-kept" | "crab-counterplay" | "crab-counterplay-uniform" | "crab-deep-boundary" | "crab-deep-seat-draws" | "crab-deep-nested" | "crab-deep-drain-proof" | "crab-deep-depletion" | "crab-deep-refills" | "crab-deep-last-draw" | "crab-deep-finite" | "crab-deep-certified" | "crab-deep-pass-replies" | "crab-deep-v2" | "crab-deep-refill-search" | "crab-deep-spatial-leaf" | "crab-deep-hybrid") {
+    if !matches!(name, "crab-deep" | "crab-deep-kept" | "crab-counterplay" | "crab-counterplay-uniform" | "crab-deep-boundary" | "crab-deep-seat-draws" | "crab-deep-nested" | "crab-deep-drain-proof" | "crab-deep-depletion" | "crab-deep-certified" | "crab-deep-v2" | "crab-deep-refill-search" | "crab-deep-spatial-leaf" | "crab-deep-hybrid") {
         return Ok(None);
     }
     // The neural players' device and weights are checked before anything is
@@ -414,12 +425,8 @@ fn deep_variant_allowing(name: &str, klv: &std::path::Path, threads: usize, mode
         table.clear();
         cpu.v2_primary = Some((table, Default::default()));
     }
-    cpu.guard_last_draw = matches!(name, "crab-deep-last-draw" | "crab-deep-finite");
-    // crab-deep-v2 keeps the certified path at bag one.
     cpu.certified_late = matches!(name, "crab-deep-certified" | "crab-deep-v2" | "crab-deep-refill-search" | "crab-deep-spatial-leaf" | "crab-deep-hybrid");
-    if name == "crab-deep-pass-replies" { cpu.pass_replies = 8; }
     if name == "crab-deep-kept" { cpu.enable_kept()?; }
-    cpu.cached_refills = name == "crab-deep-refills";
     cpu.seat_draws = name == "crab-deep-seat-draws";
     cpu.midgame_nested = name == "crab-deep-nested";
     cpu.boundary = name == "crab-deep-boundary";
@@ -428,21 +435,7 @@ fn deep_variant_allowing(name: &str, klv: &std::path::Path, threads: usize, mode
     }
     cpu.depletion_tree = name == "crab-deep-depletion";
     cpu.drain_proof = name == "crab-deep-drain-proof";
-    cpu.finite_two = name == "crab-deep-finite";
     Ok(Some(cpu))
-}
-
-// Numbered switches refer to the player id, which follows the player across seats.
-fn strict_guard(actor: usize, cpu: &mut crab::Crab) -> Result<()> {
-    cpu.strict_bag_one = match env::var("CRAB_BAG_ONE_STRICT").as_deref() {
-        Err(env::VarError::NotPresent) | Ok("0") => false,
-        Ok("1") => actor == 0,
-        Ok("2") => actor == 1,
-        Ok("both") => true,
-        _ => anyhow::bail!("CRAB_BAG_ONE_STRICT expects 0, player 1, player 2 or both"),
-    };
-    ensure!(!cpu.strict_bag_one || cpu.v2_primary.is_some(), "strict bag-one requires a v2 player");
-    Ok(())
 }
 
 /// `deepen-probe LIST.json OUT.jsonl`: replay recorded spatial-leaf turns.
@@ -549,13 +542,20 @@ fn bench(args: &[String]) -> Result<()> {
         }
     }
     ensure!(threads >= 1 && scale >= 1, "threads and scale must be positive");
-    let data = data.or_else(|| env::var_os("CRAB_DATA").map(Into::into));
-    let kwg = kwg.or_else(|| data.as_ref().map(|d| d.join("lexica/gaddag/NWL23.kwg"))).context("give --data or --kwg")?;
-    let klv = klv.or_else(|| data.as_ref().and_then(|d| [d.join("lexica/NWL23.klv2"), d.join("lexica/gaddag/NWL23.klv2")]
-        .into_iter().find(|p| p.exists()))).context("give --data or --klv")?;
-    let lex = Kwg::from_bytes(&fs::read(&kwg)?).map_err(anyhow::Error::msg)?;
+    // Files named here, or NWL23 where every other command finds it.
+    let (lex, leaves) = match (kwg, klv) {
+        (Some(kwg), Some(klv)) => (
+            Kwg::from_bytes(&fs::read(&kwg)?).map_err(anyhow::Error::msg)?,
+            crab_core::klv::Klv::from_bytes(&fs::read(&klv)?).map_err(anyhow::Error::msg)?,
+        ),
+        (None, None) => {
+            let data = data.map(|d| d.to_string_lossy().into_owned());
+            let found = cli::Data::find(data.as_deref(), "NWL23")?;
+            (found.kwg, found.klv)
+        }
+        _ => anyhow::bail!("--kwg and --klv go together"),
+    };
     lex.word_map();
-    let leaves = crab_core::klv::Klv::from_bytes(&fs::read(&klv)?).map_err(anyhow::Error::msg)?;
     println!("{:<14} {:>9} {:>12} {:>10} {:>14} {:>16}", "workload", "positions", "work", "seconds", "work/s", "signature");
     let all = crab_core::player::cutoff::greedy::bench::run(&lex, &leaves, threads, scale, |w| {
         let s = w.elapsed.as_secs_f64();
@@ -593,7 +593,6 @@ fn player_turn(args: &[String]) -> Result<()> {
             racknet = Some(bind_recorded(&m, &hash(&fs::read(&klv)?), actor)?);
         }
     }
-    strict_guard(actor, &mut cpu)?;
     let mut players = m.players.clone();
     players[actor] = name.clone();
     let mut state = Referee::new(m.seed);
@@ -619,11 +618,9 @@ fn player_turn(args: &[String]) -> Result<()> {
     };
     ensure!(budget > 0, "positive grant required");
     let seed = turn_search_seed(&players, m.policy_seed.context("missing policy seed")?, ply, actor);
-    let mut cleanup = Default::default();
     let tick = Instant::now();
-    let row = cpu.choose_with_clock(&kwg, &obs, mode, tick + Duration::from_millis(budget), seed, None, &mut cleanup);
+    let row = cpu.choose(&kwg, &obs, mode, tick + Duration::from_millis(budget), seed);
     let elapsed_ms = tick.elapsed().as_secs_f64() * 1e3;
-    drop(cleanup);
     let (selected, points) = action(&row, &obs.public.board, false)?;
     ensure!(state.play(selected, |w| kwg.contains_word(w)) == Ok(points), "player returned an illegal move or wrong score");
     let strip = |r: &str| r.split(" [").next().unwrap_or("").to_string();
@@ -662,7 +659,6 @@ fn game_forked(
                 // RackNet the record ran, and name it in the game they write.
                 let racknet = cpu.rack_belief.uses_racknet()
                     .then(|| bind_recorded(m, &m.builds_sha256[actor], actor)).transpose()?;
-                strict_guard(actor, &mut cpu)?;
                 actual[actor] = Some(crab_arena::arena_record::Actual { racknet, ..cpu.actual(name) });
                 sessions.push(Player::Crab(cpu));
                 continue;
@@ -766,7 +762,7 @@ fn game_forked(
     let mut turns = Vec::new();
     let player_clocks = [m.clock_ns, m.second_clock_ns.unwrap_or(m.clock_ns)];
     let mut clocks = seats.map(|actor| player_clocks[actor]);
-    let mut banks = [clock::Bank::default(); 2];
+    let increments = m.increment_ns.unwrap_or_default();
     let hard_cap = m.args.last().is_some_and(|arg| arg.starts_with("hard:"));
     let mut expired_actor = None;
     loop {
@@ -805,32 +801,38 @@ fn game_forked(
         } else {
             clocks[seat]
         };
-        let bank_plan = m.crab_clock_v2.is_some_and(|enabled| enabled[actor])
-            .then(|| banks[seat].plan(remaining_ms, first.bag_size, m.cap_ms));
-        let budget_ms = m
-            .args
-            .get(10)
-            .filter(|s| matches!(s.as_str(), "full" | "phase") || strong_mode(s))
-            .map(|_| {
-                if hard_cap {
-                    let ms = turn_ns / 1_000_000;
-                    return ms.saturating_sub((ms / 100).min(250)).max(1);
-                }
-                if let Some(plan) = bank_plan { return plan.total; }
-                let budget = if m.crab_clock_v1.is_some_and(|enabled| enabled[actor]) {
-                    clock::ordinary(remaining_ms, first.bag_size)
-                } else {
-                    let turns_left = first.bag_size.div_ceil(9) as u64 + 4;
-                    remaining_ms * 3 / (4 * turns_left)
-                };
-                budget.max(1).min(m.cap_ms.unwrap_or(u64::MAX))
-            });
         let recorded = prefix
             .get(turns.len())
             .or_else(|| saved.and_then(|g| g.turns.get(turns.len())));
+        let searched = m.args.get(10).is_some_and(|s| matches!(s.as_str(), "full" | "phase") || strong_mode(s));
+        let allowed = (searched && m.players[actor].starts_with("crab")).then(|| {
+            let clock = if hard_cap {
+                Clock::per_move(Duration::from_nanos(turn_ns))
+            } else {
+                Clock::game(Duration::from_nanos(clocks[seat]), Duration::from_nanos(increments[actor]))
+                    .started_at(Duration::from_nanos(player_clocks[actor]))
+                    .capped(m.cap_ms.map(Duration::from_millis))
+            };
+            clock.grant(&View::of(&referee.observation(if seat == 0 { Seat::First } else { Seat::Second })))
+        });
+        // A recorded turn keeps the offer it had, whichever build made it.
+        let budget_ms = match (recorded, allowed) {
+            (Some(t), _) => t.budget_ms,
+            (None, Some(grant)) => Some((grant.target.as_millis() as u64).max(1)),
+            (None, None) => searched.then(|| {
+                if hard_cap {
+                    let ms = turn_ns / 1_000_000;
+                    ms.saturating_sub((ms / 100).min(250)).max(1)
+                } else {
+                    opponent_ms(remaining_ms, increments[actor] / 1_000_000, first.bag_size).min(m.cap_ms.unwrap_or(u64::MAX))
+                }
+            }),
+        };
         let forced = fork.filter(|_| turns.len() == prefix.len()).and_then(|f| f.forced.clone().map(|r| (r, f.forced_ns)));
-        let (elapsed_ns, cpu_used, dispatch_unix_ms, row, granted, consulted) = if let Some((row, ns)) = forced {
-            (ns, None, None, Some(row), None, None)
+        // A forced move was not searched, so it had no grant.
+        let allowed = allowed.filter(|_| forced.is_none());
+        let (elapsed_ns, cpu_used, dispatch_unix_ms, row, consulted) = if let Some((row, ns)) = forced {
+            (ns, None, None, Some(row), None)
         } else if engines.is_some() && turns.len() >= prefix.len() {
             let mode = match m.args[10].as_str() {
                 setting if strong_mode(setting) && !m.players[actor].starts_with("crab") => {
@@ -887,25 +889,14 @@ fn game_forked(
             } else {
                 None
             };
-            let mut cleanup = Default::default();
             let tick = Instant::now();
             let row = match &mut sessions[actor] {
-                Player::Crab(crab) => Ok(Some(crab.choose_with_clock(
+                Player::Crab(crab) => Ok(Some(crab.choose(
                     lexicon,
                     &referee.observation(if seat == 0 { Seat::First } else { Seat::Second }),
                     mode,
-                    tick + Duration::from_millis(budget_ms.unwrap_or(0)),
+                    allowed.map_or_else(|| Deadline::from(tick), |grant| grant.starting(tick)),
                     turn_search_seed(&m.players, m.policy_seed.context("missing policy seed for live Crab")?, turns.len(), actor),
-                    Some(crab::GameClock {
-                        start: tick,
-                        remaining: Duration::from_nanos(clocks[seat]),
-                        hard: tick + Duration::from_nanos(turn_ns)
-                            .min(m.cap_ms.map(Duration::from_millis).unwrap_or(Duration::MAX)),
-                        // The player's registered clock, also in a fork, whose
-                        // game began on it.
-                        initial: Duration::from_nanos(player_clocks[actor]),
-                    }),
-                    &mut cleanup,
                 ))),
                 Player::External { shell, .. } if m.players[actor] == "macondo-siu" =>
                     shell.choose_siu(&pos, &p.board, p.history.last(), budget_ms.unwrap(),
@@ -940,35 +931,22 @@ fn game_forked(
                     "clocked challenger routed incorrectly on ply {}: {trace}", turns.len());
             }
             let used = cpu_start.map(|before| cpu_ns(sessions[actor].process(mode)).map(|after| after - before)).transpose()?;
-            // The complete row and its elapsed time are final. Free only retired
-            // guard storage, synchronously, before dispatching the other seat.
-            drop(cleanup);
-            let granted = match &sessions[actor] {
-                Player::Crab(crab) => crab.take_grant().map(|(deadline, source)| {
-                    (deadline.saturating_duration_since(tick).as_micros() as u64, source)
-                }),
-                _ => None,
-            };
             // Whether Crab's search read its root with the rack model, by its own account.
             let consulted = match &sessions[actor] {
                 Player::Crab(crab) => crab.take_belief_used(),
                 _ => None,
             };
-            (elapsed, used, dispatch, row, granted, consulted)
+            (elapsed, used, dispatch, row, consulted)
         } else {
             let t = recorded
                 .context("missing turn")?;
-            (t.elapsed_ns, t.cpu_ns, t.dispatch_unix_ms, t.row.clone(), None, t.belief_used)
+            (t.elapsed_ns, t.cpu_ns, t.dispatch_unix_ms, t.row.clone(), t.belief_used)
         };
-        if let Some(plan) = bank_plan { banks[seat].debit(plan, first.bag_size, elapsed_ns); }
         let late = elapsed_ns >= turn_ns;
-        let grant = match granted {
-            Some((us, source)) => Some(Grant {
-                us,
-                source: source.into(),
-                stop: grant_stop(elapsed_ns, us, late).into(),
-            }),
-            None => recorded.and_then(|t| t.grant.clone()),
+        let grant = match (recorded, allowed) {
+            (Some(t), _) => t.grant.clone(),
+            (None, Some(grant)) => Some(Grant::of(grant, grant_stop(elapsed_ns, grant.target.as_micros() as u64, late))),
+            (None, None) => None,
         };
         // The mover's own view, before its move: an older record without
         // the flag replays without it.
@@ -996,7 +974,7 @@ fn game_forked(
             )
         }
         if !late {
-            clocks[seat] -= elapsed_ns;
+            clocks[seat] = clocks[seat] - elapsed_ns + increments[actor];
             let row = turn.row.as_deref().context("missing engine move")?;
             let (mv, expected) = action(
                 row,
@@ -1200,11 +1178,14 @@ fn arena_main() -> Result<()> {
         eprintln!("crab: {e}");
         std::process::exit(4);
     }
-    #[cfg(feature = "stage2")]
+    #[cfg(feature = "spatial")]
     match args.first().map(String::as_str) {
         Some("pinned-v2") => return pinned_seat::run(&args[1..]),
         Some("script") if args.get(1).map(String::as_str) == Some("search.lua") => {
-            return pinned_seat::serve();
+            return match env::var("CRAB_BUILD_SEAT") {
+                Ok(player) => pinned_seat::build::serve(&player),
+                Err(_) => pinned_seat::serve(),
+            };
         }
         Some("pinned-replay") => return pinned_seat::archive(&args[1..]),
         _ => {}
@@ -1275,9 +1256,6 @@ fn arena_main() -> Result<()> {
     if args.first().is_some_and(|cmd| cmd == "player-turn") {
         return player_turn(&args[1..]);
     }
-    if args.first().is_some_and(|cmd| cmd == "certified-replay") {
-        return certified_replay::run(&args[1..]);
-    }
     if args.first().is_some_and(|cmd| cmd == "move-audit") {
         return move_audit::run(&args[1..]);
     }
@@ -1340,7 +1318,7 @@ fn arena_main() -> Result<()> {
         return placement_study::run(graph,table,manifest,None,paths);
     }
     if let [mode, kwg, klv, net, worlds, paths @ ..] = args.as_slice()
-        && matches!(mode.as_str(), "clock-replay" | "peg-replay" | "one-replay" | "reply-peg-replay") && !paths.is_empty()
+        && matches!(mode.as_str(), "peg-replay" | "one-replay" | "reply-peg-replay") && !paths.is_empty()
     {
         headroom::pin_worker()?;
         return clock_replay::run(kwg, klv, net, worlds.parse()?, paths, mode);
@@ -1398,7 +1376,7 @@ fn arena_main() -> Result<()> {
         return policy_panel::run(rest,mode=="move-value-panel");
     }
     if let [mode, pair, leg, ply, kwg, leaves, tail @ ..] = args.as_slice()
-        && matches!(mode.as_str(), "leaf-size-bench" | "leaf-gradient-audit" | "greedy-leaf-device-turn" | "greedy-leaf-replay" | "rack-order-grade" | "oracle-rack-turn" | "square-stage" | "square-cache-turn" | "square-counterplay-live-turn" | "square-counterplay-turn" | "rack-posterior" | "fidelity-turn" | "nested-wide-duel" | "prefix-duel" | "settlement-rack-duel" | "nomination-turn" | "reply-grade" | "reply-decisions" | "nested-duel" | "boundary-duel" | "native-confirm-duel" | "refill-duel" | "settlement-duel" | "one-witness" | "deep-finite-turn" | "deep-last-draw-turn" | "deep-kept-turn" | "counterplay-turn" | "counterplay-uniform-turn" | "deep-boundary-turn" | "deep-seat-draws-turn" | "deep-nested-turn" | "deep-drain-proof-turn" | "deep-depletion-turn" | "deep-turn" | "deep-state-turn" | "deep-joint-turn" | "deep-axial-turn" | "trajectory-turn" | "reply-backup-turn" | "move-value-turn" | "distribution-turn" | "deep-admission-turn" | "searched-policy-turn" | "cached-response-turn" | "integrated-turn" | "reply-turn" | "reply-expect-turn"
+        && matches!(mode.as_str(), "leaf-size-bench" | "leaf-gradient-audit" | "greedy-leaf-device-turn" | "greedy-leaf-replay" | "rack-order-grade" | "oracle-rack-turn" | "square-stage" | "square-cache-turn" | "square-counterplay-live-turn" | "square-counterplay-turn" | "rack-posterior" | "fidelity-turn" | "nested-wide-duel" | "prefix-duel" | "settlement-rack-duel" | "nomination-turn" | "reply-grade" | "reply-decisions" | "nested-duel" | "boundary-duel" | "native-confirm-duel" | "refill-duel" | "settlement-duel" | "one-witness" | "deep-kept-turn" | "counterplay-turn" | "counterplay-uniform-turn" | "deep-boundary-turn" | "deep-seat-draws-turn" | "deep-nested-turn" | "deep-drain-proof-turn" | "deep-depletion-turn" | "deep-turn" | "deep-state-turn" | "deep-joint-turn" | "deep-axial-turn" | "trajectory-turn" | "reply-backup-turn" | "move-value-turn" | "distribution-turn" | "deep-admission-turn" | "searched-policy-turn" | "cached-response-turn" | "integrated-turn" | "reply-turn" | "reply-expect-turn"
             | "late-widths" | "late-injection" | "native-cutoff-witness" | "reply-precision" | "projection-turn" | "crab-q50k-spread-turn" | "crab-q50k-expect-turn" | "crab-q50k-state-turn" | "crab-q50k-peg-turn" | "crab-q50k-four-turn" | "crab-searched-root-turn")
     {
         let m: Match = serde_json::from_slice(&fs::read(pair)?)?;
@@ -1614,7 +1592,7 @@ fn arena_main() -> Result<()> {
             println!("{}", serde_json::to_string(&children)?);
             return Ok(());
         }
-        let plain_deep = matches!(mode.as_str(), "deep-kept-turn" | "counterplay-turn" | "counterplay-uniform-turn" | "deep-boundary-turn" | "deep-seat-draws-turn" | "deep-nested-turn" | "deep-drain-proof-turn" | "deep-depletion-turn" | "deep-turn" | "deep-last-draw-turn" | "deep-finite-turn");
+        let plain_deep = matches!(mode.as_str(), "deep-kept-turn" | "counterplay-turn" | "counterplay-uniform-turn" | "deep-boundary-turn" | "deep-seat-draws-turn" | "deep-nested-turn" | "deep-drain-proof-turn" | "deep-depletion-turn" | "deep-turn");
         let (checkpoints, extra) = if plain_deep {
             (None, tail)
         } else {
@@ -1679,8 +1657,6 @@ fn arena_main() -> Result<()> {
             }
         }
         if mode == "deep-kept-turn" { actor.enable_kept()?; }
-        actor.guard_last_draw = matches!(mode.as_str(), "deep-last-draw-turn" | "deep-finite-turn");
-        actor.finite_two = mode == "deep-finite-turn";
         actor.seat_draws = mode == "deep-seat-draws-turn";
         actor.midgame_nested = mode == "deep-nested-turn";
         actor.boundary = mode == "deep-boundary-turn";
@@ -1831,6 +1807,9 @@ fn arena_main() -> Result<()> {
     {
         return headroom::summary(std::path::Path::new(path));
     }
+    if !matches!(args.first().map(String::as_str), Some("run" | "replay" | "gate")) {
+        cli::no_such_command(&args);
+    }
     headroom::pin_worker()?;
     ensure!(
         matches!(args.as_slice(),[mode,..] if mode=="run" && (args.len()==11 || args.len()==12 || args.len()==13 && strong_mode(&args[10])) || matches!(mode.as_str(),"replay"|"gate") && args.len()==3),
@@ -1865,7 +1844,7 @@ fn arena_main() -> Result<()> {
     ensure!(
         players
             .iter()
-            .all(|p| matches!(p.as_str(), "crab-rack-prior" | "crab-rack-native" | "crab-searched-root" | "crab-q50k-four" | "crab-deep" | "crab-deep-kept" | "crab-counterplay" | "crab-counterplay-uniform" | "crab-deep-boundary" | "crab-deep-seat-draws" | "crab-deep-nested" | "crab-deep-drain-proof" | "crab-deep-depletion" | "crab-deep-refills" | "crab-deep-finite" | "crab-deep-certified" | "crab-deep-v2" | "crab-deep-refill-search" | "crab-deep-pass-replies" | "crab-deep-last-draw" | "crab-deep-state" | "crab-deep-joint" | "crab-deep-spatial-leaf" | "crab-deep-hybrid" | "crab-deep-axial" | "crab-afterfield" | "crab-afterfield-nested" | "crab-afterfield-terminal" | "crab-afterfield-cutoff" | "crab-afterfield-counterplay" | "crab-trajectory" | "crab-reply-backup" | "crab-move-value" | "crab-distribution" | "crab-deep-admission" | "crab-searched-policy" | "crab-cached-response" | "crab-integrated" | "crab-q50k-spread" | "crab-q50k-expect" | "crab-q50k-state" | "crab-q50k-peg" | "magpie" | "macondo" | "macondo-siu" | "macondo-ml" | "crab" | "crab-belief" | "crab-gpu" | "crab-gpu-wdl" | "crab-gpu-match" | "crab-gpu-reply" | "crab-gpu-reply-expect"))
+            .all(|p| matches!(p.as_str(), "crab-rack-prior" | "crab-rack-native" | "crab-searched-root" | "crab-q50k-four" | "crab-deep" | "crab-deep-kept" | "crab-counterplay" | "crab-counterplay-uniform" | "crab-deep-boundary" | "crab-deep-seat-draws" | "crab-deep-nested" | "crab-deep-drain-proof" | "crab-deep-depletion" | "crab-deep-certified" | "crab-deep-v2" | "crab-deep-refill-search" | "crab-deep-state" | "crab-deep-joint" | "crab-deep-spatial-leaf" | "crab-deep-hybrid" | "crab-deep-axial" | "crab-afterfield" | "crab-afterfield-nested" | "crab-afterfield-terminal" | "crab-afterfield-cutoff" | "crab-afterfield-counterplay" | "crab-trajectory" | "crab-reply-backup" | "crab-move-value" | "crab-distribution" | "crab-deep-admission" | "crab-searched-policy" | "crab-cached-response" | "crab-integrated" | "crab-q50k-spread" | "crab-q50k-expect" | "crab-q50k-state" | "crab-q50k-peg" | "magpie" | "macondo" | "macondo-siu" | "macondo-ml" | "crab" | "crab-belief" | "crab-gpu" | "crab-gpu-wdl" | "crab-gpu-match" | "crab-gpu-reply" | "crab-gpu-reply-expect"))
             && (matches!(args[10].as_str(), "static" | "full" | "phase") || strong_mode(&args[10])),
         "unsupported settings"
     );
@@ -1873,7 +1852,7 @@ fn arena_main() -> Result<()> {
             "macondo-siu requires strong (SIU go auto)");
     ensure!(!players.iter().any(|p| p == "macondo-ml") || args[10] == "strong-hybrid",
             "macondo-ml requires strong-hybrid late search");
-    ensure!(args[10] != "static" || !players.iter().any(|p| p.starts_with("crab-q50k-") || matches!(p.as_str(), "crab-rack-prior" | "crab-rack-native" | "crab-integrated" | "crab-deep" | "crab-deep-kept" | "crab-counterplay" | "crab-counterplay-uniform" | "crab-deep-boundary" | "crab-deep-seat-draws" | "crab-deep-nested" | "crab-deep-drain-proof" | "crab-deep-depletion" | "crab-deep-refills" | "crab-deep-finite" | "crab-deep-certified" | "crab-deep-v2" | "crab-deep-refill-search" | "crab-deep-pass-replies" | "crab-deep-last-draw" | "crab-deep-state" | "crab-deep-joint" | "crab-deep-spatial-leaf" | "crab-deep-hybrid" | "crab-deep-axial" | "crab-afterfield" | "crab-afterfield-nested" | "crab-afterfield-terminal" | "crab-afterfield-cutoff" | "crab-afterfield-counterplay" | "crab-trajectory" | "crab-reply-backup" | "crab-move-value" | "crab-distribution" | "crab-deep-admission" | "crab-searched-policy" | "crab-cached-response" | "crab-searched-root")), "selected actor requires searched play");
+    ensure!(args[10] != "static" || !players.iter().any(|p| p.starts_with("crab-q50k-") || matches!(p.as_str(), "crab-rack-prior" | "crab-rack-native" | "crab-integrated" | "crab-deep" | "crab-deep-kept" | "crab-counterplay" | "crab-counterplay-uniform" | "crab-deep-boundary" | "crab-deep-seat-draws" | "crab-deep-nested" | "crab-deep-drain-proof" | "crab-deep-depletion" | "crab-deep-certified" | "crab-deep-v2" | "crab-deep-refill-search" | "crab-deep-state" | "crab-deep-joint" | "crab-deep-spatial-leaf" | "crab-deep-hybrid" | "crab-deep-axial" | "crab-afterfield" | "crab-afterfield-nested" | "crab-afterfield-terminal" | "crab-afterfield-cutoff" | "crab-afterfield-counterplay" | "crab-trajectory" | "crab-reply-backup" | "crab-move-value" | "crab-distribution" | "crab-deep-admission" | "crab-searched-policy" | "crab-cached-response" | "crab-searched-root")), "selected actor requires searched play");
     if args[10] != "static" && players.iter().any(|p| p.starts_with("crab")) {
         lexicon.word_map();
     }
@@ -1882,16 +1861,22 @@ fn arena_main() -> Result<()> {
         data: std::path::absolute(&args[9])?,
         dir: tempfile::tempdir()?,
     };
-    let read_clock = |s: &str| -> Result<u64> {
-        s.parse::<u64>()?
-            .checked_mul(1_000_000)
-            .filter(|&n| n > 0)
-            .context("invalid clock")
+    // MS or MS+INCREMENT, both in milliseconds.
+    let read_clock = |s: &str| -> Result<(u64, u64)> {
+        let (clock, increment) = s.split_once('+').unwrap_or((s, "0"));
+        let ns = |ms: &str| ms.parse::<u64>()?.checked_mul(1_000_000).context("invalid clock");
+        let (clock, increment) = (ns(clock)?, ns(increment)?);
+        ensure!(clock > 0, "invalid clock");
+        Ok((clock, increment))
     };
     let (clock_a, clock_b) = args[4]
         .split_once('/')
         .map_or((args[4].as_str(), None), |(a, b)| (a, Some(b)));
-    let clock_ns = read_clock(clock_a)?;
+    let (clock_ns, increment_a) = read_clock(clock_a)?;
+    let second = clock_b.map(read_clock).transpose()?;
+    let increments = [increment_a, second.map_or(increment_a, |(_, increment)| increment)];
+    ensure!(increments == [0, 0] || !args.last().is_some_and(|arg| arg.starts_with("hard:")),
+        "a fixed time per move takes no increment");
     let strong = strong_mode(&args[10]);
     if args[10] == "strong-simlate" {
         ensure!(players.iter().any(|p| p == "magpie"), "strong-simlate requires MAGPIE");
@@ -1910,29 +1895,6 @@ fn arena_main() -> Result<()> {
         cap_ms.is_none_or(|v| v > 0 && args[10] != "static"),
         "cap must be positive and apply to search"
     );
-    let clock_players = |name: &str| -> Result<Option<[bool; 2]>> {
-        let enabled = match env::var(name) {
-            Err(env::VarError::NotPresent) => return Ok(None),
-            Ok(value) => match value.as_str() {
-                "1" => [true, false], "2" => [false, true], "both" => [true, true],
-                _ => anyhow::bail!("{name} expects player 1, 2, or both"),
-            },
-            Err(e) => return Err(e.into()),
-        };
-        ensure!(args[10] != "static" && enabled.iter().zip(&players)
-            .all(|(&on, player)| !on || player.starts_with("crab")),
-            "{name} applies to searched Crab players only");
-        Ok(Some(enabled))
-    };
-    let crab_clock_v1 = clock_players("CRAB_CLOCK_V1")?;
-    let crab_clock_v2 = clock_players("CRAB_CLOCK_V2")?;
-    if args.last().is_some_and(|arg| arg.starts_with("hard:")) {
-        ensure!(crab_clock_v1.is_none() && crab_clock_v2.is_none(),
-            "hard turn clocks cannot use a game-clock allocator");
-    }
-    if let (Some(old), Some(new)) = (crab_clock_v1, crab_clock_v2) {
-        ensure!(!(0..2).any(|i| old[i] && new[i]), "select one clock per player");
-    }
     let builds_sha256 = [hash(&fs::read(&e.exe[0])?), hash(&fs::read(&e.exe[1])?)];
     // A searched Crab seat's "build" is its KLV2 file: V2 runs only when the
     // weights were trained on this KWG and that KLV2.
@@ -1946,13 +1908,14 @@ fn arena_main() -> Result<()> {
     let mut m = Match {
         rack_belief,
         racknet,
-        crab_clock_v1,
-        crab_clock_v2,
+        crab_clock_v1: None,
+        crab_clock_v2: None,
         cap_ms,
         seed: args[3].parse()?,
         policy_seed: new_policy_seed(&players)?,
         clock_ns,
-        second_clock_ns: clock_b.map(read_clock).transpose()?,
+        second_clock_ns: second.map(|(clock, _)| clock),
+        increment_ns: (increments != [0, 0]).then_some(increments),
         players,
         crab_exe_sha256: if args[5].starts_with("crab") || args[7].starts_with("crab") {
             Some(hash(&fs::read(env::current_exe()?)?))

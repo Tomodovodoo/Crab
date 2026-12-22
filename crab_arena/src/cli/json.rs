@@ -1,7 +1,7 @@
 //! NDJSON protocol version 1 (docs/api/ndjson.md, schemas in
 //! docs/api/schema/ndjson-v1): one JSON object per line in, one per line
 //! out. Every message carries `protocol_version` 1 and the request's `id`.
-use super::{Engine, Options, Request, Sink, emit, format, position::{gcg_move, rack_text, siu_move}, siu::Lines};
+use super::{Engine, Options, Request, Sink, emit, format, position::{Position, gcg_move, rack_text, siu_move}, siu::Lines};
 use anyhow::{Result, anyhow, bail, ensure};
 use serde_json::{Map, Value, json};
 
@@ -77,6 +77,21 @@ fn int(o: &Map<String, Value>, k: &str, min: u64, max: u64) -> Result<Option<u64
     }
 }
 
+/// `play`'s clock (ndjson.md, play): ms as integers, only `time` below zero.
+fn clock(o: &Map<String, Value>) -> Result<super::clock::Stated> {
+    let mut stated = super::clock::Stated::default();
+    for k in ["movetime", "time", "inc", "basetime"] {
+        let Some(v) = o.get(k) else { continue };
+        ensure!(v.is_u64() || v.is_i64(), "bad-request {k} must be an integer");
+        ensure!(k != "movetime" || v.as_u64() != Some(0), "bad-request {k} must be at least 1");
+        stated.set(k, &v.to_string()).ok_or_else(|| anyhow!("bad-request {k} must not be negative"))?;
+    }
+    if let Some(k) = stated.orphan() {
+        bail!("bad-request {k} needs time");
+    }
+    Ok(stated)
+}
+
 fn text<'a>(o: &'a Map<String, Value>, k: &str) -> Result<Option<&'a str>> {
     match o.get(k) {
         None => Ok(None),
@@ -109,6 +124,31 @@ fn as_position_error(err: anyhow::Error) -> anyhow::Error {
     if c.starts_with("x-crab-") || CODES.contains(&c) || c == "bad-tiles" { err } else { anyhow!("bad-position {t}") }
 }
 
+/// `gen`'s answer: the best `n` moves by static equity.
+pub fn gen_answer(pos: &Position, data: &super::Data, n: usize) -> Result<Value> {
+    let list: Vec<_> = pos.listing(&data.kwg, &data.klv, n)?.iter().map(|c| {
+        let mut leave = pos.racks()[0];
+        for (k, u) in leave.iter_mut().zip(c.action.consumed()) { *k = k.saturating_sub(u); }
+        json!({"move":siu_move(c.action,&pos.board),"gcg":gcg_move(c.action,&pos.board),"score":c.score,
+               "static_equity":format::finite(f64::from(c.prior)),"leave":rack_text(&leave)})
+    }).collect();
+    Ok(json!({"type":"gen","moves":list}))
+}
+
+/// `play`'s answer.
+pub fn turn_answer(played: &super::Played, pos: &Position) -> Value {
+    let mut turn = json!({
+        "type":"turn","engine":played.player.0,"move":siu_move(played.action,&pos.board),
+        "gcg":gcg_move(played.action,&pos.board),"score":played.score,"fallback":played.fallback,"trace":played.trace,
+        "clock":played.clock.json(),
+    });
+    let notices = super::turn_notices(&played.trace);
+    if !notices.is_empty() {
+        turn["notice"] = json!(notices.join("; "));
+    }
+    turn
+}
+
 fn settings(e: &Engine) -> Value {
     let mut v = json!({"type":"settings","threads":e.threads,"rack_model":e.rack_model.to_string(),"engine":e.player,"lexicon":e.lexicon});
     // Bayesian's proposal is RackNet: both name the model that runs here.
@@ -122,6 +162,7 @@ fn settings(e: &Engine) -> Value {
 /// `hello`: the first position's own lexicon is the one read.
 pub fn serve(lines: Lines, opts: &Options, out: Sink) -> Result<()> {
     let mut e = Engine::new(opts);
+    let _prompt = super::clock::Prompt::raise();
     // After `quit` (or the end of input with an endless search) nothing
     // more is written, not even the stopped search's bestmove.
     let quiet = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -170,7 +211,11 @@ pub fn serve(lines: Lines, opts: &Options, out: Sink) -> Result<()> {
                     // Build the player, and wait for RackNet V2 when the
                     // rack model uses it.
                     if !e.busy() {
-                        e.warm();
+                        // `readyok` is the one answer; the position that
+                        // needs the word list gets the error.
+                        if let Some(err) = e.warm() {
+                            eprintln!("crab: {err:#}");
+                        }
                         e.resolve_racknet();
                     }
                     emit(&out, &envelope(json!({"type":"readyok"}), &id));
@@ -301,20 +346,13 @@ pub fn serve(lines: Lines, opts: &Options, out: Sink) -> Result<()> {
                     let n = int(o, "top", 1, u64::MAX)?.unwrap_or(10) as usize;
                     let pos = e.position()?.clone();
                     let data = e.data()?;
-                    let rows = pos.listing(&data.kwg, &data.klv, n)?;
-                    let list: Vec<_> = rows.iter().map(|c| {
-                        let mut leave = pos.racks()[0];
-                        for (k, u) in leave.iter_mut().zip(c.action.consumed()) { *k = k.saturating_sub(u); }
-                        json!({"move":siu_move(c.action,&pos.board),"gcg":gcg_move(c.action,&pos.board),"score":c.score,
-                               "static_equity":format::finite(f64::from(c.prior)),"leave":rack_text(&leave)})
-                    }).collect();
-                    emit(&out, &envelope(json!({"type":"gen","moves":list}), &id));
+                    emit(&out, &envelope(gen_answer(&pos, &data, n)?, &id));
                 }
                 "play" => {
                     // The turn's clock runs from the request's arrival.
                     let arrived = super::siu::arrived();
-                    let o = fields(&cmd, &["movetime", "seed"])?;
-                    let ms = int(o, "movetime", 1, u64::MAX)?.unwrap_or(5_000);
+                    let o = fields(&cmd, &["movetime", "time", "inc", "basetime", "seed"])?;
+                    let time = clock(o)?;
                     let seed = int(o, "seed", 0, u64::MAX)?.unwrap_or(1);
                     let pos = e.position()?.clone();
                     // The turn names its player when it ends (known opponent
@@ -322,26 +360,16 @@ pub fn serve(lines: Lines, opts: &Options, out: Sink) -> Result<()> {
                     let sink = out.clone();
                     let id2 = id.clone();
                     let hush = quiet.clone();
-                    let deadline = arrived + std::time::Duration::from_millis(ms);
-                    e.start_turn(deadline, seed, None, None, move |end, player| {
-                        let player = player.0;
+                    let turn = super::TurnRequest { time, default_ms: 5_000, arrived, seed, threads: None, rack_model: None, conditional: true };
+                    e.start_turn(turn, move |played| {
                         if hush.load(std::sync::atomic::Ordering::Acquire) {
                             return;
                         }
-                        let (a, score, fallback, trace, err) = end.parts();
-                        if let Some(err) = err {
-                            let (_, message) = code_of(&err);
+                        if let Some(err) = &played.error {
+                            let (_, message) = code_of(err);
                             emit(&sink, &envelope(json!({"type":"error","code":"turn-failed","message":message}), &id2));
                         }
-                        let mut turn = json!({
-                            "type":"turn","engine":player,"move":siu_move(a,&pos.board),
-                            "gcg":gcg_move(a,&pos.board),"score":score,"fallback":fallback,"trace":trace,
-                        });
-                        let notices = super::turn_notices(&trace);
-                        if !notices.is_empty() {
-                            turn["notice"] = json!(notices.join("; "));
-                        }
-                        emit(&sink, &envelope(turn, &id2));
+                        emit(&sink, &envelope(turn_answer(&played, &pos), &id2));
                     })?;
                 }
                 "go" => {
@@ -394,12 +422,13 @@ pub fn serve(lines: Lines, opts: &Options, out: Sink) -> Result<()> {
                     let id2 = id.clone();
                     let hush = quiet.clone();
                     let base = crab_core::belief::multiset::resolving_fallbacks();
-                    e.start_analysis(req, move |r, pos, _who| {
+                    e.analyse(req, move |r, pos, who| {
                         if hush.load(std::sync::atomic::Ordering::Acquire) {
                             return;
                         }
                         let kind = if r.stop.is_some() { "bestmove" } else { "info" };
                         let mut report = format::json_report(r, pos, top, &also, kind);
+                        report["search"] = json!(super::searched_by(who));
                         let mut notices = Vec::new();
                         if r.stop.is_some() && super::gpu_failure_untold() {
                             notices.push(super::gpu_failed_notice());

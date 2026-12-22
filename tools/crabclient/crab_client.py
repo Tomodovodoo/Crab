@@ -229,9 +229,13 @@ class Crab:
             pass
         return last
 
-    def play(self, movetime: int = 5000, seed: Optional[int] = None) -> dict:
-        """The engine's own turn: a `turn` message (`fallback` true after a failed search)."""
-        rid = self.send("play", movetime=movetime, seed=seed)
+    def play(self, movetime: Optional[int] = None, seed: Optional[int] = None, *, time: Optional[int] = None,
+             inc: Optional[int] = None, basetime: Optional[int] = None) -> dict:
+        """The engine's own turn: a `turn` message (`fallback` true after a failed search).
+
+        In ms: `movetime` for this move at most (5000 if no `time` is given
+        either), or the player's clock, `time` left now and `inc` a move."""
+        rid = self.send("play", movetime=movetime, time=time, inc=inc, basetime=basetime, seed=seed)
         # A failed turn sends `turn-failed` and then a fallback turn.
         for msg in self.replies(rid, allow=("turn-failed",)):
             if msg.get("type") == "turn":

@@ -1,9 +1,11 @@
-//! One-tile search under the uniform physical-deal prior. Values are for a
+//! One-tile search over every last tile, each weighed by the opponent rack
+//! it leaves (`RackWeights`; the physical count when uniform). Values are for a
 //! bounded root shortlist and a deterministic static policy until the last
 //! draw. After the draw, both racks are deducible and negamax is applicable.
 use super::{Config, Rng, State, View, count, endgame, evaluate, points, shortlist};
 use crate::{
     Rack,
+    belief::late::RackWeights,
     klv::Klv,
     movegen::{Action, Kwg},
 };
@@ -19,6 +21,7 @@ pub struct Decision {
     /// Weighted utilities for each fully evaluated root action.
     pub candidates: Vec<ActionValue>,
     pub worlds: usize,
+    /// Physical last tiles behind the worlds.
     pub mass: usize,
     pub screened: usize,
     pub searched_leaves: usize,
@@ -26,8 +29,9 @@ pub struct Decision {
     pub postdraw_states: usize,
     /// Drop-in WDL proofs at a single scoreboard offset.
     pub outcome_proofs: usize,
-    /// The selected action's lower physical-deal bound meets every rival's
-    /// upper bound among the retained plans under the fixed pre-draw policy.
+    /// The selected action's lower bound, over the draws as weighed, meets
+    /// every rival's upper bound among the retained plans under the fixed
+    /// pre-draw policy.
     pub ordering_proved: bool,
     /// Time from entering search to the first observed finalist-order certificate.
     pub certificate_elapsed: Option<std::time::Duration>,
@@ -170,7 +174,8 @@ enum Leaf {
 struct Plan {
     action: Action,
     score: i32,
-    leaves: Vec<(u8, Leaf)>,
+    /// Each last tile's weight (`RackWeights::units`) and leaf.
+    leaves: Vec<(i64, Leaf)>,
 }
 
 #[derive(Clone, Copy)]
@@ -229,17 +234,16 @@ impl Leaf {
 }
 
 impl Plan {
-    fn utility(&self, eval: &[Evaluation]) -> ((i32, i32), [i32; 2]) {
+    fn utility(&self, eval: &[Evaluation]) -> ((i64, i64), [i64; 2]) {
         let mut wins2 = 0;
         let mut total = 0;
         let mut bounds = [0; 2];
-        for &(weight, ref leaf) in &self.leaves {
+        for &(w, ref leaf) in &self.leaves {
             let (value, proved) = leaf.price(eval);
-            let w = i32::from(weight);
-            wins2 += w * (proved.unwrap_or(value.signum()) + 1);
-            bounds[0] += w * (proved.unwrap_or(-1) + 1);
-            bounds[1] += w * (proved.unwrap_or(1) + 1);
-            total += w * value;
+            wins2 += w * i64::from(proved.unwrap_or(value.signum()) + 1);
+            bounds[0] += w * i64::from(proved.unwrap_or(-1) + 1);
+            bounds[1] += w * i64::from(proved.unwrap_or(1) + 1);
+            total += w * i64::from(value);
         }
         ((wins2, total), bounds)
     }
@@ -256,7 +260,17 @@ pub(super) fn search(
     deadline: Instant,
     node_cap: Option<u64>,
 ) -> Decision {
-    search_workers(kwg, klv, v, deadline, node_cap, 1, false, false, None, None, 0)
+    search_workers(kwg, klv, v, &RackWeights::uniform(v), deadline, node_cap, 1, false, false, None, None, 0)
+}
+
+/// `choose_parallel` with every last tile weighed by the opponent rack it
+/// leaves, and a root pass priced against the worst of the opponent's
+/// `pass_replies` best static replies (0: the best one alone).
+#[allow(clippy::too_many_arguments)]
+pub fn choose_weighed(
+    kwg: &Kwg, klv: &Klv, v: &View, racks: &RackWeights, deadline: Instant, workers: usize, pass_replies: usize,
+) -> Decision {
+    search_workers(kwg, klv, v, racks, deadline, None, workers, true, true, None, None, pass_replies)
 }
 
 pub fn choose_parallel(
@@ -271,6 +285,7 @@ pub fn choose_parallel(
         kwg,
         klv,
         v,
+        &RackWeights::uniform(v),
         deadline,
         None,
         workers,
@@ -292,7 +307,7 @@ pub fn choose_parallel_pass_replies(
     workers: usize,
     replies: usize,
 ) -> Decision {
-    search_workers(kwg, klv, v, deadline, None, workers, true, true, None, None, replies)
+    choose_weighed(kwg, klv, v, &RackWeights::uniform(v), deadline, workers, replies)
 }
 
 /// Root-relative results of a placement after each distinct physical draw.
@@ -315,6 +330,7 @@ pub(super) fn seed(
         kwg,
         klv,
         v,
+        &RackWeights::uniform(v),
         until,
         None,
         workers,
@@ -340,6 +356,7 @@ pub fn choose_conditioned(
         kwg,
         klv,
         v,
+        &RackWeights::uniform(v),
         until,
         None,
         workers,
@@ -359,18 +376,21 @@ pub fn choose_conditioned(
 /// Never a pass. The shipped player (`certified_bag_one`) replaces a pass
 /// with its best non-pass and plays a pass only where the last-draw guard
 /// proves it strictly better, which this search does not know. So the post
-/// is the best non-pass plan, proven only when the certified winner is one.
-fn post_plans(v: &View, plans: &[Plan], eval: &[Evaluation], winner: Option<Action>, searched: usize) {
+/// is the best non-pass plan, proven only when the certified winner is one,
+/// and under a rack belief only when it wins on every last tile: a lead in
+/// expectation is then the belief's word, not a proof.
+fn post_plans(v: &View, racks: &RackWeights, plans: &[Plan], eval: &[Evaluation], winner: Option<Action>, searched: usize) {
     if !crate::player::published::wanted() {
         return;
     }
     let placed = || plans.iter().filter(|p| p.action != Action::Pass);
     let certified = winner.filter(|&a| a != Action::Pass).and_then(|a| placed().find(|p| p.action == a));
     let Some(p) = certified.or_else(|| placed().max_by_key(|p| p.utility(eval).0)) else { return };
-    let ((wins2, _), _) = p.utility(eval);
+    let ((wins2, _), [least, _]) = p.utility(eval);
+    let all: i64 = p.leaves.iter().map(|(w, _)| 2 * w).sum();
     crate::player::published::post(v, crate::player::published::Leader {
         action: p.action, score: p.score, source: "one-tile", rounds: searched as u64, samples: 0,
-        mean: f64::from(wins2), proven: certified.is_some(),
+        mean: wins2 as f64, proven: certified.is_some() && (racks.is_uniform() || least == all),
     });
 }
 
@@ -378,6 +398,7 @@ fn search_workers(
     kwg: &Kwg,
     klv: &Klv,
     v: &View,
+    racks: &RackWeights,
     deadline: Instant,
     node_cap: Option<u64>,
     workers: usize,
@@ -399,6 +420,8 @@ fn search_workers(
         .collect();
     assert!(!worlds.is_empty(), "infeasible known rack");
     let mass = worlds.iter().map(|(_, n, _)| usize::from(*n)).sum();
+    let weights: Vec<i64> = worlds.iter().map(|(_, _, rack)| racks.units(rack)).collect();
+    let whole = weights.iter().sum::<i64>() as f64;
     let mut result = Decision {
         action: Action::Pass,
         score: 0,
@@ -420,7 +443,10 @@ fn search_workers(
         max_job_start_after_until_us: 0,
         batches_done_us: 0,
     };
-    if Instant::now() >= deadline {
+    // Set once the caller has answered the turn without this search.
+    let answered = super::published::answered_flag();
+    let over = || Instant::now() >= deadline || answered.as_ref().is_some_and(|a| a.load(std::sync::atomic::Ordering::Relaxed));
+    if over() {
         return result;
     }
     let mut moves: Vec<_> = shortlist(
@@ -450,8 +476,8 @@ fn search_workers(
     let mut plans = Vec::new();
     for (action, score) in moves {
         let mut leaves = Vec::with_capacity(worlds.len());
-        'worlds: for &(tile, weight, opponent) in &worlds {
-            if Instant::now() >= deadline {
+        'worlds: for (&(tile, _, opponent), &weight) in worlds.iter().zip(&weights) {
+            if over() {
                 break;
             }
             let mut state = State {
@@ -593,7 +619,7 @@ fn search_workers(
     };
     result.phases_us[2] = started.elapsed().as_micros() as u64;
     let mut winner = certified(&swings);
-    post_plans(v, &plans, &swings, winner, 0);
+    post_plans(v, racks, &plans, &swings, winner, 0);
     result.certificate_elapsed = winner.map(|_| started.elapsed());
     let late = std::sync::atomic::AtomicUsize::new(0);
     let overshoot = std::sync::atomic::AtomicU64::new(0);
@@ -611,6 +637,13 @@ fn search_workers(
         }
         value
     };
+    let fresh = || {
+        let mut solver = endgame::Search::new(kwg, deadline);
+        if let Some(flag) = answered.as_deref() {
+            solver.cancel_on(flag);
+        }
+        solver
+    };
     if winner.is_none() && result.postdraw_states > 0 {
         let workers = workers.clamp(1, result.postdraw_states);
         let mut schedule =
@@ -624,7 +657,7 @@ fn search_workers(
                     }
                     let mut jobs = Vec::with_capacity(p.leaves.len());
                     let now = Instant::now();
-                    if now >= deadline {
+                    if over() {
                         break;
                     }
                     let parallelism = workers.min(p.leaves.len());
@@ -659,7 +692,7 @@ fn search_workers(
                     let bounds = p.utility(&swings).1;
                     lower = lower.max(bounds[0]);
                     winner = certified(&swings);
-                    post_plans(v, &plans, &swings, winner, result.searched_leaves);
+                    post_plans(v, racks, &plans, &swings, winner, result.searched_leaves);
                     if winner.is_some() {
                         result.certificate_elapsed = Some(started.elapsed());
                         break;
@@ -667,7 +700,7 @@ fn search_workers(
                 }
             };
         if workers == 1 {
-            let mut solver = endgame::Search::new(kwg, deadline);
+            let mut solver = fresh();
             schedule(&mut |jobs| {
                 jobs.iter()
                     .map(|&(i, until)| (i, timed(&mut solver, i, until)))
@@ -678,9 +711,9 @@ fn search_workers(
                 let (send, jobs) = crossbeam_channel::unbounded::<(usize, Instant)>();
                 let (done, results) = crossbeam_channel::unbounded();
                 for _ in 0..workers {
-                    let (jobs, done, timed) = (jobs.clone(), done.clone(), &timed);
+                    let (jobs, done, timed, fresh) = (jobs.clone(), done.clone(), &timed, &fresh);
                     scope.spawn(move || {
-                        let mut solver = endgame::Search::new(kwg, deadline);
+                        let mut solver = fresh();
                         for (i, until) in jobs {
                             done.send((i, timed(&mut solver, i, until))).unwrap();
                         }
@@ -728,8 +761,8 @@ fn search_workers(
         }
         let ((wins2, total), bounds) = plan.utility(&swings);
         intervals.push((plan.action, bounds));
-        let match_points = f64::from(wins2) / (2 * mass) as f64;
-        let expected_spread = f64::from(total) / mass as f64;
+        let match_points = wins2 as f64 / (2. * whole);
+        let expected_spread = total as f64 / whole;
         result.candidates.push(ActionValue {
             action: plan.action,
             expected_spread,
@@ -836,22 +869,23 @@ mod tests {
             scoreless: 0,
         };
         let place = Action::Place([1, 0, 0, 0, 0, 0, 0]);
+        let uniform = RackWeights::uniform(&v);
         let plans = [
             Plan { action: Action::Pass, score: 0, leaves: Vec::new() },
             Plan { action: place, score: 4, leaves: Vec::new() },
         ];
         for winner in [Some(Action::Pass), None] {
             let board = Arc::new(Board::for_root(&v));
-            with(&board, || post_plans(&v, &plans, &[], winner, 1));
+            with(&board, || post_plans(&v, &uniform, &plans, &[], winner, 1));
             let l = board.latest().expect("a placement is posted");
             assert_eq!((l.action, l.proven), (place, false));
         }
         let board = Arc::new(Board::for_root(&v));
-        with(&board, || post_plans(&v, &plans, &[], Some(place), 1));
+        with(&board, || post_plans(&v, &uniform, &plans, &[], Some(place), 1));
         let l = board.latest().expect("the certified placement is posted");
         assert_eq!((l.action, l.proven), (place, true));
         let board = Arc::new(Board::for_root(&v));
-        with(&board, || post_plans(&v, &plans[..1], &[], Some(Action::Pass), 1));
+        with(&board, || post_plans(&v, &uniform, &plans[..1], &[], Some(Action::Pass), 1));
         assert!(board.latest().is_none(), "a lone pass is not posted");
     }
 
@@ -860,6 +894,8 @@ mod tests {
     fn enumerate_last_draw() {
         let kwg = Kwg::from_bytes(&fs::read(std::env::var("CRAB_KWG").unwrap()).unwrap()).unwrap();
         let klv = Klv::from_bytes(&fs::read(std::env::var("CRAB_KLV").unwrap()).unwrap()).unwrap();
+        // Built before any clock starts: it takes a debug build seconds.
+        kwg.word_map();
         let mut v = View {
             last: None,
             board: [0; 225],
@@ -893,6 +929,14 @@ mod tests {
                 // A gives +10 twice; Q gives -8 once.
                 assert_eq!((c.expected_spread, c.match_points), (4., 2. / 3.));
             }
+        }
+        // Q in the bag three times as likely as its one physical tile: the
+        // pass draws, by the same results, 2 and 3 parts of 5.
+        let racks = RackWeights::given(&v, |r| if r[16] == 0 { 3. } else { 1. });
+        let skewed = choose_weighed(&kwg, &klv, &v, &racks, Instant::now() + Duration::from_secs(1), 1, 0);
+        for c in skewed.candidates {
+            let want = if c.action == Action::Pass { (0.4 * 11. + 0.6 * 2., 1.) } else { (0.4 * 10. - 0.6 * 8., 0.4) };
+            assert!((c.expected_spread - want.0).abs() < 1e-3 && (c.match_points - want.1).abs() < 1e-4, "{c:?} {want:?}");
         }
         // Two worlds with single-tile racks. No one can open, so the
         // same root rack must pass again after either hidden reply.

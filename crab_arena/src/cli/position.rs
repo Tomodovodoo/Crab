@@ -347,6 +347,11 @@ impl Position {
         })
     }
 
+    /// How many tiles each rack holds, mover first.
+    pub fn rack_sizes(&self) -> Result<[u8; 2]> {
+        Ok([self.mover_size()? as u8, self.opponent_rack_size()? as u8])
+    }
+
     pub fn bag(&self) -> Result<usize> {
         let unseen = count(&self.unseen()?);
         let racks = self.hidden()? + self.opponent_rack_size()?;
@@ -937,7 +942,7 @@ fn squares_of(text: &str, board: &Board) -> Result<Vec<(usize, char, bool)>> {
 }
 
 /// `8D` (row first: across) or `D8` (column first: down).
-fn parse_coord(coord: &str) -> Result<(usize, usize, bool)> {
+pub fn parse_coord(coord: &str) -> Result<(usize, usize, bool)> {
     let c = coord.to_ascii_uppercase();
     let digits: String = c.chars().filter(char::is_ascii_digit).collect();
     let letters: String = c.chars().filter(char::is_ascii_alphabetic).collect();
@@ -1097,6 +1102,11 @@ pub struct Turn {
     pub played: Option<(Action, i32)>,
     /// The move as recorded; empty for the position after the last move.
     pub text: String,
+    /// Who is to move: 0 for `#player1`, 1 for `#player2`.
+    pub seat: usize,
+    /// The file's lines for this turn: the move, then what followed it (a
+    /// challenge, notes, the points at the end of the game).
+    pub lines: Vec<String>,
 }
 
 /// A GCG file's text. Files from older programs may write names in
@@ -1119,6 +1129,11 @@ pub fn gcg_lexicon(text: &str) -> Option<String> {
     } else {
         lex
     })
+}
+
+/// A GCG rack: `_` (version 1.3) is a tile nobody saw, not a blank.
+fn gcg_rack(text: &str) -> Result<Rack> {
+    parse_rack(&text.replace('_', "")).map_err(|e| rack_err(e, "bad-position"))
 }
 
 /// `+12`, `-5`, `12`.
@@ -1163,15 +1178,24 @@ pub fn load_gcg(text: &str, kwg: &Kwg) -> Result<Vec<Turn>> {
         }
         if let Some(rest) = line.strip_prefix("#rack1 ").or_else(|| line.strip_prefix("#rack2 ")) {
             let seat = usize::from(line.starts_with("#rack2"));
-            final_racks[seat] = Some(parse_rack(rest.trim()).map_err(|e| rack_err(e, "bad-position")).map_err(at)?);
+            final_racks[seat] = Some(gcg_rack(rest.trim()).map_err(at)?);
             continue;
         }
-        let Some(event) = line.strip_prefix('>') else { continue };
+        let Some(event) = line.strip_prefix('>') else {
+            if let Some(turn) = turns.last_mut().filter(|_| !line.is_empty()) {
+                turn.lines.push(line.to_string());
+            }
+            continue;
+        };
         let (who, rest) = event.split_once(':').context("bad-position GCG event without a colon").map_err(at)?;
         let who = who.trim();
         let seat = if who == nick[1] && nick[1] != nick[0] { 1 } else if who == nick[0] { 0 } else { next_seat };
-        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let mut fields: Vec<&str> = rest.split_whitespace().collect();
         ensure!(!fields.is_empty(), "bad-position empty GCG event (GCG line {})", n + 1);
+        // A pass, an exchange or a withdrawal from a rack nobody saw.
+        if fields[0].starts_with('-') {
+            fields.insert(0, "");
+        }
         let check_total = |scores: &[i32; 2], field: Option<&&str>| -> Result<()> {
             if let Some(t) = field {
                 let total: i32 = t.parse().map_err(|_| anyhow!("bad-position GCG total {t}"))?;
@@ -1185,9 +1209,12 @@ pub fn load_gcg(text: &str, kwg: &Kwg) -> Result<Vec<Turn>> {
         if let Some(k) = special {
             scores[seat] += signed(fields.get(k), "points").map_err(at)?;
             check_total(&scores, fields.get(k + 1)).map_err(at)?;
+            if let Some(turn) = turns.last_mut() {
+                turn.lines.push(line.to_string());
+            }
             continue;
         }
-        let rack = parse_rack(fields[0]).map_err(|e| rack_err(e, "bad-position")).map_err(at)?;
+        let rack = gcg_rack(fields[0]).map_err(at)?;
         let what = fields.get(1).copied().unwrap_or("-");
         if what == "--" {
             // The last placement came off the board: its turn scored nothing.
@@ -1200,6 +1227,9 @@ pub fn load_gcg(text: &str, kwg: &Kwg) -> Result<Vec<Turn>> {
             let _ = prior;
             last = Some((PublicMove::Pass, 0));
             check_total(&scores, fields.get(3)).map_err(at)?;
+            if let Some(turn) = turns.last_mut() {
+                turn.lines.push(line.to_string());
+            }
             continue;
         }
         let pos = Position::from_parts(
@@ -1229,7 +1259,7 @@ pub fn load_gcg(text: &str, kwg: &Kwg) -> Result<Vec<Turn>> {
                 // A count only: which tiles went back is not recorded.
                 let k: u8 = tiles.parse().map_err(|_| anyhow!("bad-position exchange {what}")).map_err(at)?;
                 ensure!((1..=7).contains(&k), "bad-position exchange of {k} (GCG line {})", n + 1);
-                ensure!(usize::from(k) <= count(&rack), "bad-position {who} exchanged {k} tiles from a rack of {} (GCG line {})", count(&rack), n + 1);
+                ensure!(count(&rack) == 0 || usize::from(k) <= count(&rack), "bad-position {who} exchanged {k} tiles from a rack of {} (GCG line {})", count(&rack), n + 1);
                 zero(2).map_err(at)?;
                 (None, PublicMove::Exchange(k), 0, format!("ex.{k}"), 3)
             } else {
@@ -1267,7 +1297,7 @@ pub fn load_gcg(text: &str, kwg: &Kwg) -> Result<Vec<Turn>> {
             before_play = Some((seat, board, scores, scoreless, last.clone(), sizes));
             (Some((action, points)), PublicMove::Pass, points, siu_move(action, &board), 4)
         };
-        turns.push(Turn { before: pos.clone(), played, text: label });
+        turns.push(Turn { before: pos.clone(), played, text: label, seat, lines: vec![line.to_string()] });
         match played {
             Some((action, p)) => {
                 let after = pos.play(action, p);
@@ -1301,7 +1331,7 @@ pub fn load_gcg(text: &str, kwg: &Kwg) -> Result<Vec<Turn>> {
         );
         // A finished game loads too; `live` refuses to search it.
         end.check()?;
-        turns.push(Turn { before: end, played: None, text: String::new() });
+        turns.push(Turn { before: end, played: None, text: String::new(), seat: mover, lines: Vec::new() });
     }
     Ok(turns)
 }
@@ -1582,7 +1612,7 @@ pub fn from_referee(a: crab_core::referee::Action) -> Action {
 }
 
 /// A placement from text without checking words, for a phony that stood.
-fn placement_from(text: &str, board: &Board) -> Result<Action> {
+pub fn placement_from(text: &str, board: &Board) -> Result<Action> {
     let mut slots = [0u16; 7];
     let mut k = 0;
     for (sq, ch, placed) in squares_of(&text.replacen(' ', ".", 1), board)? {

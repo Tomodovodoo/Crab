@@ -29,9 +29,10 @@ thread_local! {
 
 /// When the line being served arrived on the input: a turn's clock starts
 /// there, not when an earlier command (loading word lists, say) lets the
-/// reader get to it. Now, for input with no times.
+/// reader get to it. Now, for input with no times. Never before the end of
+/// the last fetch of a word list: the network is on nobody's clock.
 pub fn arrived() -> std::time::Instant {
-    ARRIVED.with(|a| a.get()).unwrap_or_else(std::time::Instant::now)
+    crab_arena::lexica::not_before_fetch(ARRIVED.with(|a| a.get()).unwrap_or_else(std::time::Instant::now))
 }
 
 /// Lines with the time each arrived: each line served sets `arrived()`.
@@ -47,7 +48,7 @@ pub fn timed(rx: std::sync::mpsc::Receiver<(std::time::Instant, String)>) -> Lin
 pub fn stdin_lines() -> Lines {
     use std::io::BufRead;
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    super::clock::Prompt::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
             if tx.send((std::time::Instant::now(), line)).is_err() {
                 break;
@@ -67,7 +68,7 @@ pub fn sniff(first: &str) -> &'static str {
     let words: Vec<&str> = first.split_whitespace().collect();
     if first.trim_start().starts_with('{') {
         "json"
-    } else if words.len() >= 4 && words[1].bytes().all(|b| b.is_ascii_digit()) && words[2].bytes().all(|b| b.is_ascii_digit()) {
+    } else if words.len() >= 4 && super::bot::time(words[1]).is_some() && words[2].bytes().all(|b| b.is_ascii_digit()) {
         "bot"
     } else if matches!(words.first().copied(), Some("siu" | "isready" | "setoption" | "position" | "go" | "siunewgame" | "quit")) {
         "siu"
@@ -160,6 +161,10 @@ pub fn serve(lines: Lines, opts: &Options, out: Sink) -> Result<()> {
     let opts = Options { data: opts.data.clone(), lexicon: opts.lexicon.clone(), threads: opts.threads, rack_model: opts.rack_model, player: opts.player.clone(), rest: Vec::new() };
     // Nothing is loaded before a position or `Lexicon` names what to load.
     let mut s = Session { engine: Engine::new(&opts), opts, out: out.clone(), kept: KeptSlot::default() };
+    let _prompt = super::clock::Prompt::raise();
+    // What a fetch says, for a front end that shows only stdout.
+    let told = out.clone();
+    crab_arena::lexica::also_tell(Some(Box::new(move |text| emit(&told, &format!("info string x-crab-lexica {}", text.replace(['\r', '\n'], " "))))));
     for line in lines {
         let line = line.trim().to_string();
         let Some(cmd) = line.split_whitespace().next() else { continue };
@@ -177,7 +182,9 @@ pub fn serve(lines: Lines, opts: &Options, out: Sink) -> Result<()> {
                 // Idle: build the player now, as UCI engines load here, and
                 // wait for RackNet V2 when the rack model uses it.
                 if !s.engine.busy() {
-                    s.engine.warm();
+                    if let Some(e) = s.engine.warm() {
+                        fail(&out, &e);
+                    }
                     s.engine.resolve_racknet();
                 }
                 emit(&out, "readyok");
@@ -360,7 +367,6 @@ fn debug_gen(s: &mut Session) -> Result<()> {
     let out = s.out.clone();
     let e = &mut s.engine;
     let pos = e.position()?.clone();
-    let view = pos.listing_view()?;
     let data = e.data()?;
     let rows = pos.listing(&data.kwg, &data.klv, usize::MAX >> 1)?;
     let mut text = String::new();
@@ -392,7 +398,7 @@ pub fn quantile(pct: f64) -> f64 {
 
 fn is_param(t: &str) -> bool {
     matches!(t, "depth" | "iterations" | "candidates" | "top" | "movetime" | "stopcondition" | "seed" | "threads"
-        | "firstwin" | "useinference" | "only" | "also" | "x-crab-interval" | "cap")
+        | "firstwin" | "useinference" | "only" | "also" | "x-crab-interval" | "cap" | "x-crab-time" | "x-crab-inc" | "x-crab-basetime")
         || macondo_param(t).is_some()
 }
 
@@ -415,11 +421,14 @@ fn is_move(t: &str) -> bool {
     !is_param(t) && (t == "pass" || t.contains('.'))
 }
 
-/// The static equity (score plus leave) of a legal move.
+/// The static equity of a legal move.
 fn static_equity(data: &super::Data, view: &crab_core::player::View, action: crab_core::movegen::Action, score: i32) -> f32 {
     let settings = crab_core::player::analysis::Settings { moves: vec![(action, score)], ..Default::default() };
     crab_core::player::analysis::field(&data.kwg, &data.klv, view, &settings)[0].prior
 }
+
+/// The time a `go auto` takes, in ms, when none is stated.
+const TURN_MS: u64 = 10_000;
 
 fn go(s: &mut Session, args: &str) -> Result<()> {
     // A turn's clock runs from the line's arrival.
@@ -443,6 +452,7 @@ fn go(s: &mut Session, args: &str) -> Result<()> {
     let mut top = None;
     let mut depth = None;
     let mut cap = None;
+    let mut clock = super::clock::Stated::default();
     let mut notes: Vec<String> = Vec::new();
     let mut i = 0;
     let num = |i: usize| -> Result<u64> {
@@ -450,7 +460,14 @@ fn go(s: &mut Session, args: &str) -> Result<()> {
     };
     while i < params.len() {
         match params[i] {
-            "movetime" => { req.movetime = Some(num(i)?); i += 2; }
+            // The player's own turn, and what else `auto` may run, can be
+            // given a game clock (siu.md, Clocks).
+            name @ ("movetime" | "x-crab-time" | "x-crab-inc" | "x-crab-basetime") => {
+                ensure!(mode == "auto" || name == "movetime", "bad-go {name}: a game clock goes with go auto");
+                let value = params.get(i + 1).copied().unwrap_or("");
+                clock.set(name.trim_start_matches("x-crab-"), value).ok_or_else(|| anyhow!("bad-go {name} {value}"))?;
+                i += 2;
+            }
             "iterations" => { req.worlds = Some(num(i)?.max(1)); i += 2; }
             "candidates" => {
                 let n = num(i)?;
@@ -514,6 +531,9 @@ fn go(s: &mut Session, args: &str) -> Result<()> {
             other => bail!("bad-go {other}"),
         }
     }
+    if let Some(name) = clock.orphan() {
+        bail!("bad-go x-crab-{name} needs x-crab-time");
+    }
     let out = s.out.clone();
     let e = &mut s.engine;
     let pos = e.position()?.clone();
@@ -555,6 +575,11 @@ fn go(s: &mut Session, args: &str) -> Result<()> {
     // A game turn takes only time. An iteration or threshold limit, with or
     // without movetime, is an analysis, which honours every limit given.
     let turn = mode == "auto" && !restricted && req.worlds.is_none() && req.threshold_z.is_none();
+    // An analysis on a game clock may take what a turn would.
+    req.movetime = match clock.time {
+        Some(_) => Some(clock.allot(arrived, TURN_MS, &view).search.target.saturating_duration_since(arrived).as_millis() as u64),
+        None => clock.movetime,
+    };
     ensure!(
         bag > 0 || (req.worlds.is_none() && req.threshold_z.is_none()),
         "bad-go iterations and stopcondition need tiles in the bag: an endgame ends on its time, its level or its proof"
@@ -564,12 +589,11 @@ fn go(s: &mut Session, args: &str) -> Result<()> {
         ("sim" | "auto", Some(d)) if !turn && bag > 0 => req.plies = Some(d),
         _ => notes.push("info string ignored depth".into()),
     }
-    // The hybrid analyses its own field at bags 8 and up with no limit but
-    // time; any other request, and any position with known opponent tiles,
-    // goes to the classical analyser.
+    // The hybrid analyses bags 8 and up; a rollout depth and a time too
+    // short for the net go to the classical analyser.
     let hybrid_set = e.player != super::CHAMPION;
     let analyser = if mode == "gen" || turn { None } else { Some(e.analyser(&req)?) };
-    if hybrid_set && bag >= 8 && mode != "gen" && (req.classical_only() || known) {
+    if hybrid_set && bag >= 8 && mode != "gen" && (if turn { known } else { req.classical_only() }) {
         notes.push("info string ignored X-Crab-Engine".into());
     }
     // A game turn names its player when the turn ends, since the player may
@@ -624,28 +648,29 @@ fn go(s: &mut Session, args: &str) -> Result<()> {
         }
         "auto" if turn => {
             // The engine's own turn, as in a game.
-            let ms = req.movetime.unwrap_or(10_000);
             let phase = if bag == 0 { "endgame" } else { "sim" };
             let board = pos.board;
-            let deadline = arrived + std::time::Duration::from_millis(ms.max(1));
             // The mode line goes out once the turn has started (a refused
             // turn is one error line and no bestmove), and before its end.
             let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (sink, opened) = (out.clone(), gate.clone());
-            e.start_turn(deadline, req.seed, req.threads, Some(model), move |end, player| {
+            let turn = super::TurnRequest { time: clock, default_ms: TURN_MS, arrived, seed: req.seed, threads: req.threads, rack_model: Some(model), conditional: true };
+            e.start_turn(turn, move |played| {
                 while !opened.load(std::sync::atomic::Ordering::Acquire) {
-                    std::thread::yield_now();
+                    super::clock::pause();
                 }
                 let out = sink;
-                let (a, score, _, trace, err) = end.parts();
-                let mut text = provenance_of(&player) + "\n";
-                if let Some(err) = err {
+                let mut text = provenance_of(&played.player) + "\n";
+                if let Some(err) = played.error {
                     text += &format!("info string error x-crab-turn-failed {}\n", format!("{err:#}").replace(['\r', '\n'], "; "));
                 }
-                for notice in super::turn_notices(&trace) {
+                for notice in super::turn_notices(&played.trace) {
                     text += &format!("info string {notice}\n");
                 }
-                text += &format!("info string trace {trace}\ninfo x-crab-turn score {score}\nbestmove {}", siu_move(a, &board));
+                text += &format!(
+                    "info string trace {}\ninfo x-crab-turn score {} {}\nbestmove {}",
+                    played.trace, played.score, played.clock.keys(), siu_move(played.action, &board)
+                );
                 emit(&out, &text);
             })?;
             emit(&out, &head_without_provenance(Some(format!("info string mode {phase}"))));
@@ -692,11 +717,11 @@ fn go(s: &mut Session, args: &str) -> Result<()> {
                 crab_core::belief::multiset::Choice::Uniform
             };
             let pending_v2 = infers && crab_core::belief::multiset::resolving() && choice != crab_core::belief::multiset::Choice::V2;
-            e.start_analysis(req, move |r, pos, who| {
+            e.analyse(req, move |r, pos, who| {
                 // The head is written by the reader as soon as the search
                 // starts; a report never comes before it.
                 while !gate.load(std::sync::atomic::Ordering::Acquire) {
-                    std::thread::yield_now();
+                    super::clock::pause();
                 }
                 let pick = |l: &crab_core::player::analysis::Line, rank: usize| rank < show || also_actions.contains(&l.action);
                 let Some(stop) = r.stop else {
@@ -1108,7 +1133,7 @@ fn go_peg(s: &mut Session, params: &[&str], arrived: std::time::Instant) -> Resu
     let gate = started.clone();
     e.start_job(movetime.is_some(), move |data, pos, stop| {
         let wait = || while !gate.load(std::sync::atomic::Ordering::Acquire) {
-            std::thread::yield_now();
+            super::clock::pause();
         };
         let sink = out.clone();
         let start = settings.start;
@@ -1241,7 +1266,7 @@ fn go_infer(s: &mut Session, params: &[&str], arrived: std::time::Instant) -> Re
     e.start_read(model, seed, draws, threads, deadline, move |res, _pos, stop| {
         let late = || stop.load(std::sync::atomic::Ordering::Relaxed) || deadline.is_some_and(|d| std::time::Instant::now() >= d);
         while !gate.load(std::sync::atomic::Ordering::Acquire) {
-            std::thread::yield_now();
+            super::clock::pause();
         }
         let text = match res {
             Ok(read) => {
@@ -1259,7 +1284,7 @@ fn go_infer(s: &mut Session, params: &[&str], arrived: std::time::Instant) -> Re
 }
 
 /// Whether `go infer` can read this position, and if not the refusal.
-fn readable(pos: &super::position::Position) -> Result<()> {
+pub(super) fn readable(pos: &super::position::Position) -> Result<()> {
     use crab_core::belief::read::Unreadable;
     ensure!(
         !pos.knows_opponent_rack(),

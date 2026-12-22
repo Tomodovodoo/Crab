@@ -215,12 +215,20 @@ impl Features {
 /// The two terms are the neural energy and the marginal log likelihood
 /// ratio of the observed choice versus keeping zero copies of this tile.
 pub type Blend = [[f64; 2]; 8];
+
+/// Moves the probe racks of [`Combined`] list before they end: all 32 racks
+/// after most plays, nearly all after an opening with one blank, and eight or
+/// so after one with both.
+const PROBE_MOVES: usize = 1 << 18;
+
 pub struct Combined {
     pool: Rack,
     k: usize,
     pub group: usize,
     pub neural: Energies,
     pub choice: Energies,
+    /// Racks the choice was read from.
+    pub probes: u32,
 }
 
 impl Combined {
@@ -237,8 +245,17 @@ impl Combined {
         let mut prior = [[0.; 8]; 27];
         let mut post = [[0.; 8]; 27];
         let mut total = 0.;
+        // A play that shows both blanks can make every probe list tens of
+        // thousands of moves: the probes end at a count of those, not of
+        // racks, so that no search waits long for its first world.
+        let (mut probes, mut listed) = (0u32, 0);
         for (rack, proposal) in &h.racks {
+            if listed >= PROBE_MOVES {
+                break;
+            }
             predictor.score(rack, &mut scored);
+            probes += 1;
+            listed += scored.equities.len();
             for (gone, equity) in &scored.seen {
                 let p = proposal * scored.part(&policy, rack, gone, *equity);
                 // Pair the posterior with the same probes before scoring,
@@ -258,11 +275,11 @@ impl Combined {
         }
         let mut choice = [[0.; 8]; 27];
         if total > 0. {
-            let scale = h.racks.len() as f64 / total;
+            let scale = f64::from(probes) / total;
             // Both histograms are in proposal counts. An unseen count
             // backs off to neutral evidence, with stronger shrinkage on
             // rare counts. The DP still covers every physically legal leave.
-            let smooth = if h.enumerated { 0. } else { 0.25 };
+            let smooth = if h.enumerated && probes as usize == h.racks.len() { 0. } else { 0.25 };
             for t in 0..27 {
                 let ll = |j: usize| {
                     if prior[t][j] == 0. {
@@ -287,6 +304,7 @@ impl Combined {
             group,
             neural,
             choice,
+            probes,
         }
     }
 
@@ -492,6 +510,49 @@ mod tests {
         p[18] = 3;
         p[26] = 1;
         p
+    }
+
+    /// An opponent's best opening with these tiles, and an observer who
+    /// holds AEINRST.
+    fn opening(kwg: &Kwg, tiles: &[usize]) -> LastMove {
+        let mut used = [0; 27];
+        tiles.iter().for_each(|&t| used[t] += 1);
+        let mut top = None;
+        for lane in 0..30 {
+            Prepared::new(kwg, &[0; 225]).walk_lane(lane, used, |a, s, left: Rack| {
+                if left == [0; 27] && top.is_none_or(|(_, b)| s > b) {
+                    top = Some((a, s));
+                }
+            });
+        }
+        let mut unseen = referee::DISTRIBUTION;
+        [0, 4, 8, 13, 17, 18, 19].iter().for_each(|&t| unseen[t] -= 1);
+        LastMove::new([0; 225], unseen, 86, Seen::Place(top.unwrap().0, used)).unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires CRAB_KWG and CRAB_KLV"]
+    fn a_play_with_both_blanks_is_read_from_fewer_racks_and_scored_the_same() {
+        use crate::belief::{Predictor, Scored};
+        let (Ok(kwg), Ok(klv)) = (std::env::var("CRAB_KWG"), std::env::var("CRAB_KLV")) else { return };
+        let kwg = Kwg::from_bytes(&std::fs::read(kwg).unwrap()).unwrap();
+        let klv = Klv::from_bytes(&std::fs::read(klv).unwrap()).unwrap();
+        for (tiles, racks) in [(&[26, 26][..], 4..17), (&[26, 18][..], 24..33), (&[4, 8, 17, 18][..], 32..33)] {
+            let last = opening(&kwg, tiles);
+            let c = Combined::new(&kwg, &klv, &last, 0);
+            assert!(racks.contains(&c.probes), "{tiles:?}: {} racks", c.probes);
+            // Every move of a rack, with the leave value looked up anew.
+            let (predictor, prepared, mut scored) = (Predictor::new(&kwg, &klv, &last), Prepared::new(&kwg, &last.board), Scored::default());
+            for (rack, _) in &last.hypotheses(3, &mut Rng::new(7)).racks {
+                predictor.score(rack, &mut scored);
+                let mut plain = Vec::new();
+                for lane in 0..30 {
+                    prepared.walk_lane(lane, *rack, |_, score, leave: Rack| plain.push((score as f32 + klv.leave_value(&leave)).to_bits()));
+                }
+                assert!(plain.len() > 100 && !scored.seen.is_empty());
+                assert_eq!(scored.equities.iter().take(plain.len()).map(|e| e.to_bits()).collect::<Vec<_>>(), plain);
+            }
+        }
     }
 
     #[test]

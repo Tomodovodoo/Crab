@@ -114,10 +114,11 @@ fn tiles(action: Action) -> usize {
     }
 }
 
-/// Add the stance's buckets to `field` from `wide`, the score-plus-leave shortlist of
+/// Add the stance's buckets to `field` from `wide`, the static shortlist of
 /// the same position in descending order. Returns the actions added, in order.
 pub fn inject(view: &View, wide: &[Candidate], field: &mut Vec<Candidate>, stance: Stance) -> Vec<Action> {
     let before = open_lanes(&view.board);
+    let left = crate::movegen::tiles_left::by_played(count(&view.unseen) - view.opponent_rack_size);
     let places = || wide.iter().filter(|c| matches!(c.action, Action::Place(_)));
     let lanes = |c: &Candidate| open_lanes(&after(&view.board, c.action));
     let buckets: [(Vec<&Candidate>, usize); 2] = match stance {
@@ -140,7 +141,7 @@ pub fn inject(view: &View, wide: &[Candidate], field: &mut Vec<Candidate>, stanc
             (wide.iter().filter(|c| matches!(c.action, Action::Exchange(_))).collect(), BEHIND_EXCHANGES),
             (
                 places()
-                    .filter(|c| c.prior - c.score as f32 >= HIGH_LEAVE || lanes(c) > before)
+                    .filter(|c| c.prior - left[tiles(c.action)] - c.score as f32 >= HIGH_LEAVE || lanes(c) > before)
                     .collect(),
                 BEHIND_OPENING,
             ),

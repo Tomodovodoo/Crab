@@ -1,7 +1,7 @@
 use crate::{crab::render_row, spatial_leaf};
 use anyhow::{Context, Result, ensure};
 use crab_arena::arena_record::{self, Game, Turn};
-use crab_core::{Rack, Seat, klv::Klv, movegen::{Action,Kwg}, player::{View,cutoff,endgame::v2,last_draw},
+use crab_core::{Rack, Seat, klv::Klv, movegen::{Action,Kwg}, player::{View,cutoff,endgame::v2},
                 referee::{Public, Referee}};
 use serde::Deserialize;
 use serde_json::json;

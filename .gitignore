@@ -2,6 +2,9 @@ target/
 /dist/
 /weights/
 # Word lists and leave tables are NASPA / Collins copyright: never commit them.
+# The exception is ENABLE in data/lexica/, which is in the public domain.
 *.kwg
 *.klv2
 *.wmp
+!/data/lexica/ENABLE.kwg
+!/data/lexica/ENABLE.klv2

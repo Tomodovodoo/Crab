@@ -1,0 +1,278 @@
+{
+ "schema": 1,
+ "set": "cuda12.6-cudnn9.10.2",
+ "platforms": {
+  "windows-x86_64": [
+   {
+    "title": "NVRTC",
+    "package": "nvidia-cuda-nvrtc-cu12",
+    "version": "12.6.85",
+    "licence": "NVIDIA CUDA Toolkit End User License Agreement",
+    "licence_url": "https://docs.nvidia.com/cuda/eula/index.html",
+    "wheel": "nvidia_cuda_nvrtc_cu12-12.6.85-py3-none-win_amd64.whl",
+    "url": "https://files.pythonhosted.org/packages/0c/f7/472414aee887d626373d0b2140a59ac4308e3eaed815060e5410fc83305a/nvidia_cuda_nvrtc_cu12-12.6.85-py3-none-win_amd64.whl",
+    "wheel_bytes": 39026436,
+    "files": [
+     {
+      "name": "LICENSE-nvidia-cuda-nvrtc-cu12.txt",
+      "offset": 39009671,
+      "packed": 14143,
+      "bytes": 59262,
+      "sha256": "ad6f5853fba0ca0d159d0f58d49ae49830c2f8c93f7a92648b9ce90adb4c6ccd"
+     },
+     {
+      "name": "nvrtc-builtins64_126.dll",
+      "offset": 252,
+      "packed": 1166973,
+      "bytes": 5345792,
+      "sha256": "49b2d9298a97425f32bd74767ed784d702c2831a132459e254b49144ecf23c02"
+     },
+     {
+      "name": "nvrtc64_120_0.dll",
+      "offset": 20096323,
+      "packed": 18904514,
+      "bytes": 45865984,
+      "sha256": "01700cdf0f7f566439260201a8b7ee57f914b56f639770f83feb0d1f2a078567"
+     }
+    ]
+   },
+   {
+    "title": "cuBLAS",
+    "package": "nvidia-cublas-cu12",
+    "version": "12.6.4.1",
+    "licence": "NVIDIA CUDA Toolkit End User License Agreement",
+    "licence_url": "https://docs.nvidia.com/cuda/eula/index.html",
+    "wheel": "nvidia_cublas_cu12-12.6.4.1-py3-none-win_amd64.whl",
+    "url": "https://files.pythonhosted.org/packages/84/f7/985e9bdbe3e0ac9298fcc8cfa51a392862a46a0ffaccbbd56939b62a9c83/nvidia_cublas_cu12-12.6.4.1-py3-none-win_amd64.whl",
+    "wheel_bytes": 434535301,
+    "files": [
+     {
+      "name": "LICENSE-nvidia-cublas-cu12.txt",
+      "offset": 434518004,
+      "packed": 14143,
+      "bytes": 59262,
+      "sha256": "ad6f5853fba0ca0d159d0f58d49ae49830c2f8c93f7a92648b9ce90adb4c6ccd"
+     },
+     {
+      "name": "cublas64_12.dll",
+      "offset": 231,
+      "packed": 73039394,
+      "bytes": 104883712,
+      "sha256": "01d8172b25d8e2d2cb6a276e76e719f5908c6124f484c8c8ca310fbe7b6634f3"
+     },
+     {
+      "name": "cublasLt64_12.dll",
+      "offset": 73039690,
+      "packed": 361296642,
+      "bytes": 531812352,
+      "sha256": "0d59d264782cec2782b9ac72483e53c9ba485a9d3a1e19b34071a17b8152102e"
+     }
+    ]
+   },
+   {
+    "title": "cuDNN",
+    "package": "nvidia-cudnn-cu12",
+    "version": "9.10.2.21",
+    "licence": "NVIDIA cuDNN Software License Agreement",
+    "licence_url": "https://docs.nvidia.com/deeplearning/cudnn/latest/reference/eula.html",
+    "wheel": "nvidia_cudnn_cu12-9.10.2.21-py3-none-win_amd64.whl",
+    "url": "https://files.pythonhosted.org/packages/3d/90/0bd6e586701b3a890fd38aa71c387dab4883d619d6e5ad912ccbd05bfd67/nvidia_cudnn_cu12-9.10.2.21-py3-none-win_amd64.whl",
+    "wheel_bytes": 692992268,
+    "files": [
+     {
+      "name": "LICENSE-nvidia-cudnn-cu12.txt",
+      "offset": 692981642,
+      "packed": 6875,
+      "bytes": 18174,
+      "sha256": "49cf79bdb35734b52fe6203013b3bd759f81e998cd32aa2c65c51db9a88c61d2"
+     },
+     {
+      "name": "cudnn64_9.dll",
+      "offset": 60,
+      "packed": 120391,
+      "bytes": 266288,
+      "sha256": "9edbcdff73b0af070eb160b2ce66e59feca04aa017351d8eedcc5e8e149967d2"
+     },
+     {
+      "name": "cudnn_graph64_9.dll",
+      "offset": 575812459,
+      "packed": 913092,
+      "bytes": 2420256,
+      "sha256": "a933efeb280a3252297f92d79f7e83003bcbc6f665872d11645d1dbbab9cb598"
+     },
+     {
+      "name": "cudnn_cnn64_9.dll",
+      "offset": 205921769,
+      "packed": 3169931,
+      "bytes": 4618272,
+      "sha256": "3f03dec3b81f137f049e1d1c06ff469248eef54ff9424b3b9045fc0f69559d1a"
+     },
+     {
+      "name": "cudnn_engines_runtime_compiled64_9.dll",
+      "offset": 564473468,
+      "packed": 11338925,
+      "bytes": 20201008,
+      "sha256": "93ab6351ca0f2b6ca842f83d284e56c427525778c14657229801a13cf8121bd8"
+     },
+     {
+      "name": "cudnn_heuristic64_9.dll",
+      "offset": 576725621,
+      "packed": 20311373,
+      "bytes": 56823328,
+      "sha256": "458175f12771a35de0ea39c04250d727c2424d42a7ffe0bc987ae81204748fba"
+     },
+     {
+      "name": "cudnn_ops64_9.dll",
+      "offset": 597037058,
+      "packed": 95909382,
+      "bytes": 126508576,
+      "sha256": "851d8f4191a24b322b0be738d191a3159455f0da4db47a19f5cc7ad6e55edf61"
+     },
+     {
+      "name": "cudnn_engines_precompiled64_9.dll",
+      "offset": 209091780,
+      "packed": 355381603,
+      "bytes": 513926688,
+      "sha256": "ebc2c1f74366b029a4350f7f9a3b109ccd5aa9b4ae02527950793dd29f7b74fb"
+     }
+    ]
+   }
+  ],
+  "linux-x86_64": [
+   {
+    "title": "NVRTC",
+    "package": "nvidia-cuda-nvrtc-cu12",
+    "version": "12.6.85",
+    "licence": "NVIDIA CUDA Toolkit End User License Agreement",
+    "licence_url": "https://docs.nvidia.com/cuda/eula/index.html",
+    "wheel": "nvidia_cuda_nvrtc_cu12-12.6.85-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl",
+    "url": "https://files.pythonhosted.org/packages/f5/31/ffb400c5ae99daf09687aa6c42831c5d824f71c4851363ed2a4a1ac52bab/nvidia_cuda_nvrtc_cu12-12.6.85-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl",
+    "wheel_bytes": 23649944,
+    "files": [
+     {
+      "name": "LICENSE-nvidia-cuda-nvrtc-cu12.txt",
+      "offset": 23633299,
+      "packed": 14143,
+      "bytes": 59262,
+      "sha256": "ad6f5853fba0ca0d159d0f58d49ae49830c2f8c93f7a92648b9ce90adb4c6ccd"
+     },
+     {
+      "name": "libnvrtc-builtins.so.12.6",
+      "offset": 8963,
+      "packed": 1145233,
+      "bytes": 5322632,
+      "sha256": "a1d5fce3e3ef04a7b5e6604c0bb17f40d39f9965a3f6d0b2b7a2bc308e189ed0"
+     },
+     {
+      "name": "libnvrtc.so.12",
+      "offset": 1154262,
+      "packed": 22478955,
+      "bytes": 58726320,
+      "sha256": "34a9202bcb0e7f86b275f0beab9fdf97dd55fc7694f0c87307d483b2a20f772a"
+     }
+    ]
+   },
+   {
+    "title": "cuBLAS",
+    "package": "nvidia-cublas-cu12",
+    "version": "12.6.4.1",
+    "licence": "NVIDIA CUDA Toolkit End User License Agreement",
+    "licence_url": "https://docs.nvidia.com/cuda/eula/index.html",
+    "wheel": "nvidia_cublas_cu12-12.6.4.1-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+    "url": "https://files.pythonhosted.org/packages/af/eb/ff4b8c503fa1f1796679dce648854d58751982426e4e4b37d6fce49d259c/nvidia_cublas_cu12-12.6.4.1-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+    "wheel_bytes": 393138322,
+    "files": [
+     {
+      "name": "LICENSE-nvidia-cublas-cu12.txt",
+      "offset": 393121003,
+      "packed": 14143,
+      "bytes": 59262,
+      "sha256": "ad6f5853fba0ca0d159d0f58d49ae49830c2f8c93f7a92648b9ce90adb4c6ccd"
+     },
+     {
+      "name": "libcublas.so.12",
+      "offset": 47901,
+      "packed": 73878086,
+      "bytes": 108244960,
+      "sha256": "d9343511e1d2ed51e4d65fa94a25cb8f73b0ebc5ae5487da794e18e6950c98dc"
+     },
+     {
+      "name": "libcublasLt.so.12",
+      "offset": 73926052,
+      "packed": 318977961,
+      "bytes": 491106832,
+      "sha256": "a4ddaed1410acc604815f0e84cdd6c4a70c61cfd2b95dc96360f0799169f0374"
+     }
+    ]
+   },
+   {
+    "title": "cuDNN",
+    "package": "nvidia-cudnn-cu12",
+    "version": "9.10.2.21",
+    "licence": "NVIDIA cuDNN Software License Agreement",
+    "licence_url": "https://docs.nvidia.com/deeplearning/cudnn/latest/reference/eula.html",
+    "wheel": "nvidia_cudnn_cu12-9.10.2.21-py3-none-manylinux_2_27_x86_64.whl",
+    "url": "https://files.pythonhosted.org/packages/ba/51/e123d997aa098c61d029f76663dedbfb9bc8dcf8c60cbd6adbe42f76d049/nvidia_cudnn_cu12-9.10.2.21-py3-none-manylinux_2_27_x86_64.whl",
+    "wheel_bytes": 706758467,
+    "files": [
+     {
+      "name": "LICENSE-nvidia-cudnn-cu12.txt",
+      "offset": 706747213,
+      "packed": 6875,
+      "bytes": 18174,
+      "sha256": "49cf79bdb35734b52fe6203013b3bd759f81e998cd32aa2c65c51db9a88c61d2"
+     },
+     {
+      "name": "libcudnn.so.9",
+      "offset": 70309,
+      "packed": 40889,
+      "bytes": 125136,
+      "sha256": "3b68ea689be647bce63cb3c2d9edb589add415405a7e9f296d69ca029cae0b8b"
+     },
+     {
+      "name": "libcudnn_graph.so.9",
+      "offset": 588435274,
+      "packed": 1312456,
+      "bytes": 4439912,
+      "sha256": "787c955dce49091ead850e4536666594095ea9f92a8a08879d8ddad466674657"
+     },
+     {
+      "name": "libcudnn_cnn.so.9",
+      "offset": 206116388,
+      "packed": 3396559,
+      "bytes": 6301096,
+      "sha256": "655c2d2649466c73b6b4c19705fb6906fd95e331a1f8218314b49f37dd7cafed"
+     },
+     {
+      "name": "libcudnn_engines_runtime_compiled.so.9",
+      "offset": 576022814,
+      "packed": 12412394,
+      "bytes": 23094328,
+      "sha256": "8222672743c4f2e39feb1c365d6f6b6c40f56023471506f49944910847f1ee0a"
+     },
+     {
+      "name": "libcudnn_heuristic.so.9",
+      "offset": 589747800,
+      "packed": 20602730,
+      "bytes": 58726712,
+      "sha256": "2804eee5f6fc11d0299ba07687eda0a974d3b2436357c639706c4e282cc2cc05"
+     },
+     {
+      "name": "libcudnn_ops.so.9",
+      "offset": 610350594,
+      "packed": 96396531,
+      "bytes": 127936080,
+      "sha256": "34f56d67f3df108949d1e5e03543064e055e217d0f5e53dc6d4f7c9454d852f8"
+     },
+     {
+      "name": "libcudnn_engines_precompiled.so.9",
+      "offset": 209513027,
+      "packed": 366509702,
+      "bytes": 547383096,
+      "sha256": "f504745d346542609f975de51227080647d3675eac576ead82c396b8124f8f28"
+     }
+    ]
+   }
+  ]
+ }
+}

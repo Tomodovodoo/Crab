@@ -94,7 +94,7 @@ fn parse(row: &str) -> (View, u64) {
     (view, fields[7].parse().unwrap())
 }
 
-fn roots(band: &str) -> Vec<(View, u64)> {
+pub(crate) fn roots(band: &str) -> Vec<(View, u64)> {
     ROOTS.lines().filter(|l| l.split_whitespace().next() == Some(band)).map(parse).collect()
 }
 

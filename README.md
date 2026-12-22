@@ -1,65 +1,151 @@
 # Crab
 
-Crab is a Scrabble engine written in Rust. It plays games and analyses
-positions, and it comes as one executable, `crab`, for Linux, Windows and macOS.
+Crab is a program that plays Scrabble and analyses it. Play a game against it, ask it
+for the best move in a position, or let it go through one of your games and show what each
+mistake cost.
 
-- It has two engines. `crab-deep-v2` runs on the CPU and is the default.
-  `crab-deep-hybrid` adds a neural network and needs an NVIDIA GPU.
-- It works as the engine behind Macondo's shell and desktop app.
-- It analyses for as long as you let it, and shows its best moves as it goes.
-- It solves the endgame exactly when it has time to finish the search, and
-  says which values are proved.
-- You can use it from a console, from the command line, or from your own program.
+It is one program for Windows, macOS and Linux, and it needs nothing else. It fetches its
+word list by itself.
 
-Crab plays English lexica on the standard 15×15 board. It does not include any
-word lists. See [Word lists](#word-lists).
+## Start
 
-## Use Crab in Macondo
+**1. Download** the zip for your computer and unzip it.
 
-1. Install [Macondo 1.0](https://github.com/domino14/macondo/releases) and start
-   it once, so that it downloads its word lists.
-2. Download a Crab zip from [Downloads](#downloads) and unzip it. Keep the name
-   `crab` (`crab.exe` on Windows). Macondo starts its engine without arguments,
-   and Crab uses its name to know that it should listen for Macondo.
-3. In Macondo's shell, type this with your own path:
+| Your computer | Download |
+| --- | --- |
+| Windows | [windows-x86_64-v3.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-windows-x86_64-v3.zip) |
+| Mac with an Apple chip (M1 or later) | [osx-arm64.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-osx-arm64.zip) |
+| Linux | [linux-x86_64-v3.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-linux-x86_64-v3.zip) |
 
-   ```text
-   setconfig zig-engine /path/to/crab
-   ```
+These Windows and Linux files need a PC from about 2015 or later. There are [other
+files](#other-downloads) for older PCs, for Arm and for NVIDIA graphics cards.
 
-   On Windows, put the path in single quotes: `setconfig zig-engine 'C:\crab\crab.exe'`.
-   The environment variable `MACONDO_ZIG_ENGINE` does the same job.
-4. Close Macondo and start it again. The desktop app's engine panel now shows
-   `Crab 0.1.0`. Crab finds Macondo's word lists by itself.
+**2. Start it.**
 
-To go back to Macondo's own engine, type `setconfig zig-engine ""` and restart.
+- **Windows:** open the unzipped folder and double-click `crab.exe`. If Windows says that it
+  protected your PC, choose **More info**, then **Run anyway**. Windows says that about
+  programs without a paid certificate, and Crab has none.
+- **Mac:** double-click `crab`. If macOS refuses to open it, go to **System Settings >
+  Privacy & Security**, choose **Open Anyway**, and double-click `crab` again.
+- **Linux:** open a terminal in the folder and type `./crab`.
 
-This gives you the CPU engine. [Use the GPU engine in
-Macondo](docs/integrations.md#use-the-gpu-engine-in-macondo) shows how to switch.
+A window with text opens, and Crab waits at `crab>` for you to type. The first start
+needs the internet once, to fetch the word list NWL23 (8.6 MB). After that Crab works offline.
 
-## Try it on its own
+**3. Type `new` and press Enter.** That starts a game. `help` shows what else there is, and
+`quit` leaves.
 
-Unzip the download and open a terminal in its folder. On macOS, run
-`xattr -d com.apple.quarantine crab` once. On Windows, choose **More info**, then
-**Run anyway**, if SmartScreen stops it.
+## Play a game
 
-```sh
-./crab
+`new` deals the tiles, and either you or Crab begins. To play a word, type its first square and
+the word:
+
+```text
+crab> 8H WORD
 ```
 
-This starts the console. Type `help` to see what it can do, and `quit` to leave.
+`8H WORD` goes across from row 8, column H. `H8 WORD` goes down from the same square. `ex ABC`
+exchanges those tiles, and `pass` passes. Crab answers with its own move and shows the board.
+`hint` shows what Crab would do with your tiles:
 
-```sh
-./crab analyze --movetime 10000 --multipv 5 --cgp "15/15/15/15/15/15/6FEU1G4/5TATTlED3/6Q3R4/6I3U4/6R3NO3/10DE3/15/15/15 AEEIJNR/ 37/111 0"
-./crab analyze --gcg game.gcg --turn 12 --movetime 15000
+```text
+    You: E E O R R T U
+crab> hint
+Crab looks at these tiles for 3 seconds.
+  1  H2 REROUTE           66  keeps nothing wins 70%
+  2  H4 REROUTE           66  keeps nothing wins 70%
+  3  8D REROUTE           66  keeps nothing wins 70%
+commit 1 plays the first of them.
 ```
 
-The first line analyses one position for ten seconds and prints the best five
-moves. The position is in CGP, the text format Macondo also uses. The second line
-analyses turn 12 of a game file in GCG format, as Woogles, Macondo, Quackle and
-cross-tables.com export them. On Windows, type `.\crab.exe` instead of `./crab`.
+`undo` takes a move back, and `save my-game.gcg` keeps the game. `new clock 25m` plays with a
+tournament clock. `new hand Ann Bob` follows a game between two people, with you typing the moves
+of both.
 
-## Benchmarks
+## Analyse a position
+
+Load a game and go to a turn, then let Crab study it:
+
+```text
+crab> load my-game.gcg
+crab> goto 5
+crab> sim 10s
+```
+
+Without a time, `sim` goes on until you type `stop`. It lists the best moves with their chance to
+win (`win%`), the margin they lead to (`spread`), and the error of each. With an empty bag it finds
+the best move for certain, if there is time enough.
+
+For a position without a game, type `new hand`, enter the moves and the tiles, or paste a CGP, the
+one-line format of other Scrabble programs, after `cgp`.
+
+## Review a game
+
+With a game loaded, type `review`. Crab goes through every turn and shows better moves and what
+yours cost. This takes about two minutes. At the end you get a summary:
+
+```text
+turn 5  Ann  EEFIISU  40-68, 68 in the bag
+  played 10F FEUS 26
+  win 33.6%, spread -52.9; it costs 5.2% and 10.1 points: a medium mistake
+  1. 2I IF                  30  EEISU     38.8%   -42.7
+  2. 2I EF                  30  EIISU     36.2%   -48.0
+  3. 7F FIREE                9  EISU      36.0%   -48.7
+```
+
+Crab reads GCG files, which Woogles, Macondo, Quackle and cross-tables.com write. It also loads a
+Woogles game by its address: `load https://woogles.io/game/...`.
+
+## Word lists
+
+Crab contains no NWL and no CSW word list. Those lists have owners: NWL belongs to NASPA, and
+CSW to Collins. When Crab needs one, your own computer fetches it from woogles.io, where
+Woogles publishes these files, and keeps it. Crab's license does not cover them.
+
+NWL23 is the default. Type `lexicon CSW24` for another list. Crab also knows CSW21, CSW19, NWL20
+and NWL18. It knows NWL23 best, so take its win percentages with other lists as rough.
+[More about word lists](docs/cli.md#word-lists)
+
+## From a terminal
+
+Everything also works as one line in a terminal. Open one in Crab's folder (on Windows:
+click in the address bar of the folder, type `cmd` and press Enter):
+
+```sh
+crab play
+crab review my-game.gcg
+crab sim my-game.gcg --turn 5 --movetime 10s
+crab check QI ZA
+crab anagram "AEINST?"
+```
+
+In PowerShell type `.\crab` in place of `crab`, and on Mac and Linux `./crab`. `crab help`
+lists all commands, and [docs/cli.md](docs/cli.md) explains each with an example.
+
+## The GPU engine
+
+Crab has two engines. The normal one, `crab-deep-v2`, runs on every computer. The other,
+`crab-deep-hybrid`, adds a neural network and needs an NVIDIA graphics card with driver 560 or
+newer.
+
+1. Download the zip that ends in `-cuda` from [the list below](#other-downloads).
+2. Run `crab setup gpu`. It shows NVIDIA's terms, asks, and fetches the NVIDIA libraries that
+   the engine needs (942 MB).
+3. Start Crab with `crab --engine hybrid`, or type `engine hybrid` in the console.
+
+`crab doctor` says what is missing if it does not work. Without a usable card Crab says so and
+plays with its normal engine.
+
+## Use Crab from other programs
+
+Programs can start Crab and talk to it, over the engine protocol SIU 0.3 or in JSON lines, and there
+is a Python client. [Macondo](https://github.com/domino14/macondo), for example, can use Crab as its
+engine. [docs/integrations.md](docs/integrations.md) shows how.
+
+## Results
+
+**These games were played by the engine of version 0.1.0.** Version 0.1.1 has another engine,
+and that one has not played Macondo or MAGPIE.
 
 <!-- match-results:start -->
 The GPU engine played 604 games against each of two other strong engines, both at their strong settings. Each player had 60 seconds for the whole game. Every deal was played twice, with the seats swapped.
@@ -73,110 +159,27 @@ The score counts a win as 1 and a tie as one half. The range in brackets is the 
 Against Macondo v1.0.8 the interval includes an even score, so this match does not show which engine is stronger.
 Against MAGPIE the interval includes an even score, so this match does not show which engine is stronger.
 
-Of its 60 seconds, Crab used on average 41 seconds a game against Macondo, which used 17, and 41 seconds a game against MAGPIE, which used 30. Our match runner sets the opponents' time for each move. Another way of spending their 60 seconds could make them stronger.
-Other programs were also using this computer during part of the match, and at times they slowed Crab. In 102 of the 604 deals Crab's own work ran clearly slower than usual (its GPU batches took over 15% longer than the match's median, or its CPU batches over three times as long). In 23 deals Crab did not finish the first step of its search on at least one turn. We replayed those deals once, after the match, and the "with replays" figures use the replay instead.
+Other programs were also using this computer during part of the match, and at times they slowed Crab. In 23 deals Crab did not finish the first step of its search on at least one turn. "With replays" uses a second playing of those deals.
 <!-- match-results:end -->
 
-The default CPU engine has not played these versions, so it has no result here.
-[docs/benchmarks.md](docs/benchmarks.md) has the full results, the settings and
-the commands to play such games yourself.
+In fast games against the Crab that played this match, the normal engine of 0.1.1 scored 87.6%
+(standard error 1.5) at 1 second a side, and 62.0% (2.3) at 5 seconds, over 240 deals each. We
+have no result for longer games. [docs/benchmarks.md](docs/benchmarks.md) has all results, the settings
+and the commands to play such games yourself.
 
-## Word lists
+## Other downloads
 
-NWL23 belongs to NASPA, and CSW24 belongs to Collins and WESPA, so Crab does not
-include them. It reads the same two files as Macondo and
-[MAGPIE](https://github.com/jvc56/MAGPIE): a word graph (`NWL23.kwg`) and a table
-of leave values (`NWL23.klv2`). A leave is what stays on your rack after a move.
-
-If Macondo 1.0 or MAGPIE is installed, Crab finds their data folder by itself.
-If not, point Crab at a data folder with `--data`:
-
-```sh
-./crab --data /path/to/data
-```
-
-To set it for good, put the folder in the environment variable `CRAB_DATA`.
-
-NWL23 is the default. Use `--lexicon CSW24` for another lexicon. Two things are
-fitted to NWL23 only: the conversion from score to win percentage, and the neural
-networks. With other lexica, treat win percentages as approximate.
-[docs/cli.md](docs/cli.md#data-discovery-word-lists) lists every place Crab looks.
-
-## The GPU engine
-
-`crab-deep-hybrid` is in the `-cuda` downloads. It needs:
-
-- an NVIDIA GPU with driver 560 or newer (CUDA 12.6);
-- three CUDA 12 libraries, NVRTC, cuBLAS and cuDNN 9, which the zip does not
-  include. [docs/cli.md](docs/cli.md#cuda-runtime-libraries) says where to get them.
-
-Start it with `--engine hybrid`:
-
-```sh
-./crab analyze --engine hybrid --movetime 10000 --cgp "..."
-```
-
-The GPU engine uses its network while at least eight tiles are in the bag. After
-that it plays like the CPU engine. If there is no usable GPU, or if the GPU fails
-during a session, Crab says so and goes on with the CPU engine.
-
-## Files Crab downloads
-
-Crab has two network files. It downloads each one when it first needs it, checks
-its size and SHA-256, and keeps it.
-
-| File | Size | Used for |
-| --- | --- | --- |
-| `crab-net-v1.bin` | 17.8 MB | CrabNet, the network of the GPU engine. It estimates who wins from a position |
-| `crab-racknet-v2.bin` | 0.9 MB | RackNet, which guesses what the opponent kept after their last move. Both engines use it |
-
-The files come from the [release](https://github.com/Tomodovodoo/Crab/releases) that
-[`crab_arena/weights.json`](crab_arena/weights.json) names. Set `CRAB_OFFLINE=1`
-to stop downloads.
-
-### RackNet and your word lists
-
-RackNet works with the NWL23 files that Macondo and MAGPIE install.
-
-| Word lists | How Crab guesses the opponent's tiles |
+| Computer | Download |
 | --- | --- |
-| NWL23 from Macondo or MAGPIE | RackNet and the opponent's last move. If the RackNet file cannot be downloaded, a smaller RackNet inside `crab` takes its place |
-| Any other, such as CSW24 | The opponent's last move only, starting from an even guess. An exchange tells it nothing |
+| Windows, any 64-bit PC | [windows-x86_64.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-windows-x86_64.zip) |
+| Windows with an NVIDIA card | [windows-x86_64-cuda.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-windows-x86_64-cuda.zip) |
+| Linux, any 64-bit PC | [linux-x86_64.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-linux-x86_64.zip) |
+| Linux with an NVIDIA card: Ubuntu 22.04, Debian 12 or newer | [linux-x86_64-cuda.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-linux-x86_64-cuda.zip) |
+| Linux on 64-bit Arm | [linux-aarch64.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-linux-aarch64.zip) |
 
-In the second case Crab prints one line about it and plays on. We have not measured how
-much strength it costs.
-
-## Downloads
-
-Get the zip for your computer from the
-[releases page](https://github.com/Tomodovodoo/Crab/releases). The program is
-called `crab` in every zip.
-
-| Platform | Archive |
-| --- | --- |
-| Windows, most PCs since 2015 (AVX2) | `crab-v<version>-windows-x86_64-v3.zip` |
-| Windows, any 64-bit PC | `crab-v<version>-windows-x86_64.zip` |
-| Windows with an NVIDIA GPU | `crab-v<version>-windows-x86_64-cuda.zip` |
-| Linux, most PCs since 2015 (AVX2) | `crab-v<version>-linux-x86_64-v3.zip` |
-| Linux, any 64-bit PC | `crab-v<version>-linux-x86_64.zip` |
-| Linux with an NVIDIA GPU | `crab-v<version>-linux-x86_64-cuda.zip` |
-| Linux on 64-bit Arm | `crab-v<version>-linux-aarch64.zip` |
-| macOS on Apple silicon | `crab-v<version>-osx-arm64.zip` |
-
-To check a download, put `SHA256SUMS` from the same page beside it. On Linux:
-
-```sh
-sha256sum -c SHA256SUMS --ignore-missing
-```
-
-On macOS:
-
-```sh
-shasum -a 256 -c SHA256SUMS --ignore-missing
-```
-
-On Windows, run `Get-FileHash` on the zip in PowerShell and compare the result with its
-line in `SHA256SUMS`.
+There is no zip for a Mac with an Intel chip: build Crab from source. The [release
+page](https://github.com/Tomodovodoo/Crab/releases/tag/v0.1.1) has `SHA256SUMS`, the checksum of
+each zip.
 
 ### Build from source
 
@@ -188,43 +191,32 @@ cd Crab
 cargo build --release --locked --manifest-path crab_arena/Cargo.toml --bin crab-arena
 ```
 
-Then rename `crab_arena/target/release/crab-arena` to `crab`. Add
-`--features spatial` for the GPU engine. You do not need the CUDA toolkit to
-build it.
+Rename `crab_arena/target/release/crab-arena` to `crab`. `--features spatial` adds the
+GPU engine, and does not need the CUDA toolkit.
 
-## Limits of this version
+## More
 
-- With two to seven tiles in the bag, Crab does not search deeply enough to be
-  sure of its move, and more time helps little.
-  [docs/architecture.md](docs/architecture.md#known-limits) explains this and
-  other limits.
-- You cannot yet retrain the networks from this repository alone.
-  [docs/training.md](docs/training.md) says which parts work.
-- The Rust crates have no stable API. Programs should use one of the two
-  protocols in [docs/api](docs/api/README.md).
-
-## Documentation
-
-- [docs/cli.md](docs/cli.md): every command, option and exit code
-- [docs/integrations.md](docs/integrations.md): Macondo, Woogles bots, MAGPIE,
-  file formats and the Python client
-- [docs/api/README.md](docs/api/README.md): the protocols SIU 0.3 and NDJSON v1
-- [docs/benchmarks.md](docs/benchmarks.md): match results and speed
-- [docs/architecture.md](docs/architecture.md): how Crab chooses a move
-- [docs/training.md](docs/training.md): how the networks were trained
+- [docs/cli.md](docs/cli.md): the console, every command and every setting
+- [docs/integrations.md](docs/integrations.md): Crab inside other programs, and the Python client
+- [docs/api](docs/api/README.md): the protocols and file formats in full
+- [docs/benchmarks.md](docs/benchmarks.md): results and speed
+- [docs/architecture.md](docs/architecture.md): how Crab chooses a move, and [where it is
+  weak](docs/architecture.md#known-limits)
+- [docs/training.md](docs/training.md): how the networks were trained, and why you cannot yet
+  retrain them from this repository alone
 - [CHANGELOG.md](CHANGELOG.md): what changed in each version
 
 ## License
 
-Crab is available under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE),
-whichever you prefer. Unless you say otherwise, anything you contribute to Crab
-is licensed the same way. Each zip lists the licenses of the Rust libraries it
-contains in `THIRD-PARTY-NOTICES.txt`.
+Crab is available under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), whichever you
+prefer. Unless you say otherwise, anything you contribute to Crab is licensed the same way.
+Each zip lists the licenses of the Rust libraries it contains in `THIRD-PARTY-NOTICES.txt`.
+The word lists have [their own terms](#word-lists).
 
 ## Acknowledgements
 
 The word graph and leave table formats come from Andy Kurnia's
-[wolges](https://github.com/andy-k/wolges). The engine protocol and data folder
-layout follow César Del Solar's [Macondo](https://github.com/domino14/macondo).
-Macondo and [MAGPIE](https://github.com/jvc56/MAGPIE), by Josh Castellano and
-contributors, were Crab's opponents throughout its development.
+[wolges](https://github.com/andy-k/wolges). The engine protocol follows César Del Solar's
+[Macondo](https://github.com/domino14/macondo). Macondo and
+[MAGPIE](https://github.com/jvc56/MAGPIE), by Josh Castellano and contributors, were Crab's
+opponents throughout its development.

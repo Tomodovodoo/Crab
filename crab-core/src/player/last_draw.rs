@@ -1,10 +1,15 @@
-//! Match-point bounds over every legal root play and physical last draw.
+//! Match-point bounds over every legal root play and physical last draw,
+//! each draw weighed by the opponent rack it leaves (`RackWeights`; the
+//! physical count when uniform). Bounds that add draws up speak for those
+//! weights. A win or a loss on all of them holds whatever the draw, since
+//! no weight is zero.
 //! A placement reveals both racks. After a pass we price an observation-only
 //! policy. A player with a choice can improve on that policy, so its opponent
 //! receives only the corresponding one-sided bound.
 use super::{Rng, State, View, count, endgame, one_tile::deals, shortlist};
 use crate::{
     Rack,
+    belief::late::RackWeights,
     klv::Klv,
     movegen::{Action, Kwg, Prepared},
 };
@@ -20,6 +25,9 @@ pub struct Decision {
     pub legal: usize,
     pub visited: usize,
     pub worlds: usize,
+    /// Every draw's weight together (`RackWeights::units`): the physical
+    /// tiles when uniform. `value`, `optimal` and `regret` count twice the
+    /// weight of a draw per match point.
     pub mass: i32,
     pub value: [i32; 2],
     pub optimal: [i32; 2],
@@ -143,13 +151,12 @@ struct Value {
 }
 
 impl Arm {
-    fn value(&self, deals: &[(u8, u8, Rack)]) -> Value {
+    fn value(&self, weights: &[i32]) -> Value {
         let mut v = Value {
             ready: true,
             ..Value::default()
         };
-        for (c, &(_, n, _)) in self.cells.iter().zip(deals) {
-            let w = i32::from(n);
+        for (c, &w) in self.cells.iter().zip(weights) {
             for (total, b) in v.bounds.iter_mut().zip(c.bounds) {
                 *total += w * b;
             }
@@ -246,7 +253,7 @@ fn worker(
                 let r = if limit_pv {
                     // This caller consumes the certified value. Principal-variation
                     // extraction must share the leaf's time and node allowance.
-                    endgame::v2::fixed_in(table, kwg, &view, until, task.cap, false)
+                    endgame::v2::fixed_stop_in(table, kwg, &view, until, task.cap, false, cancel)
                 } else if let Some(flag) = cancel {
                     endgame::v2::solve_wdl_stop_in(table, kwg, &view, until, task.cap, flag)
                 } else {
@@ -294,6 +301,7 @@ pub fn choose(kwg: &Kwg, klv: &Klv, v: &View, deadline: Instant, workers: usize)
         kwg,
         klv,
         v,
+        &RackWeights::uniform(v),
         deadline,
         workers,
         shortlist(kwg, klv, v, usize::MAX),
@@ -304,8 +312,9 @@ pub fn choose(kwg: &Kwg, klv: &Klv, v: &View, deadline: Instant, workers: usize)
 }
 
 /// `choose_v2` protecting `played`: the search tries first to bound that
-/// action and to prove a rival strictly better. `incumbent_bounds` carries
-/// the played action's bounds.
+/// action and to prove a rival better. `incumbent_bounds` carries the played
+/// action's bounds. A rival replaces it on bounds alone (`select`): strictly
+/// better, or at least as good with more still open.
 pub fn guard_v2(
     kwg: &Kwg,
     klv: &Klv,
@@ -314,24 +323,17 @@ pub fn guard_v2(
     workers: usize,
     played: Action,
 ) -> Decision {
-    guard_v2_in(None, kwg, klv, v, deadline, workers, played)
-}
-
-/// A borrowed table stays with the actor. To return a clocked move before
-/// releasing a private table, use [GuardCleanup::guard_v2_in].
-pub fn guard_v2_in(
-    table: Option<&endgame::v2::Table>, kwg: &Kwg, klv: &Klv, v: &View,
-    deadline: Instant, workers: usize, played: Action,
-) -> Decision {
-    GuardCleanup::default().guard_v2_in(table, kwg, klv, v, deadline, workers, played)
+    GuardCleanup::default().guard_v2_in(None, kwg, klv, v, &RackWeights::uniform(v), deadline, workers, played)
 }
 
 impl GuardCleanup {
-    /// Only a supplied table selects bounded PV extraction. A private table
-    /// starts cold and is never visible to a subsequent search.
+    /// `guard_v2` under `racks`. A supplied table stays with the actor and
+    /// selects bounded PV extraction. A private one starts cold, is never
+    /// visible to a subsequent search, and is freed by dropping `self`,
+    /// after the move is returned.
     #[allow(clippy::too_many_arguments)]
     pub fn guard_v2_in(
-        &mut self, table: Option<&endgame::v2::Table>, kwg: &Kwg, klv: &Klv, v: &View,
+        &mut self, table: Option<&endgame::v2::Table>, kwg: &Kwg, klv: &Klv, v: &View, racks: &RackWeights,
         deadline: Instant, workers: usize, played: Action,
     ) -> Decision {
         assert!(self.0.is_none(), "guard cleanup belongs to a single turn");
@@ -339,6 +341,7 @@ impl GuardCleanup {
             kwg,
             klv,
             v,
+            racks,
             deadline,
             workers,
             shortlist(kwg, klv, v, usize::MAX),
@@ -356,6 +359,7 @@ pub fn choose_v2(kwg: &Kwg, klv: &Klv, v: &View, deadline: Instant, workers: usi
         kwg,
         klv,
         v,
+        &RackWeights::uniform(v),
         deadline,
         workers,
         shortlist(kwg, klv, v, usize::MAX),
@@ -365,7 +369,7 @@ pub fn choose_v2(kwg: &Kwg, klv: &Klv, v: &View, deadline: Instant, workers: usi
     )
 }
 
-/// The bag-one player of `crab-deep-v2`: `choose_v2` on a caller-owned table
+/// The bag-one player of `crab-deep-v2`: `choose_v2` under `racks` on a caller-owned table
 /// (kept for the whole game, so nothing is allocated or freed on the turn
 /// clock), playing Pass only when it is certified strictly better than every
 /// legal non-pass. Without that certificate the best non-pass is played: the
@@ -376,6 +380,7 @@ pub fn choose_v2_in(
     kwg: &Kwg,
     klv: &Klv,
     v: &View,
+    racks: &RackWeights,
     deadline: Instant,
     workers: usize,
 ) -> Decision {
@@ -383,6 +388,7 @@ pub fn choose_v2_in(
         kwg,
         klv,
         v,
+        racks,
         deadline,
         workers,
         shortlist(kwg, klv, v, usize::MAX),
@@ -394,7 +400,7 @@ pub fn choose_v2_in(
 
 pub fn choose_fixed_v2(table: &endgame::v2::Table, kwg: &Kwg, klv: &Klv, v: &View,
     until: Instant, nodes: u64) -> Decision {
-    search(kwg,klv,v,until,1,shortlist(kwg,klv,v,usize::MAX),None,None,
+    search(kwg,klv,v,&RackWeights::uniform(v),until,1,shortlist(kwg,klv,v,usize::MAX),None,None,
            Mode { table:Some(table),avoid_pass:true,fixed_nodes:Some(nodes),..V2 })
 }
 
@@ -407,7 +413,7 @@ pub fn choose_fixed_v2(table: &endgame::v2::Table, kwg: &Kwg, klv: &Klv, v: &Vie
 pub fn peg(table: &endgame::v2::Table, kwg: &Kwg, klv: &Klv, v: &View, deadline: Instant, workers: usize,
            moves: Option<Vec<super::Candidate>>, cancel: Option<&AtomicBool>) -> Decision {
     let moves = moves.unwrap_or_else(|| shortlist(kwg, klv, v, usize::MAX));
-    search(kwg, klv, v, deadline, workers, moves, None, None,
+    search(kwg, klv, v, &RackWeights::uniform(v), deadline, workers, moves, None, None,
            Mode { table: Some(table), avoid_pass: true, cancel, report: true, ..V2 })
 }
 
@@ -419,7 +425,7 @@ pub fn evaluate(
     deadline: Instant,
     candidate: super::Candidate,
 ) -> [i32; 2] {
-    search(kwg, klv, v, deadline, 1, vec![candidate], None, None, Mode::default()).value
+    search(kwg, klv, v, &RackWeights::uniform(v), deadline, 1, vec![candidate], None, None, Mode::default()).value
 }
 
 fn seed_reply_outs(
@@ -547,19 +553,28 @@ fn pass_upper_bounds(
     })
 }
 
-fn select(values: &[Value], protected: Option<usize>) -> usize {
+/// The move to play. A protected move gives way only on bounds: to the rival
+/// proved strictly better with the highest floor, else to one that is proved
+/// at least as good and can still turn out better. A move lost on every draw
+/// therefore gives way to any move not yet refuted, the likeliest first. A
+/// pass needs the strict proof. Without a protected move, a move lost on
+/// every draw comes after every move still open.
+fn select(values: &[Value], protected: Option<usize>, pass: &[bool]) -> usize {
     if let Some(inc) = protected {
-        return (0..values.len())
-            .filter(|&i| values[i].bounds[0] > values[inc].bounds[1])
+        let [_, ceiling] = values[inc].bounds;
+        let strict = (0..values.len()).filter(|&i| values[i].bounds[0] > ceiling).max_by_key(|&i| {
+            let v = values[i];
+            (v.bounds[0], v.estimate, v.margin, std::cmp::Reverse(i))
+        });
+        let open = (0..values.len())
+            .filter(|&i| i != inc && !pass[i] && values[i].bounds[0] >= ceiling && values[i].bounds[1] > ceiling)
             .max_by_key(|&i| {
-                (
-                    values[i].bounds[0],
-                    values[i].estimate,
-                    values[i].margin,
-                    std::cmp::Reverse(i),
-                )
-            })
-            .unwrap_or(inc);
+                // An unvalued move's estimate says nothing: it comes after
+                // a valued one with any hope, before one without.
+                let v = values[i];
+                (v.bounds[0], if v.ready { v.estimate } else { 0 }, !v.ready, v.bounds[1], v.margin, std::cmp::Reverse(i))
+            });
+        return strict.or(open).unwrap_or(inc);
     }
     let largest_upper = values.iter().map(|v| v.bounds[1]).max().unwrap();
     let upper_count = values
@@ -582,6 +597,7 @@ fn select(values: &[Value], protected: Option<usize>) -> usize {
             };
             (
                 v.bounds[0] >= rival,
+                v.bounds[1] > 0,
                 v.ready,
                 v.estimate,
                 v.bounds[0],
@@ -608,7 +624,7 @@ fn guard_pass(values: &[Value], pass: &[bool], chosen: usize) -> (usize, bool, b
         return (chosen, true, false);
     }
     let sub: Vec<_> = rivals.iter().map(|&j| values[j]).collect();
-    (rivals[select(&sub, None)], false, true)
+    (rivals[select(&sub, None, &vec![false; sub.len()])], false, true)
 }
 
 /// The narrow solver keeps its ordinary deadline. Its proposed move is the
@@ -691,6 +707,7 @@ fn guard(
             kwg,
             klv,
             v,
+            &RackWeights::uniform(v),
             deadline,
             workers,
             all,
@@ -710,6 +727,7 @@ fn search(
     kwg: &Kwg,
     klv: &Klv,
     v: &View,
+    racks: &RackWeights,
     deadline: Instant,
     workers: usize,
     moves: Vec<super::Candidate>,
@@ -723,8 +741,11 @@ fn search(
     let allocated = trace.map(|t| t.elapsed().as_micros());
     let table = if mode.v2 { mode.table.or(own.as_ref()) } else { None };
     let deals: Vec<_> = deals(v.unseen).collect();
-    let mass = count(&v.unseen);
-    assert_eq!(mass, v.opponent_rack_size + 1);
+    assert_eq!(count(&v.unseen), v.opponent_rack_size + 1);
+    // At most eight units of physical weight, 2^16 fine: any sum of cells
+    // fits an i32, margins included.
+    let weights: Vec<i32> = deals.iter().map(|(_, _, rack)| racks.units(rack) as i32).collect();
+    let mass: i32 = weights.iter().sum();
     let mut arms: Vec<_> = moves
         .into_iter()
         .map(|m| Arm {
@@ -777,7 +798,7 @@ fn search(
         let until = start + deadline.saturating_duration_since(start) / 3;
         pass_nodes = pass_upper_bounds(kwg, klv, v, &deals, &mut arms[i], pool, until);
         // Look first at placements on which the opponent has fewer proved winning outs.
-        order.sort_by_key(|&j| std::cmp::Reverse(arms[j].value(&deals).bounds[1]));
+        order.sort_by_key(|&j| std::cmp::Reverse(arms[j].value(&weights).bounds[1]));
     }
     if let Some(i) = order.iter().position(|&j| arms[j].row.0 == Action::Pass) {
         let pass = order.remove(i);
@@ -788,15 +809,15 @@ fn search(
         order.remove(pos);
         order.insert(0, i);
     }
-    let max = 2 * mass as i32;
-    let mut values: Vec<_> = arms.iter().map(|arm| arm.value(&deals)).collect();
+    let max = 2 * mass;
+    let mut values: Vec<_> = arms.iter().map(|arm| arm.value(&weights)).collect();
     let mut chosen = protected.unwrap_or(0);
     let mut result = Decision {
         row: arms[0].row,
         legal: arms.len(),
         visited: 0,
         worlds: deals.len(),
-        mass: mass as i32,
+        mass,
         value: [0, max],
         optimal: [0, max],
         action_proved: arms.len() == 1,
@@ -811,7 +832,9 @@ fn search(
         pass_certified: false,
         arms: Vec::new(),
     };
-    let cancel = mode.cancel;
+    // `go peg`'s stop, or the caller having answered a turn without us.
+    let answered = super::published::answered_flag();
+    let cancel = mode.cancel.or(answered.as_deref());
     let cancelled = || cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed));
     let fixed = mode.fixed_nodes.is_some();
     let limit_pv = fixed || (protected.is_some() && mode.table.is_some());
@@ -834,6 +857,13 @@ fn search(
         }
         let mut cap = 256u64;
         let mut width = 8usize.min(arms.len());
+        // In no-pass mode a pass is played only when strictly better, so a
+        // rival that could still equal it is not settled yet.
+        let strict: Vec<i32> =
+            arms.iter().map(|a| i32::from(mode.avoid_pass && a.row.0 == Action::Pass)).collect();
+        let settled = |values: &[Value], j: usize, best: usize| {
+            j == best || values[j].bounds[1] + strict[best] <= values[best].bounds[0]
+        };
         'search: loop {
             if let Some(inc) = protected
                 && values.iter().any(|v| v.bounds[0] > values[inc].bounds[1])
@@ -862,7 +892,7 @@ fn search(
                 // A rack has at most eight physical last tiles. Fill vacant
                 // workers from the next arm, especially as proofs retire draws.
                 for i in &mut candidates {
-                    if i != chosen && values[i].bounds[1] <= values[chosen].bounds[0] {
+                    if i != chosen && settled(&values, i, chosen) {
                         continue;
                     }
                     for (draw, c) in arms[i]
@@ -909,7 +939,7 @@ fn search(
                     result.nodes += nodes;
                 }
                 for i in admitted {
-                    values[i] = arms[i].value(&deals);
+                    values[i] = arms[i].value(&weights);
                     if let Some(inc) = protected
                         && (values[i].bounds[0] > values[inc].bounds[1]
                             || i == inc
@@ -952,11 +982,7 @@ fn search(
                     )
                 })
                 .unwrap();
-            if values
-                .iter()
-                .enumerate()
-                .all(|(j, v)| j == best || v.bounds[1] <= values[best].bounds[0])
-            {
+            if (0..arms.len()).all(|j| settled(&values, j, best)) {
                 chosen = best;
                 // For a forced root action keep evaluating its value.
                 if arms.len() > 1 || values[best].bounds[0] == values[best].bounds[1] {
@@ -977,9 +1003,9 @@ fn search(
     let joined = trace.map(|t| t.elapsed().as_micros());
     // A later iteration can revise the previous leader's estimate down.
     // Prefer a proved optimal action, then the best complete-world estimate.
-    chosen = select(&values, protected);
-    if mode.avoid_pass && arms[chosen].row.0 == Action::Pass {
-        let passes: Vec<_> = arms.iter().map(|a| a.row.0 == Action::Pass).collect();
+    let passes: Vec<_> = arms.iter().map(|a| a.row.0 == Action::Pass).collect();
+    chosen = select(&values, protected, &passes);
+    if mode.avoid_pass && passes[chosen] {
         (chosen, result.pass_certified, result.pass_replaced) =
             guard_pass(&values, &passes, chosen);
     }
@@ -1043,7 +1069,7 @@ fn search(
 mod tests {
     use super::*;
     #[test]
-    fn guarded_choice_requires_strictly_disjoint_match_bounds() {
+    fn a_guarded_move_gives_way_only_on_bounds() {
         let mut field = [
             Value {
                 bounds: [0, 2],
@@ -1056,16 +1082,52 @@ mod tests {
                 ..Value::default()
             },
         ];
-        assert_eq!(select(&field, Some(0)), 0);
-        field[0].bounds = [0, 0];
-        assert_eq!(select(&field, Some(0)), 1);
-        field[1].bounds = [0, 16];
-        assert_eq!(select(&field, Some(0)), 0);
+        let none = [false; 2];
+        // Proved at least as good, and open above: it cannot lose by it.
+        assert_eq!(select(&field, Some(0), &none), 1);
+        // Exactly as good is no reason to leave.
+        field[1].bounds = [2, 2];
+        assert_eq!(select(&field, Some(0), &none), 0);
+        // Nor is a better estimate without the bounds.
+        field[1].bounds = [1, 16];
+        assert_eq!(select(&field, Some(0), &none), 0);
+        // Strictly better.
+        field[1].bounds = [3, 4];
+        assert_eq!(select(&field, Some(0), &none), 1);
+        // A pass needs the strict proof.
+        assert_eq!(select(&field, Some(0), &[false, true]), 1);
+        field[1].bounds = [2, 16];
+        assert_eq!(select(&field, Some(0), &[false, true]), 0);
         // Fixed actions relax only the player's own bound.
         assert_eq!(restrict([1, 1], [false, false], [0, 2]), [1, 1]);
         assert_eq!(restrict([1, 1], [true, false], [0, 2]), [1, 2]);
         assert_eq!(restrict([1, 1], [false, true], [0, 2]), [0, 1]);
         assert_eq!(restrict([1, 1], [true, true], [0, 2]), [0, 2]);
+    }
+    /// Recorded games: 52 of 312 bag-one turns played a move lost on every
+    /// draw while others were still open.
+    #[test]
+    fn a_move_lost_on_every_draw_gives_way_to_the_likeliest_open_one() {
+        let value = |bounds: [i32; 2], estimate, margin, ready| Value { bounds, estimate, margin, ready };
+        let lost = value([0, 0], 0, -40, true);
+        // Refuted too; open but valued as lost; never valued, one draw
+        // refuted; never valued; valued with a chance.
+        let mut field = vec![lost, value([0, 0], 0, 90, true), value([0, 16], 0, -30, true),
+            value([0, 14], 7, 0, false), value([0, 16], 8, 0, false), value([0, 16], 2, -90, true)];
+        for protected in [Some(0), None] {
+            assert_eq!(select(&field, protected, &[false; 6]), 5);
+        }
+        assert_eq!(select(&field[..5], Some(0), &[false; 5]), 4);
+        assert_eq!(select(&field[..4], Some(0), &[false; 4]), 3);
+        for protected in [Some(0), None] {
+            assert_eq!(select(&field[..3], protected, &[false; 3]), 2);
+        }
+        // Everything refuted: the protected move, or the best margin.
+        assert_eq!(select(&field[..2], Some(0), &[false; 2]), 0);
+        assert_eq!(select(&field[..2], None, &[false; 2]), 1);
+        // A proved chance beats an open one.
+        field[1].bounds = [1, 1];
+        assert_eq!(select(&field, Some(0), &[false; 6]), 1);
     }
     #[test]
     fn a_pass_is_certified_only_above_every_rival_upper_bound() {
@@ -1075,7 +1137,7 @@ mod tests {
         // ceiling; an unfinished rival can still reach 16.
         let mut field = [value([10, 10], 10, true), value([8, 8], 8, true), value([0, 16], 0, false)];
         let sub = [field[1], field[2]];
-        assert_eq!(select(&sub, None), 0, "the selected rival is not the max-upper-bound rival");
+        assert_eq!(select(&sub, None, &[false; 2]), 0, "the selected rival is not the max-upper-bound rival");
         assert_eq!(guard_pass(&field, &pass, 0), (1, false, true));
         // Once the open rival is bounded below the pass, the pass is certified.
         field[2].bounds = [0, 9];
@@ -1094,6 +1156,8 @@ mod tests {
             Kwg::from_bytes(&std::fs::read(std::env::var("CRAB_KWG").unwrap()).unwrap()).unwrap();
         let klv =
             Klv::from_bytes(&std::fs::read(std::env::var("CRAB_KLV").unwrap()).unwrap()).unwrap();
+        // Built before any clock starts: it takes a debug build seconds.
+        lex.word_map();
         let mut v = View {
             last: None,
             board: [0; 225],
@@ -1121,7 +1185,26 @@ mod tests {
                 ((Action::Pass, 0), [6, 6], [6, 6], 3)
             );
         }
+        // Weighed draws keep a win on all of them a win, and price the
+        // blank's placement, lost to a Q in the bag, by the Q's weight.
+        let racks = RackWeights::given(&v, |r| if r[16] == 0 { 3. } else { 1. });
+        let table = endgame::v2::Table::new(1 << 16);
+        let d = choose_v2_in(&table, &lex, &klv, &v, &racks, Instant::now() + Duration::from_secs(5), 2);
+        assert!(d.action_proved && d.pass_certified);
+        assert_eq!((d.row, d.value), ((Action::Pass, 0), [2 * d.mass; 2]));
+        assert!((d.mass - 3 * 65536).abs() <= 3);
         let borrowed = endgame::v2::Table::new(1 << 16);
+        // Once the caller has answered the turn, neither search goes on.
+        let board = std::sync::Arc::new(crate::player::published::Board::for_root(&v));
+        board.freeze();
+        let start = Instant::now();
+        crate::player::published::with(&board, || {
+            let far = start + Duration::from_secs(60);
+            let d = GuardCleanup::default().guard_v2_in(Some(&borrowed), &lex, &klv, &v, &RackWeights::uniform(&v), far, 2, Action::Pass);
+            assert!(d.deadline_reached);
+            assert!(crate::player::one_tile::choose_weighed(&lex, &klv, &v, &RackWeights::uniform(&v), far, 2, 0).candidates.is_empty());
+        });
+        assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
         for table in [None, Some(&borrowed)] {
             let mut cleanup = GuardCleanup::default();
             let d = cleanup.guard_v2_in(
@@ -1129,6 +1212,7 @@ mod tests {
                 &lex,
                 &klv,
                 &v,
+                &RackWeights::uniform(&v),
                 Instant::now() + Duration::from_secs(5),
                 2,
                 Action::Pass,

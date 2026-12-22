@@ -532,9 +532,10 @@ def cmd_check_tag(a):
     if todo:
         sys.exit(f"README.md still has RELEASE-TODO placeholders on lines {todo}")
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    missing = [p for p in PLATFORMS if f"crab-v<version>-{p}.zip" not in readme]
+    # Direct links, so that a player needs one click: they name this version.
+    missing = [p for p in PLATFORMS if f"/releases/download/{want}/crab-{want}-{p}.zip" not in readme]
     if missing:
-        sys.exit(f"README.md does not list the zips for {missing}")
+        sys.exit(f"README.md does not link the {want} zips for {missing}")
     print(f"tag {a.tag} matches; README has no placeholders")
 
 
@@ -708,7 +709,8 @@ def cmd_check_tree(_):
         if not p.is_file():
             continue
         if formats.is_wordlist(f):
-            bad.append(f"{f}: word list or leave table (NASPA/Collins copyright)")
+            if not formats.is_free_list(f, p.read_bytes()):
+                bad.append(f"{f}: word list or leave table (NASPA/Collins copyright)")
             continue
         size = p.stat().st_size
         if size > SIZE_CAP and f not in OVERSIZE_ALLOWED:

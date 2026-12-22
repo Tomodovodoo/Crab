@@ -2,12 +2,14 @@
 //! The pinned binary stays the referee and owns the native v2 session for
 //! each whole game. It knows one line protocol for an external player. We
 //! implement that protocol here, running Crab in the external seat.
+pub(super) mod build;
 mod position;
 mod record;
 mod replay;
 
 use crate::{Kwg, action, cgp, deep_variant, hash, rack, spatial_leaf};
 use anyhow::{Context, Result, anyhow, ensure};
+use crab_core::player::{View, clock::Clock};
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
@@ -156,9 +158,6 @@ fn serve_in(dir: &Path) -> Result<()> {
         Err(e) => return Err(e.into()),
     };
     let mut requests = fs::File::create_new(dir.join(format!("leg-{leg}.requests.jsonl")))?;
-    // Nothing in these retired private tables is still running. Keep them
-    // until the external session ends so teardown never races the opponent.
-    let mut retired = Vec::new();
     let executor_sha256 = hash(&fs::read(env::current_exe()?)?);
     let name = env::var("CRAB_PINNED_PLAYER")?;
     ensure!(
@@ -212,8 +211,10 @@ fn serve_in(dir: &Path) -> Result<()> {
         let seed = policy ^ ((ply as u64) << 1);
         let lower_ns = lower_ns(budget_ms, bag);
         let remaining_ns = inner_ns.min(lower_ns);
-        let remaining = Duration::from_nanos(remaining_ns);
         let observation = pos.observation();
+        let grant = Clock::game(Duration::from_nanos(remaining_ns), Duration::ZERO)
+            .started_at(Duration::from_nanos(BANK_NS))
+            .grant(&View::of(&observation));
         let dispatch = Dispatch {
             leg,
             ply,
@@ -231,33 +232,20 @@ fn serve_in(dir: &Path) -> Result<()> {
         // The referee can kill the child on a timeout. Record the request
         // in an unbuffered file before search, on the outer clock.
         write_line(&mut requests, &dispatch)?;
-        let mut cleanup = Default::default();
         let start = Instant::now();
-        let row = actor.choose_with_clock(
+        let row = actor.choose(
             &lex,
             &observation,
             if bag == 0 { "end" } else { "mc" },
-            start + Duration::from_millis(budget_ms),
+            grant.starting(start),
             seed,
-            Some(crate::crab::GameClock {
-                start,
-                remaining,
-                hard: start + remaining,
-                // The pinned referee's bank is every player's starting clock.
-                initial: Duration::from_nanos(BANK_NS),
-            }),
-            &mut cleanup,
         );
         let elapsed_ns = start.elapsed().as_nanos() as u64;
-        if bag == 1 {
-            retired.push(cleanup);
-        }
-        let (deadline, source) = actor.take_grant().context("missing grant")?;
         let call = Call {
             dispatch,
             elapsed_ns,
-            grant_us: deadline.saturating_duration_since(start).as_micros() as u64,
-            source: source.into(),
+            grant_us: grant.target.as_micros() as u64,
+            source: "clock".into(),
             row,
         };
         inner_ns = inner_ns.saturating_sub(elapsed_ns);

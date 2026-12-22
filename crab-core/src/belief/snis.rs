@@ -17,6 +17,12 @@
 //! uniform from U' - L under both target and proposal and cancels.
 //! Exchanges and passes take W = 1.
 //!
+//! Up to bag 14 the target mixes that posterior with the proposal
+//! ([`static_share`]): with a the static read's share, a world weighs
+//! a W / mean(W) + 1 - a. The mean is taken over the worlds so far at each
+//! wave boundary. The proposal's part, its uniform share included, is what
+//! an opponent the static read misjudges keeps. From bag 15 up a = 1.
+//!
 //! Psi is scored on a background pool while the wave's rollouts run and is
 //! read only at the wave boundary, so fixed-work results do not depend on
 //! thread counts or timing.
@@ -35,14 +41,52 @@ pub const EPSILON: f64 = super::UNIFORM_SHARE;
 /// Smallest ESS/N tolerated before tempering.
 pub const ESS_FLOOR: f64 = 0.25;
 const BISECTIONS: usize = 40;
-/// Unique leaves scored per root before the posterior is frozen into
-/// particles. Set from the held-out curve on 512 recorded
-/// roots: held-out NLL is flat from N = 64 to 1024 (-0.274, -0.259, -0.257
-/// bits against the proposal), and at this cap the frozen unique-leaf ESS
-/// was never below 32 in any band (minimum 52.3 at bags 15+, 32.9 at 8-14).
-/// The wave that crosses it is scored whole, so a root scores at most one
-/// wave's leaves past it.
+
+/// The static read's share of the target after a placement, by the bag the
+/// observer sees; the rest is the proposal, RackNet with its uniform share.
+/// The static softmax reads a move made for the endgame badly: below uniform
+/// at bag 1, and worse than RackNet up to bag 14.
+///
+/// Fitted on the 21,645-row RackNet holdout (5,907 placements at these bags;
+/// 22 December 2026) in bits per kept leave over the static read alone,
+/// self-play / outside engines: +0.69 / +0.31 at bag 1, +0.52 / +0.36 at
+/// bags 2 to 7, +0.29 / +0.09 at 8 to 14. Each loss is flat within 0.02 bits
+/// over 0.1 of its share. From 15 up the best share gains at most 0.06 bits
+/// and the static read stands alone. Where no RackNet knows the lexicon the proposal
+/// is the physical prior, which deserves less (the second column).
+pub fn static_share(bag: usize, learned: bool) -> f64 {
+    let (net, prior) = match bag {
+        0..=4 => (0.3, 0.5),
+        5..=7 => (0.4, 0.7),
+        8..=10 => (0.5, 0.8),
+        11..=14 => (0.65, 0.9),
+        _ => (1., 1.),
+    };
+    if learned { net } else { prior }
+}
+/// Fewest unique leaves scored per root before the posterior is frozen into
+/// particles: the cap of a turn of half a second or less ([`score_cap`]).
+/// Held-out NLL cannot place it, being flat from 64 to 1,024 worlds by
+/// construction (it reads the exact density at the true leave). At this cap
+/// the frozen unique-leaf ESS was never below 32 on the 512 V1 holdout roots
+/// (minimum 52.3 at bags 15+, 32.9 at 8-14).
 pub const SCORE_CAP: usize = 256;
+/// Most unique leaves scored, for turns and analyses of 16 seconds and more.
+pub const MOST_SCORED: usize = 8192;
+
+/// Unique leaves a root with `budget` left scores before it freezes. After
+/// the freeze no gap's standard error falls below its spread over the root
+/// of the particles' ESS, about half the cap: 0.019 match points at 256
+/// leaves, which keeps close roots from ever settling, 0.007 at 2,048 and
+/// 0.0035 at 8,192. A leaf costs about 0.1 ms and is scored only with the
+/// first world that holds it, whose own rollouts cost far more. Doubling
+/// steps, so that a far deadline (fixed work) always gives the same cap. The
+/// wave that crosses it is scored whole, so a root scores at most one wave's
+/// leaves past it.
+pub fn score_cap(budget: std::time::Duration) -> usize {
+    let wanted = (budget.as_secs_f64() * 512.).clamp(SCORE_CAP as f64, MOST_SCORED as f64) as usize;
+    1 << wanted.ilog2()
+}
 
 // Every proposal implements the one shared `belief::LeaveModel`
 // (belief::pins): `kept` are tiles pinned as kept, `avoid` tiles pinned as
@@ -135,6 +179,10 @@ pub struct TracedLeave {
 pub struct Likelihood<'a> {
     source: Source<'a>,
     cache: Mutex<HashMap<Rack, f64>>,
+    /// The static read's share of the target ([`static_share`]).
+    share: f64,
+    /// Unique leaves scored before the root freezes ([`score_cap`]).
+    cap: usize,
     /// Report every log W as zero (the ratio is zeroed by the caller too):
     /// every stage of SNIS runs, scoring included, with unit weights. A test
     /// of the plumbing only.
@@ -157,13 +205,21 @@ enum Source<'a> {
 impl<'a> Likelihood<'a> {
     pub fn new(kwg: &'a Kwg, klv: &'a Klv, last: &'a LastMove, policy: Policy, unit: bool) -> Self {
         let source = Source::Static { predictor: Predictor::new(kwg, klv, last), policy, placed: last.placed() };
-        Self { source, cache: Default::default(), unit, possible: Default::default(), closed: Default::default() }
+        Self { source, share: 1., cap: SCORE_CAP, cache: Default::default(), unit, possible: Default::default(), closed: Default::default() }
+    }
+
+    /// Mix the posterior with the proposal at this share of the static read,
+    /// and freeze it at `cap` unique leaves.
+    pub fn with_target(mut self, share: f64, cap: usize) -> Self {
+        assert!(share > 0. && share <= 1.);
+        (self.share, self.cap) = (share, cap);
+        self
     }
 
     /// A likelihood that reads `log_psi` from a function of the leave.
     #[cfg(test)]
     pub(crate) fn given(log_psi: fn(&Rack) -> f64) -> Self {
-        Self { source: Source::Given(log_psi), cache: Default::default(), unit: false, possible: Default::default(), closed: Default::default() }
+        Self { source: Source::Given(log_psi), share: 1., cap: SCORE_CAP, cache: Default::default(), unit: false, possible: Default::default(), closed: Default::default() }
     }
 
     pub fn unit(&self) -> bool { self.unit }
@@ -520,7 +576,7 @@ impl<'a> Weigher<'a> {
         }).collect()
     }
 
-    /// At a wave boundary, once [`SCORE_CAP`] unique leaves are scored,
+    /// At a wave boundary, once the root's cap of unique leaves is scored,
     /// freeze the posterior: later worlds draw their leave from the scored
     /// particles and no new leave is scored. `snis-unit` never freezes, so
     /// its draws stay those of the bare proposal.
@@ -531,7 +587,7 @@ impl<'a> Weigher<'a> {
         // A deadline answer from the published leader says what the search
         // knows at this boundary.
         crate::player::published::note_impossible_here(self.likelihood.impossible());
-        if book.frozen() || self.likelihood.cached() < SCORE_CAP {
+        if book.frozen() || self.likelihood.cached() < self.likelihood.cap {
             return;
         }
         // A last move no scored leave could have played has no posterior
@@ -555,7 +611,7 @@ impl<'a> Weigher<'a> {
     /// same root) starts frozen too: the same particles, the same freeze
     /// boundary and the same gamma, so no estimate mixes two posteriors.
     pub fn book(&self) -> WorldBook {
-        self.frozen.get().map_or_else(WorldBook::default, WorldBook::after)
+        self.frozen.get().map_or_else(|| WorldBook { share: self.likelihood.share, ..WorldBook::default() }, WorldBook::after)
     }
 }
 
@@ -580,6 +636,9 @@ pub struct Particles {
     pub leaf_ess: f64,
     /// The tempering exponent the particles were weighed under.
     pub gamma: f64,
+    /// The static read's share, and the mean W^gamma it was mixed at.
+    share: f64,
+    mean: f64,
     /// Distinct leaves scored when the posterior froze. No leave is scored
     /// after it, so the likelihood cache stays at this size.
     pub scored: usize,
@@ -614,6 +673,11 @@ pub struct WorldBook {
     leaves: Vec<Rack>,
     racks: Vec<Rack>,
     gamma: f64,
+    /// The static read's share of the target, and the mean of W^gamma over
+    /// the worlds at the last boundary, by which its part is normalised.
+    /// The mean stays one, unread, where the share is one.
+    share: f64,
+    mean: f64,
     unit: bool,
     frozen: bool,
     /// Unique-leaf ESS of the frozen particles, once frozen.
@@ -625,7 +689,7 @@ pub struct WorldBook {
 
 impl Default for WorldBook {
     fn default() -> Self {
-        Self { log_w: Vec::new(), leaves: Vec::new(), racks: Vec::new(), gamma: 1., unit: true, frozen: false, particle_ess: None, binding_looks: 0, looks: 0 }
+        Self { log_w: Vec::new(), leaves: Vec::new(), racks: Vec::new(), gamma: 1., share: 1., mean: 1., unit: true, frozen: false, particle_ess: None, binding_looks: 0, looks: 0 }
     }
 }
 
@@ -660,9 +724,9 @@ impl WorldBook {
     pub fn frozen(&self) -> bool { self.frozen }
 
     /// An empty book that continues a frozen posterior: frozen from its
-    /// first world at the particles' gamma.
+    /// first world at the particles' gamma and mixture.
     pub fn after(particles: &Particles) -> Self {
-        Self { gamma: particles.gamma, frozen: true, particle_ess: Some(particles.leaf_ess), ..Self::default() }
+        Self { gamma: particles.gamma, share: particles.share, mean: particles.mean, frozen: true, particle_ess: Some(particles.leaf_ess), ..Self::default() }
     }
 
     /// The frozen particles' unique-leaf ESS: resampling them cannot make
@@ -674,8 +738,9 @@ impl WorldBook {
         self.frozen = true;
         let mut total = 0.;
         let cumulative = (0..self.log_w.len() as u32).map(|i| { total += self.weight(i); total }).collect();
-        let mean = total / self.log_w.len() as f64;
-        // Later worlds weigh `mean` under the frozen gamma.
+        // Later worlds weigh as the mean early one does under the frozen
+        // gamma. A mixture's mean weight is one, at a W^gamma of its mean.
+        let mean = if self.share == 1. { total / self.log_w.len() as f64 } else { self.mean };
         let log_w = if self.gamma == 0. || mean == 1. { 0. } else { mean.ln() / self.gamma };
         // A fixed summation order, so the ESS is the same bit for bit on
         // every run.
@@ -686,17 +751,31 @@ impl WorldBook {
         let squares: f64 = by_leave.values().map(|w| w * w).sum();
         let leaf_ess = if squares > 0. { total * total / squares } else { 0. };
         self.particle_ess = Some(leaf_ess);
-        Particles { leaves: self.leaves.clone(), racks: self.racks.clone(), cumulative, log_w, from: self.log_w.len() as u64, leaf_ess, gamma: self.gamma, scored: 0 }
+        Particles { leaves: self.leaves.clone(), racks: self.racks.clone(), cumulative, log_w, from: self.log_w.len() as u64, leaf_ess, gamma: self.gamma, share: self.share, mean: self.mean, scored: 0 }
     }
 
-    /// Weight of world i under the current exponent. Exactly 1.0 for a unit
-    /// world, and 1.0 for every world at gamma 0.
+    /// Weight of world i under the current exponent and mixture. Exactly 1.0
+    /// for every world while all are unit worlds, and at gamma 0.
     pub fn weight(&self, i: u32) -> f64 {
+        let w = self.tilted(i);
+        if self.share == 1. || self.unit || self.gamma == 0. { w } else { self.share * w / self.mean + (1. - self.share) }
+    }
+
+    /// W^gamma of world i, before any mixture.
+    fn tilted(&self, i: u32) -> f64 {
         let x = self.log_w[i as usize];
         if x == 0. || self.gamma == 0. { 1. } else { (self.gamma * x).exp() }
     }
 
+    /// ESS/N of the mixture at this exponent. With r the ratio of W^gamma
+    /// alone, sum w^2 / N is a^2 / r + 1 - a^2 at a mean weight of one.
     fn ess_ratio(&self, gamma: f64) -> f64 {
+        let r = self.static_ess_ratio(gamma);
+        let a = self.share;
+        if a == 1. || r == 0. || r == 1. { r } else { 1. / (a * a / r + 1. - a * a) }
+    }
+
+    fn static_ess_ratio(&self, gamma: f64) -> f64 {
         let n = self.log_w.len();
         if n == 0 || gamma == 0. { return 1. }
         let top = self.log_w.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -712,8 +791,9 @@ impl WorldBook {
 
     pub fn ess(&self) -> f64 { self.ess_ratio(self.gamma) * self.log_w.len() as f64 }
 
-    /// Set gamma for the worlds so far at a wave boundary. Returns whether it
-    /// changed, in which case every weighted table must be replayed.
+    /// Set gamma, and the mean a mixture is normalised by, for the worlds so
+    /// far at a wave boundary. Returns whether either changed, in which case
+    /// every weighted table must be replayed.
     pub fn settle(&mut self) -> bool {
         self.looks += 1;
         if self.frozen {
@@ -731,8 +811,13 @@ impl WorldBook {
             lo
         };
         self.binding_looks += u32::from(gamma < 1.);
-        let changed = gamma != self.gamma;
-        self.gamma = gamma;
+        let mean = if self.share == 1. || self.unit || gamma == 0. {
+            1.
+        } else {
+            self.log_w.iter().map(|&x| (gamma * x).exp()).sum::<f64>() / self.log_w.len() as f64
+        };
+        let changed = (gamma, mean) != (self.gamma, self.mean);
+        (self.gamma, self.mean) = (gamma, mean);
         changed
     }
 }
@@ -811,12 +896,23 @@ pub struct Weighted {
     history: Vec<(u32, f64)>,
     pub total: f64,
     pub mean: f64,
+    /// Under a mixture, its two parts: the W^gamma-weighted total and mean,
+    /// folded at `gamma`, and the plain mean. The mixture's normaliser moves
+    /// at every wave boundary and only recombines them.
+    tilted: (f64, f64),
+    plain: f64,
+    gamma: f64,
 }
 
 impl Weighted {
     pub fn add(&mut self, book: &WorldBook, world: u32, x: f64) {
         self.history.push((world, x));
-        self.fold(book.weight(world), x);
+        if book.share == 1. {
+            self.fold(book.weight(world), x);
+        } else {
+            self.fold_parts(book, world, x, self.history.len());
+            self.combine(book);
+        }
     }
     fn fold(&mut self, w: f64, x: f64) {
         if w > 0. {
@@ -824,12 +920,45 @@ impl Weighted {
             self.mean += w * (x - self.mean) / self.total;
         }
     }
+    fn fold_parts(&mut self, book: &WorldBook, world: u32, x: f64, n: usize) {
+        self.gamma = book.gamma;
+        let w = book.tilted(world);
+        if w > 0. {
+            self.tilted.0 += w;
+            self.tilted.1 += w * (x - self.tilted.1) / self.tilted.0;
+        }
+        self.plain += (x - self.plain) / n as f64;
+    }
+    fn combine(&mut self, book: &WorldBook) {
+        let n = self.history.len() as f64;
+        if book.unit {
+            (self.total, self.mean) = (n, self.plain);
+            return;
+        }
+        let (a, b) = (book.share * self.tilted.0 / book.mean, (1. - book.share) * n);
+        self.total = a + b;
+        self.mean = (a * self.tilted.1 + b * self.plain) / self.total;
+    }
+    /// Take the book's weights as they now stand.
     pub fn replay(&mut self, book: &WorldBook) {
-        self.total = 0.;
-        self.mean = 0.;
-        for i in 0..self.history.len() {
-            let (world, x) = self.history[i];
-            self.fold(book.weight(world), x);
+        if book.share < 1. && self.gamma == book.gamma {
+            if !self.history.is_empty() {
+                self.combine(book);
+            }
+            return;
+        }
+        let history = std::mem::take(&mut self.history);
+        *self = Self::default();
+        for (i, &(world, x)) in history.iter().enumerate() {
+            if book.share == 1. {
+                self.fold(book.weight(world), x);
+            } else {
+                self.fold_parts(book, world, x, i + 1);
+            }
+        }
+        self.history = history;
+        if book.share < 1. && !self.history.is_empty() {
+            self.combine(book);
         }
     }
     pub fn samples(&self) -> u64 { self.history.len() as u64 }
@@ -977,6 +1106,8 @@ pub struct Pinned {
     policy: Policy,
     unit: bool,
     placement: bool,
+    /// The static read's share and the score cap (`Likelihood::with_target`).
+    target: (f64, usize),
     frozen: std::sync::OnceLock<Particles>,
 }
 
@@ -997,14 +1128,16 @@ impl Pinned {
             policy.temperature = t;
         }
         let placement = matches!(last.seen, Seen::Place(..));
-        Self::from_deal(deal, Some(last), policy, mode == super::RackBelief::SnisUnit, placement)
+        let share = static_share(last.bag_after(), super::racknet_choice(lex, klv) != super::multiset::Choice::Uniform);
+        let target = (share, score_cap(deadline.saturating_duration_since(std::time::Instant::now())));
+        Self::from_deal(deal, Some(last), policy, mode == super::RackBelief::SnisUnit, placement).map(|p| Self { target, ..p })
     }
 
     pub(crate) fn from_deal(
         deal: super::pins::PinnedRack, last: Option<LastMove>, policy: Policy, unit: bool, placement: bool,
     ) -> Option<Self> {
         deal.sample_traced(&mut Rng::new(0)).joint?;
-        Some(Self { deal, last, policy, unit, placement, frozen: Default::default() })
+        Some(Self { deal, last, policy, unit, placement, target: (1., SCORE_CAP), frozen: Default::default() })
     }
 
     /// World `world`'s rack and weight terms; worlds from the freeze on
@@ -1022,7 +1155,7 @@ impl Pinned {
 
     pub fn weigher<'a>(&'a self, lex: &'a Kwg, klv: &'a Klv, threads: usize) -> Weigher<'a> {
         let last = self.last.as_ref().expect("a prepared pinned deal knows its last move");
-        self.weigher_from(Likelihood::new(lex, klv, last, self.policy, self.unit), threads)
+        self.weigher_from(Likelihood::new(lex, klv, last, self.policy, self.unit).with_target(self.target.0, self.target.1), threads)
     }
 
     pub(crate) fn weigher_from<'a>(&'a self, likelihood: Likelihood<'a>, threads: usize) -> Weigher<'a> {
@@ -1547,6 +1680,139 @@ mod tests {
             assert_eq!(a.next(), b.next(), "seed {seed}: different random numbers consumed");
         }
         assert!((60..=250).contains(&uniform_share), "uniform share drawn {uniform_share} times in 3000");
+    }
+
+    /// Up to bag 14 the worlds follow a S + (1 - a) q: S the static read's
+    /// posterior, q the proposal. The weighted estimate reaches that target,
+    /// a last move only a few leaves explain leaves the others their share of
+    /// q, and freezing keeps both.
+    #[test]
+    fn a_mixed_target_is_reached_and_survives_the_freeze() {
+        fn sharp(l: &Rack) -> f64 { if l[1] == 0 { f64::NEG_INFINITY } else { 0.8 * f64::from(l[26]) } }
+        let k = 3;
+        let model = tilted(k);
+        let none = [0; 27];
+        let support = leaves(&model.pool, k);
+        let f = |l: &Rack| f64::from(l[0]) + 3. * f64::from(l[26]) + 5. * f64::from(l[1] == 0);
+        let q = |l: &Rack| log_mix(model.log_q_rest(&none, &none, l), log_uniform(&model.pool, l)).exp();
+        let z: f64 = support.iter().map(|l| log_uniform(&model.pool, l).exp() * sharp(l).exp()).sum();
+        let exact = |a: f64| support.iter().map(|l| {
+            (a * log_uniform(&model.pool, l).exp() * sharp(l).exp() / z + (1. - a) * q(l)) * f(l)
+        }).sum::<f64>();
+        assert!((exact(0.4) - exact(1.)).abs() > 0.5);
+        let a = 0.4;
+        let frozen = std::sync::OnceLock::new();
+        // The small pool never reaches the cap: frozen by hand below.
+        let weigher = Weigher { likelihood: Likelihood::given(sharp).with_target(a, 1 << 20), pool: pool(2), frozen: &frozen, barrier: Default::default() };
+        let mut book = weigher.book();
+        let mut est = Weighted::default();
+        let mut rng = Rng::new(0x3a7);
+        for _ in 0..200 {
+            let worlds: Vec<TracedLeave> = (0..100).map(|_| {
+                let l = if ((rng.next() >> 11) as f64 / (1u64 << 53) as f64) < EPSILON {
+                    super::super::single::draw(&model.pool, k, &mut rng)
+                } else {
+                    model.sample_rest(&none, &none, &mut rng).0
+                };
+                TracedLeave { rack: l, leave: l, log_ratio: log_uniform(&model.pool, &l) - q(&l).ln(), scored: true }
+            }).collect();
+            let log_w = weigher.settle_weights(&worlds);
+            let ids = book.record(&worlds, &log_w);
+            let changed = book.settle();
+            for (i, t) in ids.zip(&worlds) { est.add(&book, i, f(&t.leave)) }
+            if changed { est.replay(&book) }
+        }
+        assert_eq!(book.gamma(), 1., "a {a}");
+        assert!((est.mean - exact(a)).abs() < 0.04, "a {a}: {} vs {}", est.mean, exact(a));
+        let mean = (0..book.len() as u32).map(|i| book.weight(i)).sum::<f64>() / book.len() as f64;
+        assert!((mean - 1.).abs() < 1e-9, "a mixture's mean weight is one: {mean}");
+        let least = (0..book.len() as u32).map(|i| book.weight(i)).fold(f64::INFINITY, f64::min);
+        assert!((least - 0.6).abs() < 1e-9, "a ruled-out leave keeps the proposal's share: {least}");
+        let before = est.mean;
+        let p = book.freeze();
+        for _ in 0..40_000 {
+            let l = p.draw(&mut rng);
+            let i = book.record(&[world(l)], &[p.log_w]).start;
+            assert!(!book.settle());
+            est.add(&book, i, f(&l));
+        }
+        assert!((est.mean - before).abs() < 0.03, "a {a}: {} vs {before}", est.mean);
+        // A later book on the same particles weighs its worlds alike.
+        let mut later = WorldBook::after(&p);
+        let i = later.extend(&[p.log_w]).start;
+        assert!((later.weight(i) - 1.).abs() < 1e-12);
+    }
+
+    /// Tempering holds the floor of the mixture's own weights, and a move no
+    /// leave explains leaves every world at one.
+    #[test]
+    fn a_mixture_tempers_on_its_own_weights() {
+        let lw = [6., -30., -31., -29., -40., -35., -33., -32.];
+        let book = |share, lw: &[f64]| {
+            let mut b = WorldBook { share, ..WorldBook::default() };
+            b.extend(lw);
+            b.settle();
+            b
+        };
+        let ess = |b: &WorldBook| {
+            let w: Vec<f64> = (0..b.len() as u32).map(|i| b.weight(i)).collect();
+            w.iter().sum::<f64>().powi(2) / w.iter().map(|x| x * x).sum::<f64>()
+        };
+        let (pure, mixed) = (book(1., &lw), book(0.3, &lw));
+        assert!(pure.gamma() < 1.);
+        assert_eq!(mixed.gamma(), 1., "0.3 of the mass on one world in eight is above the floor");
+        assert!((mixed.ess() - ess(&mixed)).abs() < 1e-9 && (pure.ess() - ess(&pure)).abs() < 1e-9);
+        let tight = book(0.9, &lw);
+        assert!(tight.gamma() < 1. && (ess(&tight) / 8. - ESS_FLOOR).abs() < 1e-6, "{} {}", tight.gamma(), ess(&tight));
+        let dead = book(0.3, &[f64::NEG_INFINITY; 8]);
+        assert!((0..8).all(|i| dead.weight(i) == 1.));
+    }
+
+    /// A mixture's means, recombined at every boundary, are the plain
+    /// weighted means under the weights then in force, for an arm that saw
+    /// only some worlds too, and through a change of gamma.
+    #[test]
+    fn a_mixture_recombines_to_its_weighted_mean() {
+        let mut rng = Rng::new(0x31);
+        let mut book = WorldBook { share: 0.65, ..WorldBook::default() };
+        let mut arms = [Weighted::default(), Weighted::default()];
+        let mut gammas = std::collections::HashSet::new();
+        for wave in 0..30 {
+            let log_w: Vec<f64> = (0..8).map(|_| if wave == 12 { 9. } else if wave == 0 { 0. } else { (rng.next() % 9) as f64 * 0.4 - 1.6 }).collect();
+            let ids: Vec<u32> = book.extend(&log_w).collect();
+            for (j, &i) in ids.iter().enumerate() {
+                arms[0].add(&book, i, (rng.next() % 11) as f64);
+                if j % 3 == 0 && wave < 20 { arms[1].add(&book, i, (rng.next() % 5) as f64) }
+            }
+            if book.settle() { arms.iter_mut().for_each(|a| a.replay(&book)) }
+            gammas.insert(book.gamma().to_bits());
+            for a in &arms {
+                let (s, m) = a.values().iter().fold((0., 0.), |(s, m), &(i, x)| (s + book.weight(i), m + book.weight(i) * x));
+                assert!((a.total - s).abs() < 1e-9 * s && (a.mean - m / s).abs() < 1e-9, "wave {wave}: {} {}", a.mean, m / s);
+            }
+        }
+        assert!(gammas.len() > 1, "gamma never moved");
+    }
+
+    #[test]
+    fn the_score_cap_grows_with_the_budget_in_doubling_steps() {
+        use std::time::Duration;
+        let cap = |ms| score_cap(Duration::from_millis(ms));
+        assert_eq!([0, 1, 400, 999, 1000, 2500, 4200, 9000, 16_000, 600_000].map(cap), [256, 256, 256, 256, 512, 1024, 2048, 4096, 8192, 8192]);
+        assert_eq!(score_cap(Duration::MAX), MOST_SCORED);
+        // Four live waves past a cap of 512: frozen only there.
+        let frozen = std::sync::OnceLock::new();
+        let weigher = Weigher { likelihood: Likelihood::given(log_psi_wide).with_target(1., 512), pool: pool(2), frozen: &frozen, barrier: Default::default() };
+        let mut book = weigher.book();
+        for wave in 0..6usize {
+            assert_eq!(frozen.get().is_some(), wave > 5 || weigher.likelihood.cached() >= 512, "wave {wave}");
+            let worlds: Vec<TracedLeave> = (0..100).map(|j| { let mut l = [0u8; 27]; let i = wave * 100 + j; l[i % 27] = (i / 27 + 1) as u8; world(l) }).collect();
+            let log_w = weigher.settle_weights(&worlds);
+            book.record(&worlds, &log_w);
+            book.settle();
+            weigher.cap(&mut book);
+        }
+        assert_eq!(frozen.get().map(|p| p.scored), Some(600));
     }
 
     /// Analysis deepens through levels, each with a new world book and new

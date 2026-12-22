@@ -188,7 +188,6 @@ fn v2(args: &[String]) -> Result<()> {
     let actor = turn.actor;
     let klv_path = std::path::PathBuf::from(&m.args[if actor == 0 { 6 } else { 8 }]);
     let mut cpu = deep_variant(&name, &klv_path, threads)?.context("not a D6-family player")?;
-    strict_guard(actor, &mut cpu)?;
     let mut players = m.players.clone();
     players[actor] = name.clone();
     let mut state = Referee::new(m.seed);
@@ -205,11 +204,9 @@ fn v2(args: &[String]) -> Result<()> {
     let ranked = Ranked::new(&kwg, &klv, &view, &obs.public.board)?;
     let seed = turn_search_seed(&players, m.policy_seed.context("missing policy seed")?, ply, actor)
         ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    let mut cleanup = Default::default();
     let tick = Instant::now();
-    let row = cpu.choose_with_clock(&kwg, &obs, "mc", tick + Duration::from_millis(budget), seed, None, &mut cleanup);
+    let row = cpu.choose(&kwg, &obs, "mc", tick + Duration::from_millis(budget), seed);
     let elapsed_ms = tick.elapsed().as_secs_f64() * 1e3;
-    drop(cleanup);
     let board = &obs.public.board;
     let (chosen, _) = action(&row, board, false)?;
     let archived = action(turn.row.as_deref().context("archived turn expired")?, board, false)?.0;
@@ -238,7 +235,6 @@ fn seat_players(klv: &std::path::Path, mover: usize, players: [&str; 2], ms: [u6
     for seat in 0..2 {
         let who = if seat == mover { 0 } else { 1 };
         let mut cpu = deep_variant(players[who], klv, threads)?.context("player")?;
-        strict_guard(seat, &mut cpu)?;
         seats.push(cpu);
         seat_ms[seat] = ms[who];
     }
@@ -261,9 +257,7 @@ fn suffix(kwg: &Kwg, seats: &mut [crab::Crab], seat_ms: [u64; 2], start: &Refere
         let obs = r.observation(if seat == 0 { Seat::First } else { Seat::Second });
         let mode = if obs.bag_size == 0 { "end" } else { "mc" };
         let seed = world ^ (plies as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let mut cleanup = Default::default();
-        let row = seats[seat].choose_with_clock(kwg, &obs, mode, Instant::now() + Duration::from_millis(seat_ms[seat]), seed, None, &mut cleanup);
-        drop(cleanup);
+        let row = seats[seat].choose(kwg, &obs, mode, Instant::now() + Duration::from_millis(seat_ms[seat]), seed);
         let (mv, score) = action(&row, &obs.public.board, false)?;
         drop(obs);
         ensure!(r.play(mv, |w| kwg.contains_word(w)) == Ok(score), "continuation move illegal: {row}");

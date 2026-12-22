@@ -20,10 +20,11 @@ pub struct Turn {
     /// Wall-clock anchor for matching on-turn hardware samples to this decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_unix_ms: Option<u64>,
-    /// The arena's generic estimate, before any player override.
+    /// What the turn was offered: Crab's target, or an outside engine's
+    /// share. Before 22 December 2026 the share was recorded for Crab too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_ms: Option<u64>,
-    /// The grant a Crab player actually searched to, beside the generic estimate.
+    /// What a Crab player's allocator gave the turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<Grant>,
     // First ranked native output row, including the raw placement score.
@@ -41,13 +42,24 @@ pub struct Turn {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Grant {
-    /// Microseconds from dispatch to the deadline the player searched to.
+    /// Microseconds from dispatch to the target.
     pub us: u64,
-    /// Who set it: `arena` (the generic estimate), `challenger`, `late-route` or `top-two-clock`.
+    /// The same for the hard limit. Absent in older records, as is `clock` as
+    /// the source: those name one of the allocators there were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hard_us: Option<u64>,
     pub source: String,
-    /// `early` when the move came back more than 10 ms before the grant,
-    /// `grant` when the search ran to it, `expired` when the turn lost on time.
+    /// `early` when the move came back more than 10 ms before the target,
+    /// `grant` when the search ran to it, `extended` when it ran on towards
+    /// the hard limit, `expired` when the turn lost on time.
     pub stop: String,
+}
+
+impl Grant {
+    pub fn of(grant: crab_core::player::clock::Grant, stop: &str) -> Self {
+        let us = |time: std::time::Duration| time.as_micros() as u64;
+        Self { us: us(grant.target), hard_us: Some(us(grant.hard)), source: "clock".into(), stop: stop.into() }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -86,9 +98,12 @@ pub struct Match {
     pub clock_ns: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub second_clock_ns: Option<u64>,
+    /// Time added after each move, by player, where there is any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub increment_ns: Option<[u64; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap_ms: Option<u64>,
-    /// Player identities, independent of which seat opens the leg.
+    /// Allocators that records before 22 December 2026 could select by player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crab_clock_v1: Option<[bool; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

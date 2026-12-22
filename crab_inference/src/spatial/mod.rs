@@ -375,6 +375,7 @@ macro_rules! launch {($d:expr,$name:literal,$cfg:expr,$($arg:expr),+)=>{{
     d.tick($name)?;
 }}}
 mod cudnn;
+pub use cudnn::self_test;
 pub mod distribution;
 mod reference;
 pub mod leaf;

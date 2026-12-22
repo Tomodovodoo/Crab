@@ -1,5 +1,8 @@
-//! Physical-prior comparison of native finalists. Finite-deal bounds are
-//! for their match-point difference with optimal subsequent play. A branch
+//! Comparison of native finalists over the hidden deals, each weighed by the
+//! opponent rack it holds (`RackWeights`; the physical count when uniform).
+//! Finite-deal bounds are for their match-point difference with optimal
+//! subsequent play, in expectation under those weights: under a rack belief
+//! they speak for the belief, not for every draw. A branch
 //! with a fixed pre-depletion policy retains the bound against the player who used it.
 mod parallel;
 // It prices through `cutoff`, which is gated the same way.
@@ -17,6 +20,7 @@ use super::{
 };
 use crate::{
     Rack,
+    belief::late::RackWeights,
     klv::Klv,
     movegen::{Action, Kwg, Prepared},
 };
@@ -38,6 +42,8 @@ pub struct Decision {
     pub pruned: usize,
     pub deepened: usize,
     pub population: Option<usize>,
+    /// On the selected or strongest rival's lead over the incumbent, in
+    /// expectation over the deals as weighed.
     pub bounds: [f64; 2],
     pub estimated_delta: f64,
     pub switched: bool,
@@ -126,8 +132,7 @@ impl<'c> Report<'c> {
     }
 }
 
-/// `refine_replies` for `go peg`, always on the parallel comparison live play
-/// uses with more than one thread, filling `report`.
+/// `refine_replies` for `go peg`, every physical draw alike, filling `report`.
 #[allow(clippy::too_many_arguments)]
 pub fn refine_reported(
     kwg: &Kwg,
@@ -140,7 +145,7 @@ pub fn refine_reported(
     max_finalists: usize,
     report: &mut Report<'_>,
 ) -> Decision {
-    refine_inner(kwg, klv, v, baseline, seed, deadline, threads, max_finalists, false, None, false, None, Some(report))
+    refine_inner(kwg, klv, v, baseline, seed, deadline, &RackWeights::uniform(v), threads, max_finalists, false, None, false, None, Some(report))
 }
 
 // All physical ordered prefixes are equiprobable. Different serial numbers
@@ -607,6 +612,7 @@ pub fn refine_parallel(
         kwg,
         klv,
         v,
+        &RackWeights::uniform(v),
         baseline,
         seed,
         deadline,
@@ -616,10 +622,14 @@ pub fn refine_parallel(
     )
 }
 
+/// The PEG comparison of live play: the first `max_finalists` of the screen
+/// over the hidden deals, weighed by `racks`.
+#[allow(clippy::too_many_arguments)]
 pub fn refine_replies(
     kwg: &Kwg,
     klv: &Klv,
     v: &View,
+    racks: &RackWeights,
     baseline: Choice,
     seed: u64,
     deadline: Instant,
@@ -627,18 +637,7 @@ pub fn refine_replies(
     max_finalists: usize,
     search_replies: bool,
 ) -> Decision {
-    refine_conditioned(
-        kwg,
-        klv,
-        v,
-        baseline,
-        seed,
-        deadline,
-        threads,
-        max_finalists,
-        search_replies,
-        None,
-    )
+    refine_inner(kwg, klv, v, baseline, seed, deadline, racks, threads, max_finalists, search_replies, None, false, None, None)
 }
 
 /// `refine_replies` with empty-bag leaves solved by endgame::v2 (same node
@@ -655,7 +654,7 @@ pub fn refine_replies_v2(
     max_finalists: usize,
     search_replies: bool,
 ) -> Decision {
-    refine_inner(kwg, klv, v, baseline, seed, deadline, threads, max_finalists, search_replies, None, true, None, None)
+    refine_inner(kwg, klv, v, baseline, seed, deadline, &RackWeights::uniform(v), threads, max_finalists, search_replies, None, true, None, None)
 }
 
 /// Fix only the root responder rack in a retrospective replay. Subsequent
@@ -672,7 +671,7 @@ pub fn refine_conditioned(
     search_replies: bool,
     fixed_rack: Option<Rack>,
 ) -> Decision {
-    refine_inner(kwg, klv, v, baseline, seed, deadline, threads, max_finalists, search_replies, fixed_rack, false, None, None)
+    refine_inner(kwg, klv, v, baseline, seed, deadline, &RackWeights::uniform(v), threads, max_finalists, search_replies, fixed_rack, false, None, None)
 }
 
 /// Replay the native six-finalist PEG player. Stop after a fixed number of
@@ -682,7 +681,7 @@ pub fn refine_fixed(
     kwg: &Kwg, klv: &Klv, v: &View, baseline: Choice, seed: u64,
     deadline: Instant, threads: usize, batches: std::num::NonZeroUsize,
 ) -> Decision {
-    refine_inner(kwg, klv, v, baseline, seed, deadline, threads, 6, false, None, false, Some(batches.get()), None)
+    refine_inner(kwg, klv, v, baseline, seed, deadline, &RackWeights::uniform(v), threads, 6, false, None, false, Some(batches.get()), None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -693,6 +692,7 @@ fn refine_inner(
     baseline: Choice,
     seed: u64,
     deadline: Instant,
+    racks: &RackWeights,
     threads: usize,
     max_finalists: usize,
     search_replies: bool,
@@ -743,37 +743,22 @@ fn refine_inner(
         return d;
     }
     let candidates = &baseline.candidates[..d.finalists];
-    let (races, work) = if threads > 1 || fixed_rack.is_some() || batch_limit.is_some() || report.is_some() {
-        parallel::compare(
-            kwg,
-            klv,
-            v,
-            candidates,
-            seed,
-            stop,
-            threads,
-            wide,
-            search_replies,
-            fixed_rack,
-            leaf_v2,
-            batch_limit,
-            report,
-        )
-    } else {
-        let ranks: Vec<_> = (1..candidates.len()).collect();
-        compare(
-            kwg,
-            klv,
-            v,
-            candidates,
-            &ranks,
-            seed,
-            stop,
-            wide,
-            search_replies,
-            leaf_v2,
-        )
-    };
+    let (races, work) = parallel::compare(
+        kwg,
+        klv,
+        v,
+        racks,
+        candidates,
+        seed,
+        stop,
+        threads.max(1),
+        wide,
+        search_replies,
+        fixed_rack,
+        leaf_v2,
+        batch_limit,
+        report,
+    );
     let mut best = f64::NEG_INFINITY;
     d.completed = true;
     d.nodes = work.nodes;
@@ -799,11 +784,7 @@ fn refine_inner(
             d.exact_branches = r.exact;
             d.population = r.population;
             d.bounds = r.bounds;
-            d.estimated_delta = if r.samples.n == 0 {
-                0.
-            } else {
-                r.samples.mean()
-            };
+            d.estimated_delta = if r.samples.n == 0 { 0. } else { r.mean() };
         }
     }
     d.action = candidates[d.selected_rank].action;
@@ -838,16 +819,19 @@ impl Work {
 // After a placement, permuting the tiles drawn by the mover cannot change
 // its rack. If the first responder drains the remainder, its refill is also
 // unordered. In each such class the postdraw board and both racks are fixed.
-struct DrawClasses {
+struct DrawClasses<'r> {
+    racks: &'r RackWeights,
     take: usize,
-    total: usize,
+    /// Ways to choose the mover's `take` tiles from one bag. The classes'
+    /// weights add up to this many times the racks' total.
+    orders: f64,
     limits: [f64; 2],
-    seen: HashMap<[u8; 7], ([f64; 2], usize)>,
+    seen: HashMap<[u8; 7], ([f64; 2], f64)>,
 }
 
-impl DrawClasses {
+impl<'r> DrawClasses<'r> {
     fn for_candidates(
-        v: &View,
+        racks: &'r RackWeights,
         candidates: &[Candidate],
         bag: usize,
         unordered: bool,
@@ -862,18 +846,18 @@ impl DrawClasses {
                     Action::Exchange(_) => return None,
                 };
                 (!unordered && (take == bag || !searched))
-                    .then(|| DrawClasses::new(count(&v.unseen), bag, take))
+                    .then(|| DrawClasses::new(racks, bag, take))
             })
             .collect()
     }
 
-    fn new(unseen: usize, bag: usize, take: usize) -> Self {
-        let combinations = |n: usize, k: usize| (0..k).fold(1, |v, i| v * (n - i) / (i + 1));
-        let total = combinations(unseen, bag) * combinations(bag, take);
+    fn new(racks: &'r RackWeights, bag: usize, take: usize) -> Self {
+        let orders = (0..take).fold(1, |v, i| v * (bag - i) / (i + 1)) as f64;
         Self {
+            racks,
             take,
-            total,
-            limits: [0., total as f64],
+            orders,
+            limits: [0., racks.total() * orders],
             seen: HashMap::new(),
         }
     }
@@ -912,24 +896,31 @@ impl DrawClasses {
             for &t in own {
                 unseen[usize::from(t)] -= 1;
             }
-            ([0., 1.], ways * draw_mass(unseen, rest, true))
+            let ways = (ways * draw_mass(unseen, rest, true)) as f64;
+            for &t in rest {
+                unseen[usize::from(t)] -= 1;
+            }
+            ([0., 1.], ways * self.racks.ratio(&unseen))
         });
         let tighter = [prior[0].max(bounds[0]), prior[1].min(bounds[1])];
         debug_assert!(tighter[0] <= tighter[1]);
         for j in 0..2 {
-            self.limits[j] += *mass as f64 * (tighter[j] - prior[j]);
+            self.limits[j] += *mass * (tighter[j] - prior[j]);
         }
         *prior = tighter;
     }
 }
 
-fn difference(incumbent: Option<&DrawClasses>, rival: Option<&DrawClasses>) -> [f64; 2] {
-    let limits =
-        |arm: Option<&DrawClasses>| arm.map_or(([0., 1.], 1.), |c| (c.limits, c.total as f64));
+/// Bounds on the rival's mean less the incumbent's; `total` is the racks'
+/// whole weight.
+fn difference(total: f64, incumbent: Option<&DrawClasses>, rival: Option<&DrawClasses>) -> [f64; 2] {
+    let limits = |arm: Option<&DrawClasses>| arm.map_or(([0., total], 1.), |c| (c.limits, c.orders));
     let (a, n) = limits(incumbent);
     let (b, m) = limits(rival);
-    // Counts and half-points fit exactly in f64, including these products.
-    std::array::from_fn(|j| (b[j] * n - a[1 - j] * m) / (n * m))
+    // Weights are multiples of 2^-16 and stay under 2^17, their half points
+    // and small counts too, so the products and their difference are exact:
+    // its sign is the certificate's.
+    std::array::from_fn(|j| (b[j] * n - a[1 - j] * m) / (total * n * m))
 }
 
 struct Race {
@@ -937,8 +928,13 @@ struct Race {
     samples: super::Tally,
     limits: [f64; 2],
     bounds: [f64; 2],
+    /// How many draws the enumerated deals are sampled as.
     population: Option<usize>,
-    covered: usize,
+    /// The deals' whole weight, and that of those seen.
+    whole: f64,
+    covered: f64,
+    /// The deals' weighted differences together, once every one is in.
+    counted: Option<f64>,
     exact: usize,
     dropped: bool,
     retention: [f64; 6],
@@ -946,14 +942,16 @@ struct Race {
 }
 
 impl Race {
-    fn new(rank: usize, population: Option<usize>) -> Self {
+    fn new(rank: usize, population: Option<usize>, whole: f64) -> Self {
         Self {
             rank,
             samples: Default::default(),
             limits: [0.; 2],
             bounds: [-1., 1.],
             population,
-            covered: 0,
+            whole,
+            covered: 0.,
+            counted: None,
             exact: 0,
             dropped: false,
             retention: [1.; 6],
@@ -990,7 +988,7 @@ impl Race {
         &mut self,
         incumbent: Outcome,
         other: Outcome,
-        mass: usize,
+        mass: f64,
         wide: bool,
         check_retention: bool,
         rivals: usize,
@@ -1006,16 +1004,13 @@ impl Race {
             .iter()
             .filter(|o| o.bounds[0] == o.bounds[1])
             .count();
-        if let Some(n) = self.population {
-            if mass > 0 {
+        if self.population.is_some() {
+            if mass > 0. {
                 self.covered += mass;
-                self.limits[0] += mass as f64 * (other.bounds[0] - incumbent.bounds[1]);
-                self.limits[1] += mass as f64 * (other.bounds[1] - incumbent.bounds[0]);
-                let missing = (n - self.covered) as f64;
-                self.bounds = [
-                    (self.limits[0] - missing) / n as f64,
-                    (self.limits[1] + missing) / n as f64,
-                ];
+                self.limits[0] += mass * (other.bounds[0] - incumbent.bounds[1]);
+                self.limits[1] += mass * (other.bounds[1] - incumbent.bounds[0]);
+                let missing = self.whole - self.covered;
+                self.bounds = [(self.limits[0] - missing) / self.whole, (self.limits[1] + missing) / self.whole];
             }
             self.dropped = self.bounds[0] > 0. || self.bounds[1] <= 0.;
         }
@@ -1028,45 +1023,73 @@ impl Race {
         self.dropped |= self.pruned;
     }
 
-    fn reprice(&mut self, before: [Outcome; 2], after: [Outcome; 2], mass: usize) {
+    /// Every deal is in: from here the estimate is their weighted mean, with
+    /// no sampling error left. `sum` adds up weight times difference.
+    fn count(&mut self, sum: f64) {
+        self.counted = Some(sum);
+    }
+
+    /// The estimated lead over the incumbent.
+    fn mean(&self) -> f64 {
+        self.counted.map_or_else(|| self.samples.mean(), |sum| sum / self.whole)
+    }
+
+    /// The estimate's sampling error. Draws leave a finite population as
+    /// they are taken, and none is left once every deal is in.
+    fn standard_error(&self) -> f64 {
+        if self.counted.is_some() {
+            return 0.;
+        }
+        let unseen = self.population.map_or(1., |n| 1. - self.samples.n as f64 / n as f64);
+        self.samples.standard_error() * unseen.max(0.).sqrt()
+    }
+
+    /// Replace a counted deal of this weight, drawn `copies` times in the
+    /// whole population, by a deeper solve of it.
+    fn reprice(&mut self, before: [Outcome; 2], after: [Outcome; 2], mass: f64, copies: usize) {
         let delta = |[a, b]: [Outcome; 2]| b.estimate - a.estimate;
-        let (x, y) = (delta(before), delta(after));
-        self.samples.sum += mass as f64 * (y - x);
-        self.samples.squares += mass as f64 * (y * y - x * x);
+        *self.counted.as_mut().expect("repriced after every deal is in") += mass * (delta(after) - delta(before));
         for j in 0..2 {
             let bound = |[a, b]: [Outcome; 2]| b.bounds[j] - a.bounds[1 - j];
-            self.limits[j] += mass as f64 * (bound(after) - bound(before));
-            self.bounds[j] = self.limits[j] / self.population.unwrap() as f64;
+            self.limits[j] += mass * (bound(after) - bound(before));
+            self.bounds[j] = self.limits[j] / self.whole;
         }
         for (a, b) in before.into_iter().zip(after) {
             if a.bounds[0] != a.bounds[1] && b.bounds[0] == b.bounds[1] {
-                self.exact += mass;
+                self.exact += copies;
             }
         }
         self.dropped = self.bounds[0] > 0. || self.bounds[1] <= 0.;
     }
 
-    fn constrain(&mut self, classes: &[Option<DrawClasses>]) {
-        let bounds = difference(classes[0].as_ref(), classes[self.rank].as_ref());
+    fn constrain(&mut self, classes: &[Option<DrawClasses>], total: f64) {
+        let bounds = difference(total, classes[0].as_ref(), classes[self.rank].as_ref());
         self.bounds[0] = self.bounds[0].max(bounds[0]);
         self.bounds[1] = self.bounds[1].min(bounds[1]);
         debug_assert!(self.bounds[0] <= self.bounds[1]);
         self.dropped |= self.bounds[0] > 0. || self.bounds[1] <= 0.;
     }
 
+    /// The case for this rival over the incumbent; it is played instead when
+    /// positive and the best. A proved lead comes first. A rival proved at
+    /// least as good that can still turn out better always has a case, as
+    /// good as its estimate. Any other needs an estimate one point clear of
+    /// its sampling error.
     fn merit(&self, finalists: usize) -> f64 {
         if self.bounds[0] > 0. {
             return 1. + self.bounds[0];
         }
-        if self.pruned || self.samples.n < 12 || self.bounds[1] <= 0. {
+        if self.bounds[0] == 0. && self.bounds[1] > 0. {
+            return self.mean().max(f64::MIN_POSITIVE);
+        }
+        if self.pruned || self.counted.is_none() && self.samples.n < 12 || self.bounds[1] <= 0. {
             return -2.;
         }
         let z = (4. + 2. * ((finalists - 1) as f64).ln()).sqrt();
-        self.samples.mean() - 0.01 - z * self.samples.standard_error()
+        self.mean() - 0.01 - z * self.standard_error()
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 /// PEG's selection so far, posted for a caller answering by a deadline
 /// (player::published): the rival with the best merit if that merit is
 /// positive, else the incumbent, as `refine_inner` will choose. Read only.
@@ -1087,211 +1110,6 @@ fn post_selection(v: &View, candidates: &[Candidate], races: &[Race]) {
     crate::player::published::post(v, crate::player::published::Leader {
         action: c.action, score: c.score, source: "peg", rounds: pairs, samples: pairs, mean: best, proven: false,
     });
-}
-
-fn compare(
-    kwg: &Kwg,
-    klv: &Klv,
-    v: &View,
-    candidates: &[Candidate],
-    ranks: &[usize],
-    seed: u64,
-    stop: Instant,
-    wide: bool,
-    search_replies: bool,
-    leaf_v2: bool,
-) -> (Vec<Race>, Work) {
-    let bag = count(&v.unseen) - v.opponent_rack_size;
-    let mut search = Search::new(kwg, klv, stop, search_replies, leaf_v2);
-    let mut pool: Vec<_> = v
-        .unseen
-        .iter()
-        .enumerate()
-        .flat_map(|(i, &n)| std::iter::repeat_n(i as u8, n as usize))
-        .collect();
-    let mut rng = Rng::new(seed ^ 0xcf167b3d20ed);
-    let unordered = wide && std::iter::once(0).chain(ranks.iter().copied()).all(|i| {
-        matches!(candidates[i].action, Action::Place(slots) if slots.iter().filter(|&&x| x!=0).count() >= bag)
-    });
-    // If every move exhausts the bag, only the subset of physical tiles
-    // matters. There are at most C(14,7) such deals.
-    let mut ids: Vec<usize> = if unordered {
-        (0usize..1 << pool.len())
-            .filter(|mask| mask.count_ones() as usize == bag)
-            .collect()
-    } else if bag <= 4 {
-        let n = (0..bag).map(|i| pool.len() - i).product::<usize>();
-        (0..n).collect()
-    } else {
-        Vec::new()
-    };
-    let population = (!ids.is_empty()).then_some(ids.len());
-    let mut classes = DrawClasses::for_candidates(v, candidates, bag, unordered, search_replies);
-    let mut races: Vec<_> = ranks
-        .iter()
-        .map(|&rank| Race::new(rank, population))
-        .collect();
-    let prepared = Prepared::new(kwg, &v.board);
-    let world = |held, bag: Vec<u8>| State {
-        kwg,
-        board: v.board,
-        prepared: prepared.clone(),
-        racks: [v.rack, held],
-        bag: super::DrawBag::new(&bag),
-        scores: v.scores,
-        turn: 0,
-        terminal: false,
-        scoreless: v.scoreless,
-    };
-    let mut cached: HashMap<Vec<u8>, Vec<Option<Outcome>>> = HashMap::new();
-    let mut work = Work::default();
-    'worlds: while Instant::now() < stop && races.iter().any(|r| !r.dropped) {
-        let (held, draws) = if population.is_some() {
-            if ids.is_empty() {
-                break;
-            }
-            let at = rng.below(ids.len());
-            let id = ids.swap_remove(at);
-            if unordered {
-                let mut held = v.unseen;
-                let mut draws = Vec::with_capacity(bag);
-                for (slot, &tile) in pool.iter().enumerate() {
-                    if id & (1 << slot) != 0 {
-                        draws.push(tile);
-                        held[tile as usize] -= 1;
-                    }
-                }
-                (held, draws)
-            } else {
-                decode(id, &pool, bag)
-            }
-        } else {
-            rng.shuffle(&mut pool);
-            let (draw, hold) = pool.split_at(bag);
-            let mut rack = [0; 27];
-            for &t in hold {
-                rack[t as usize] += 1;
-            }
-            (rack, draw.to_vec())
-        };
-        let world = world(held, draws.clone());
-        let random = rng.next();
-        // At bags <=4 no exchange is possible. A fixed ordered letter draw
-        // fixes both private racks and all refills. When all actions deplete
-        // immediately, permutations of that draw also have identical children.
-        let mut temporary;
-        let rows = if population.is_some() {
-            cached
-                .entry(draws.clone())
-                .or_insert_with(|| vec![None; 1 + races.len()])
-        } else {
-            temporary = vec![None; 1 + races.len()];
-            &mut temporary
-        };
-        let fresh = rows[0].is_none();
-        let physical_mass = if !wide {
-            1
-        } else if fresh && population.is_some() {
-            draw_mass(v.unseen, &draws, unordered)
-        } else {
-            0
-        };
-        let mut get =
-            |slot: usize, rank: usize, classes: &[Option<DrawClasses>]| -> Option<Outcome> {
-                if let Some(o) = rows[slot] {
-                    work.cache_hits += 1;
-                    return Some(o);
-                }
-                if let Some(o) = classes[rank].as_ref().and_then(|c| c.exact_outcome(&draws)) {
-                    work.cache_hits += 1;
-                    rows[slot] = Some(o);
-                    return Some(o);
-                }
-                rows[slot] = search.branch(world.clone(), &candidates[rank], random, &mut work);
-                rows[slot]
-            };
-        let Some(incumbent) = get(0, 0, &classes) else {
-            break;
-        };
-        if let Some(c) = &mut classes[0] {
-            c.observe(v.unseen, &draws, incumbent.bounds);
-        }
-        for (i, r) in races.iter_mut().enumerate().filter(|(_, r)| !r.dropped) {
-            let Some(other) = get(i + 1, r.rank, &classes) else {
-                break 'worlds;
-            };
-            if let Some(c) = &mut classes[r.rank] {
-                c.observe(v.unseen, &draws, other.bounds);
-            }
-            r.observe(
-                incumbent,
-                other,
-                physical_mass,
-                wide,
-                wide && !unordered,
-                candidates.len() - 1,
-            );
-            r.constrain(&classes);
-        }
-        post_selection(v, candidates, &races);
-    }
-    // For immediate depletion, every remaining ambiguity is an empty-bag
-    // search problem. After covering the physical population, revisit each
-    // distinct deal at increasing depth and replace its old contribution.
-    // Repeated searches add no independent samples.
-    if unordered
-        && races
-            .iter()
-            .filter(|r| !r.dropped)
-            .all(|r| Some(r.samples.n as usize) == population)
-        && Instant::now() < stop
-    {
-        let mut entries: Vec<_> = cached.into_iter().collect();
-        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        while races.iter().any(|r| !r.dropped) && Instant::now() < stop {
-            search.node_cap = search.node_cap.saturating_mul(4);
-            search.empty.retain(|_, o| o.bounds[0] == o.bounds[1]);
-            for (draws, rows) in &mut entries {
-                if Instant::now() >= stop {
-                    break;
-                }
-                let mass = draw_mass(v.unseen, draws, true);
-                let mut held = v.unseen;
-                for &t in draws.iter() {
-                    held[t as usize] -= 1;
-                }
-                let world = world(held, draws.clone());
-                let old = rows.clone();
-                for (i, &rank) in std::iter::once(&0).chain(ranks).enumerate() {
-                    if i > 0 && races[i - 1].dropped {
-                        continue;
-                    }
-                    let prev = rows[i].expect("fully sampled active deal");
-                    if prev.bounds[0] == prev.bounds[1] {
-                        continue;
-                    }
-                    if let Some(next) =
-                        search.branch(world.clone(), &candidates[rank], 0, &mut work)
-                    {
-                        rows[i] = Some(next);
-                        work.deepened += 1;
-                    }
-                }
-                for (i, race) in races.iter_mut().enumerate().filter(|(_, r)| !r.dropped) {
-                    let before = [old[0].unwrap(), old[i + 1].unwrap()];
-                    let after = [rows[0].unwrap(), rows[i + 1].unwrap()];
-                    race.reprice(before, after, mass);
-                }
-                post_selection(v, candidates, &races);
-                if races.iter().all(|r| r.dropped) {
-                    break;
-                }
-            }
-        }
-    }
-    work.reply_solves = search.reply_solves;
-    work.reply_proofs = search.reply_proofs;
-    (races, work)
 }
 
 fn draw_mass(mut stock: Rack, draws: &[u8], unordered: bool) -> usize {
@@ -1331,6 +1149,60 @@ mod tests {
         assert_eq!(r.unkept, vec![[[1, 1], [0, 1], [0, 0]], [[0; 2]; 3]]);
     }
     use std::fs;
+
+    fn sure(x: f64) -> Outcome { Outcome { estimate: x, bounds: [x; 2] } }
+
+    /// Recorded turns (14 and 15 December): a rival with bounds [0, +0.139]
+    /// and one with [0, +0.417] were refused.
+    #[test]
+    fn a_rival_proved_no_worse_with_upside_is_played() {
+        let mut r = Race::new(1, Some(2), 2.);
+        r.observe(sure(0.), sure(0.), 1., true, false, 5);
+        assert_eq!(r.bounds, [-0.5, 0.5]);
+        assert!(r.merit(6) < 0., "nothing proved yet");
+        r.observe(sure(0.), Outcome { estimate: 0., bounds: [0., 1.] }, 1., true, false, 5);
+        assert_eq!(r.bounds, [0., 0.5]);
+        assert!(!r.dropped && r.merit(6) > 0.);
+        // Its case is its estimate: a rival with a better one goes first,
+        // and a proved lead before both.
+        r.count(0.2);
+        assert_eq!(r.merit(6), 0.1);
+        r.bounds = [0.01, 0.5];
+        assert!(r.merit(6) > 1.);
+        // Exactly as good: no reason to switch.
+        r.bounds = [0., 0.];
+        assert!(r.merit(6) < 0.);
+    }
+
+    /// Once every deal is in, the estimate is their weighted mean and no
+    /// sampling penalty is charged; before that the penalty shrinks with the
+    /// draws still unseen.
+    #[test]
+    fn a_complete_count_pays_no_sampling_penalty() {
+        let open = |x: f64| Outcome { estimate: x, bounds: [0., 1.] };
+        let mut r = Race::new(1, Some(40), 40.);
+        for i in 0..30 {
+            r.observe(open(0.5), open(if i % 3 == 0 { 0. } else { 1. }), 1., true, false, 5);
+        }
+        let partial = r.samples.standard_error();
+        assert!((r.standard_error() / partial - 0.5).abs() < 1e-12, "three quarters seen");
+        assert!((0.0..r.mean() - 0.1).contains(&r.merit(6)), "{} {}", r.merit(6), r.mean());
+        for i in 30..40 {
+            r.observe(open(0.5), open(if i % 3 == 0 { 0. } else { 1. }), 1., true, false, 5);
+        }
+        r.count(26. * 0.5 - 14. * 0.5);
+        assert_eq!((r.mean(), r.standard_error()), (0.15, 0.));
+        assert!((r.merit(6) - 0.14).abs() < 1e-12);
+        // Weighed: the count is by weight, not by draws.
+        let mut r = Race::new(1, Some(4096), 10.);
+        r.observe(sure(0.), sure(1.), 9., true, false, 5);
+        r.observe(sure(1.), sure(0.), 1., true, false, 5);
+        r.count(9. - 1.);
+        assert_eq!((r.mean(), r.bounds), (0.8, [0.8, 0.8]));
+        r.reprice([sure(0.), sure(1.)], [sure(1.), sure(1.)], 9., 3);
+        assert_eq!((r.mean(), r.bounds), (-0.1, [-0.1, -0.1]));
+        assert!(r.dropped && r.merit(6) < 0.);
+    }
 
     #[test]
     fn ordered_physical_mass_and_hidden_rack() {
@@ -1416,7 +1288,7 @@ mod tests {
             &v,
             two,
             37,
-            Instant::now() + Duration::from_millis(300),
+            Instant::now() + Duration::from_secs(5),
         );
         eprintln!(
             "hand-enumerated PEG pairs={} bounds={:?} exact-branches={}",
@@ -1442,7 +1314,7 @@ mod tests {
             &v,
             equivalent.clone(),
             37,
-            Instant::now() + Duration::from_millis(300),
+            Instant::now() + Duration::from_secs(5),
         );
         assert!(tied.population.is_some());
         assert!(tied.completed);

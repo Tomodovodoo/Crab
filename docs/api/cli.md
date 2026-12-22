@@ -6,12 +6,15 @@ crab --version | version
 crab --help | -h | help
 ```
 
-One executable holds every mode. It is the `crab-arena` binary. Called
-`crab`, or given a mode as its first argument, it runs the modes below; any
-other first argument runs Crab's research commands, which are not part of
-this interface. An unknown first argument such as `crab no-such-mode` is
-therefore not a usage error of this interface: the research commands answer
-it with their own usage on stderr (`Error: ...`) and exit status 1.
+This page is for programs that start Crab. It covers the modes with a protocol, and the options,
+word lists, exit codes and environment that all commands share. The commands for people, such as
+`crab sim` and `crab review`, are in the [command-line guide](../cli.md). Their `--json` output uses
+the messages of [ndjson.md](ndjson.md) where one fits.
+
+One executable holds everything. Called `crab`, or given a command as its first argument, it is the
+program that these pages describe. An unknown command ends it with exit status 2. Under any other
+name, such as `crab-arena`, a first argument that is no command here runs Crab's research commands,
+which are not part of this interface.
 
 ## Modes
 
@@ -19,15 +22,15 @@ it with their own usage on stderr (`Error: ...`) and exit status 1.
 | --- | --- | --- |
 | `siu` | SIU 0.3 on stdin and stdout | [siu.md](siu.md) |
 | `json` | NDJSON protocol version 1 | [ndjson.md](ndjson.md) |
-| `repl` | The interactive shell, for people. Its output is not a stable interface | [`crab repl` in the CLI guide](../cli.md#crab-repl) |
+| `repl` | The console, for people. Its output is not a stable interface | [The console](../cli.md#the-console) |
 | `analyze` | One analysis, then exit | below |
-| `bot` | Crab's match-runner line protocol (`MODE MS BAG CGP`), for `crab_arena`'s own runners. Its output is not a stable interface, but a history past the end of the game is refused with `game-over` and never played | `crab_arena/src/cli/bot.rs` |
+| `bot` | Crab's match-runner line protocol (`MODE TIME BAG CGP`, [`crab bot`](../cli.md#crab-bot)), for `crab_arena`'s own runners. Its output is not a stable interface, but a history past the end of the game is refused with `game-over` and never played | `crab_arena/src/cli/bot.rs` |
 
-With no mode, or with `repl`, `crab` opens the REPL when stdin is a
+With no mode, or with `repl`, `crab` opens the console (the REPL) when stdin is a
 terminal. Otherwise (`crab repl` included) it reads the first line and
 decides: a line starting `{` selects `json`, an SIU
 command (`siu`, `isready`, `setoption`, `position`, `go`, `siunewgame`,
-`quit`) selects `siu`, and `MODE MS BAG CGP` selects `bot`. Anything else
+`quit`) selects `siu`, and `MODE TIME BAG CGP` selects `bot`. Anything else
 selects the REPL. A host should name the mode. Macondo starts its engine with
 no arguments, which is why sniffing exists.
 
@@ -51,7 +54,7 @@ They apply to every mode, and may come in any order after the mode.
 | `--cgp CGP` | The position |
 | `--gcg FILE` and `--turn N` | A game, and the turn to analyse ([formats.md](formats.md#gcg)) |
 | `--movetime MS` | Search time (default 10000 when neither this nor `--worlds` is given) |
-| `--worlds N` | Stop once the leader has N worlds at the current level |
+| `--worlds N` | Stop once the leader has N rollouts: first-level ones unless `--max-level` is given |
 | `--multipv N` | Lines to analyse closely (default 5) |
 | `--show N` | Lines to print (default `--multipv`) |
 | `--moves M,M,...` | Analyse only these moves, in SIU or GCG notation |
@@ -65,22 +68,52 @@ They apply to every mode, and may come in any order after the mode.
 An option crab does not know, a missing value, or an invalid value ends crab
 with exit status 2 before it reads any input.
 
+## Time
+
+Every mode that plays a turn takes the same three clocks, in whole ms: a time
+for this move, the player's game clock with an optional increment, or both,
+where the time per move is a cap. One allocator divides a game clock on every
+interface.
+
+| | SIU `go auto` | NDJSON `play` | REPL `play` | `bot` TIME |
+| --- | --- | --- | --- | --- |
+| Time per move | `movetime 5000` | `"movetime":5000` | `5000` or `movetime 5000` | `5000` or `movetime=5000` |
+| Left on the clock | `x-crab-time 300000` | `"time":300000` | `time 300000` | `time=300000` |
+| Increment | `x-crab-inc 2000` | `"inc":2000` | `inc 2000` | `inc=2000` |
+| Starting clock (optional) | `x-crab-basetime 300000` | `"basetime":300000` | `basetime 300000` | `basetime=300000` |
+| None given | 10000 ms | 5000 ms | 5000 ms | refused |
+| Ready to play | `readyok` after `isready` | `readyok` after `isready` | `ready: …` after `ready` | `crab: ready: …` on stderr |
+| Report | `info x-crab-turn …` | `"clock":{…}` | last line of the answer | `ARENA_CLOCK …` |
+
+- A turn's time runs from the moment its command arrives. Loading counts
+  against it, and the report says how much it took. The REPL is the
+  exception: it loads first, says so, and starts the clock when it is ready.
+- A flag that is down (`time` zero or negative) is answered at once. Other
+  negative numbers, fractions, words, and an increment or a starting clock
+  without a clock are refused. Numbers above 10^12 are read as 10^12.
+- The answer comes when it is due, with the best move the search has found by
+  then, or the best static move if there is none.
+  [Partial answers](siu.md#partial-answers) and the
+  [clock report](siu.md#clock-report) have the details.
+
 ## Exit codes
 
 | Status | Meaning |
 | --- | --- |
 | 0 | Success. `quit` and the end of input both end a session with 0 |
 | 1 | A runtime error outside a protocol session |
-| 2 | Usage: an unknown option of a mode, a missing or invalid option value |
-| 3 | Word lists not found, unreadable or invalid, at startup of `analyze` (for the lexicon the position names, or `--lexicon` when it names none) or `bot` (`--lexicon`, before its first row) |
-| 4 | A weights file named explicitly (`CRAB_SPATIAL_LEAF_MODEL`) is missing. Crab's research match commands also exit 4 when the hybrid's weights are unavailable, unless given `--allow-cpu-fallback` |
+| 2 | Usage: an unknown command or option, a missing or invalid option value |
+| 3 | A word list that is not on this computer and cannot be fetched, or is unreadable or invalid, in a command that needs one (for the lexicon the position names, or `--lexicon` when it names none) or in `bot` (`--lexicon`, before its first row) |
+| 4 | A weights file named explicitly (`CRAB_SPATIAL_LEAF_MODEL`) is missing, or `crab fetch` cannot get a network file. Crab's research match commands also exit 4 when the hybrid's weights are unavailable, unless given `--allow-cpu-fallback` |
+| 5 | `crab check`: at least one word is not valid |
+| 130 | `crab review`, ended with Ctrl-C |
 
 On any status other than 0, crab writes `crab: error: <code> <detail>` to
 stderr. The code is the one the protocols use (`data-not-found`,
-`weights-unavailable`, ...); for data-not-found, the folders searched follow
-on later lines. Inside an SIU or NDJSON session, errors are protocol
+`weights-unavailable`, ...). For `data-not-found` the text says why the list
+could not be fetched and what to do. Inside an SIU or NDJSON session, errors are protocol
 messages and never end the process. `crab siu` and `crab json` load word
-lists lazily, at the first position or setting that names a lexicon, so a
+lists lazily, at the first `isready`, or position or setting that names a lexicon, so a
 missing lexicon is a protocol error there (`info string error
 data-not-found`, or an NDJSON `error`), not exit status 3. The REPL also
 loads lazily and reports a missing lexicon as a message, exiting 0. Options
@@ -94,17 +127,20 @@ are checked before anything is loaded, so a usage error is always status 2.
 | `CRAB_KWG`, `CRAB_KLV` | A `.kwg` and `.klv2` named directly, used as a pair when both file stems are the lexicon asked for ([Word lists](#word-lists)) |
 | `CRAB_WEIGHTS_DIR` | Where the hybrid's verified weights are looked for and saved to, in place of the user cache ([Weights](#weights)) |
 | `CRAB_WEIGHTS_URL` | Download base URL for the weights (default: the release named in `crab_arena/weights.json`) |
-| `CRAB_OFFLINE` | Any value except empty or `0`: never download weights |
+| `CRAB_OFFLINE` | Any value except empty or `0`: never fetch anything, word lists and weights alike |
+| `CRAB_LEXICA_DIR` | Crab's own folder of word lists, in place of the user's data folder |
+| `CRAB_LEXICON_URL` | Another address with the published `LEX.kwg` and `LEX.klv2` files, `https://` or `file://` |
+| `CRAB_GPU_DIR` | Where `crab setup gpu` puts NVIDIA's libraries, and where Crab looks for them first |
 | `CRAB_SPATIAL_LEAF_MODEL` | A checkpoint file for the hybrid, used instead of the verified release weights. Provenance names it by its SHA-256 prefix (`model=<sha8>`) |
-| `APPDATA`, `LOCALAPPDATA`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `HOME`, `USERPROFILE` | Where the config file, caches and Macondo/MAGPIE data are looked for, as each system keeps them |
+| `APPDATA`, `LOCALAPPDATA`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `HOME`, `USERPROFILE` | Where the config file, Crab's own folders, the caches and other programs' word lists are, as each system keeps them |
 
 Other `CRAB_*` variables in the source belong to research commands and tests.
 They do not affect the modes on this page.
 
 ## Word lists
 
-Crab ships no word lists. For lexicon `LEX` it needs `LEX.kwg` and
-`LEX.klv2`, and takes the first folder holding both, in this order:
+For lexicon `LEX`, Crab needs a word graph `LEX.kwg` and leave values `LEX.klv2`. The program
+contains neither. It takes the first place that holds both, in this order:
 
 1. `--data`. SIU's `DataPath` replaces it for the session, and setting it
    drops the loaded data and the position;
@@ -115,16 +151,32 @@ Crab ships no word lists. For lexicon `LEX` it needs `LEX.kwg` and
    Windows, `~/Library/Application Support/crab/config.toml` on macOS,
    `$XDG_CONFIG_HOME/crab/config.toml` (or `~/.config/...`) on Linux;
 5. `data/` beside the executable, then `./data`;
-6. Macondo 1.0's `data-path` from its `config.yaml`, then Macondo's default
-   data folder (`%LOCALAPPDATA%\Macondo\data`,
-   `~/Library/Application Support/Macondo/data`, `~/.local/share/macondo/data`);
-7. MAGPIE's data folder: `%LOCALAPPDATA%\MAGPIE\data` on Windows,
-   `~/.magpie/data` elsewhere;
-8. for each `magpie` or `macondo` executable on `PATH`, `data/` beside it,
-   then `data/` in its parent folder.
+6. Crab's own folder: `$CRAB_LEXICA_DIR`, else `%LOCALAPPDATA%\crab\lexica`,
+   `~/Library/Application Support/crab/lexica`, or `$XDG_DATA_HOME/crab/lexica`
+   (`~/.local/share/crab/lexica`);
+7. the data folder of an installed Macondo (its config's `data-path`, then its default
+   folder) or MAGPIE, and `data/` beside a `macondo` or `magpie` on `PATH` or one level up.
 
-Within a folder: `lexica/gaddag/LEX.kwg` or `lexica/LEX.kwg`, and
+In Crab's own folder the two files lie side by side. In the others Crab looks for
+`lexica/gaddag/LEX.kwg` or `lexica/LEX.kwg`, and
 `lexica/LEX.klv2`, `lexica/gaddag/LEX.klv2` or `strategy/LEX/leaves.klv2`.
+
+**Fetching.** If no place has the lexicon and it is a published one (`NWL23`, `NWL20`, `NWL18`,
+`CSW24`, `CSW21`, `CSW19`, `ECWL`, or a later edition of NWL or CSW), Crab fetches both files once from
+woogles.io into its own folder and checks their SHA-256. This happens in every mode. A host should know
+three things:
+
+- **When.** At the first `isready`, or the first position or setting that names the lexicon. It takes a few
+  seconds, once per computer. No turn's clock includes it: a clock starts when the fetch has ended.
+- **What Crab says.** SIU gets `info string x-crab-lexica <text>` lines. NDJSON and `bot` say it on stderr only.
+- **When it fails.** The answer is `data-not-found`, with the reason. Crab never plays with
+  another lexicon than the one asked for. A failed fetch is not tried again for a minute.
+
+`crab fetch LEX` fetches ahead of time, and `CRAB_OFFLINE=1` turns fetching off. Who owns these lists is
+in [the guide](../cli.md#word-lists).
+
+**A word list without `LEX.klv2`**, such as one from `crab import`, plays with general leave values until
+`crab leaves LEX` makes its own.
 
 ## Rack models
 
@@ -134,8 +186,8 @@ How sampled worlds deal the opponent's unknown tiles. Every mode runs
 | Model | Meaning |
 | --- | --- |
 | `uniform` | Uniformly from the unseen tiles |
-| `bayesian[:T]` | The default. RackNet's proposal of what the opponent kept after their last move, reweighed while the search runs by how likely that move was from each rack (a softmax over their candidate moves at temperature T, 3 by default). The proposal is RackNet V2 where its weights match the word lists (manifest key `racknet`), else V1. Both need the NWL23 files that Macondo or MAGPIE install. With other files the reweighing starts from uniform draws of the unseen tiles. A fallback is reported once on stderr. T is a plain positive decimal (`3`, `0.5`, `.5`) |
-| `racknet` | The learned rack model, with uniform deals mixed in 5% of the time. RackNet V2 is a download, V1 is built in, and both need the NWL23 files that Macondo or MAGPIE install. With other files every deal is uniform |
+| `bayesian[:T]` | The default. RackNet's proposal of what the opponent kept after their last move, reweighed while the search runs by how likely that move was from each rack (a softmax over their candidate moves at temperature T, 3 by default). The proposal is RackNet V2 where its weights match the word lists (manifest key `racknet`), else V1. Both need NWL23 as Crab downloads it, or the NWL23 files of Macondo or MAGPIE. With other files the reweighing starts from uniform draws of the unseen tiles. A fallback is reported once on stderr. T is a plain positive decimal (`3`, `0.5`, `.5`) |
+| `racknet` | The learned rack model, with uniform deals mixed in 5% of the time. RackNet V2 is a download, V1 is built in, and both need NWL23 as Crab downloads it, or the NWL23 files of Macondo or MAGPIE. With other files every deal is uniform |
 
 Known opponent tiles (a CGP's opponent rack field, and the pins below) are
 dealt in every world, whatever the model.

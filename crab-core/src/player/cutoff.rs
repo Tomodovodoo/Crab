@@ -115,6 +115,7 @@ pub mod joint;
 pub mod greedy;
 pub mod top_two;
 pub mod inject;
+pub mod prior;
 mod refills;
 /// One common physical deal per round. A round contributes only when every
 /// surviving candidate has a native settlement or a complete D3 prediction.
@@ -286,7 +287,9 @@ pub fn search_d3_encoded<T: Send>(
 }
 
 /// Fixed-depth rollout allocation. Both schedules eliminate only in timed play.
-/// Halving spends one share of the remaining time on each remaining stage.
+/// Halving spends one share of the remaining time on each remaining stage, and
+/// ranks by what static equity says of a move until its worlds outweigh that
+/// ([`prior`]). The last two are never cut on the clock.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Allocation {
     Confidence,
@@ -299,7 +302,8 @@ pub enum StopReason {
     RoundLimit,
     OnlyCandidate,
     Separated,
-    Halved,
+    /// More worlds would not pay: see [`prior::STAKE`].
+    Settled,
 }
 
 pub struct Cut {
@@ -613,20 +617,30 @@ fn race<T: Send>(
     // Settle a single fallback world first. Once costs are observed, fill
     // up to two CPU batches per wave without crossing an elimination look.
     let mut seconds_per_branch = 0.;
+    let stages = |arms: usize| arms.next_power_of_two().ilog2().max(1);
     let stage_end = |arms: usize| {
         let now = Instant::now();
-        let stages = arms.next_power_of_two().ilog2().max(1);
-        now + until.saturating_duration_since(now) / stages
+        now + until.saturating_duration_since(now) / stages(arms)
     };
     let valuation = pipeline.as_ref().map(|p| p.valuation);
+    // Where no net values a line, crab-deep-v2's own curve does.
+    let own_curve = native || matches!(valuation, Some(greedy::Valuation::NativeReference { .. }));
     let halving = prune && allocation == Allocation::SuccessiveHalving;
+    // The clocked race ranks a move by its static estimate until its worlds
+    // outweigh it. Fixed work reports the plain means.
+    let statics = (halving && !fixed_pruning).then(|| prior::Statics::new(view, &candidates));
+    // Effective worlds a sampled world, below one under unequal weights.
+    let mut trust = 1.;
+    let estimate = |i: usize, mean: f64, samples: u64, trust: f64| {
+        statics.as_ref().map_or(mean, |s| s.estimate(i, mean, trust * samples as f64))
+    };
     let mut next_cut = if halving { stage_end(k) } else { until };
     let mut stage_start = 0;
     let mut rows = Vec::with_capacity(batch_size);
     let mut slots = Vec::with_capacity(batch_size);
     let mut mp = Vec::with_capacity(batch_size);
     let cancelled = |t: &Option<&mut RaceTrace>| {
-        t.as_ref().and_then(|t| t.cancel.as_ref()).is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        t.as_ref().and_then(|t| t.cancel.as_ref()).is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) || super::published::answered()
     };
     while rounds < max_rounds && (allocator.is_some() || Instant::now() < until) && !cancelled(&trace) {
         let wave_start = Instant::now();
@@ -803,12 +817,13 @@ fn race<T: Send>(
                     let odds: f64 = x.iter().zip(weights).map(|(a, b)| a * b).sum();
                     1. / (1. + (-odds).exp())
                 }
+                _ if own_curve => state.match_points(klv, &kept),
                 _ => super::match_expectation::value(base, state.bag.len(), state.turn, state.terminal),
             };
             let native_mp = match valuation {
                 Some(greedy::Valuation::NativeReference { total_plies }) if total_plies > plies => {
                     state.clone().finish_rollout(klv, kept, &mut draws, total_plies - plies,
-                        Some(until), None, super::FixedObjective::MatchExpectation)?
+                        Some(until), None, super::FixedObjective::WinCurve)?
                 }
                 _ => native_mp,
             };
@@ -873,7 +888,7 @@ fn race<T: Send>(
                         (rack, bag, seed, true)
                     };
                     pipe.run(&mut scored, &mut active, max_rounds, leaf_cap, batch_size, pack, workers,
-                        until, timing.unwrap(), stopping, None, deal, rollout)
+                        until, timing.unwrap(), stopping, statics.as_ref(), None, deal, rollout)
                 }
                 Some(w) => {
                     // Draws are traced in deal order; each new leave is
@@ -894,8 +909,9 @@ fn race<T: Send>(
                             (rack, bag, seed, true)
                         };
                         pipe.run(&mut scored, &mut active, max_rounds, leaf_cap, batch_size, pack, workers,
-                            until, timing.unwrap(), stopping, Some(&mut snis), deal, rollout)
+                            until, timing.unwrap(), stopping, statics.as_ref(), Some(&mut snis), deal, rollout)
                     });
+                    trust = prior::trust(&snis.book);
                     pipe.snis = Some(crate::belief::snis::Report::of(&snis.book, w));
                     result
                 }
@@ -1078,27 +1094,36 @@ fn race<T: Send>(
                 }
             }
         }
+        // A few thousand worlds outweigh the static estimate whatever their
+        // weights, and the sum behind this figure grows with them.
+        if weigher.is_some() && rounds <= 4096 {
+            trust = prior::trust(&book);
+        }
+        let value = |i: usize| estimate(i, candidates[i].mean + root_offset(i), candidates[i].samples, trust);
         // The leader after this wave, for a caller answering by a deadline
         // (player::published). Read only: the search is the same without it.
         if super::published::wanted() {
-            let leader = (0..k)
-                .filter(|&i| active[i] && candidates[i].samples > 0)
-                .max_by(|&i, &j| (candidates[i].mean + root_offset(i))
-                    .total_cmp(&(candidates[j].mean + root_offset(j))));
-            if let Some(i) = leader {
+            if let Some(i) = prior::best((0..k).filter(|&i| active[i]), value) {
                 let c = &candidates[i];
                 super::published::post(view, super::published::Leader {
                     action: c.action, score: c.score, source: "race", rounds, samples: c.samples, mean: c.mean, proven: false,
                 });
             }
         }
+        if statics.is_some() && k == 1 {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.stop = StopReason::OnlyCandidate;
+            }
+            break;
+        }
         let paired_look = rounds % 24 == 0 && (rounds / 24).is_power_of_two();
         if prune && paired_look {
-            let leader = (0..k)
-                .filter(|&i| active[i])
-                .max_by(|&i, &j| (candidates[i].mean + root_offset(i))
-                    .total_cmp(&(candidates[j].mean + root_offset(j))))
-                .unwrap();
+            let live = (0..k).filter(|&i| active[i]);
+            let leader = if statics.is_some() {
+                prior::best(live, value)
+            } else {
+                live.max_by(|&i, &j| value(i).total_cmp(&value(j)))
+            }.unwrap();
             for (i, on) in active.iter_mut().enumerate() {
                 let look = (rounds / 24).ilog2();
                 let offset = root_offset(leader) - root_offset(i);
@@ -1120,13 +1145,40 @@ fn race<T: Send>(
             if survivors == 1 {
                 break;
             }
+            if statics.is_some() {
+                let stake: f64 = (0..k).filter(|&i| active[i] && i != leader).map(|i| {
+                    let (_, _, se) = pairs.gap(leader, i);
+                    prior::at_stake(value(leader) - value(i), se / trust.sqrt())
+                }).sum();
+                if rounds >= prior::SETTLING_WORLDS && stake < prior::STAKE {
+                    if let Some(trace) = trace.as_deref_mut() {
+                        trace.stop = StopReason::Settled;
+                    }
+                    break;
+                }
+                if stages(survivors) < stages(active_count) {
+                    // Separation did the work of one or more timed cuts. The
+                    // survivors share all the time left, not the end of the
+                    // larger field's stage.
+                    stage_start = rounds;
+                    next_cut = next_cut.max(stage_end(survivors));
+                }
+            }
         }
-        let cut_due = if fixed_pruning {
-            paired_look && active.iter().filter(|&&live| live).count() > 2
-        } else {
-            halving && rounds - stage_start >= 2 && Instant::now() >= next_cut
-        };
-        if cut_due {
+        // Several cuts can fall due at once: a field too wide for the time left
+        // comes down to one that can be told apart before its next cut.
+        loop {
+            let arms = active.iter().filter(|&&live| live).count();
+            let due = arms > 2 && if fixed_pruning {
+                paired_look
+            } else {
+                let left = next_cut.saturating_duration_since(Instant::now()).as_secs_f64();
+                let shown = (rounds - stage_start) as f64 + left / (seconds_per_branch * arms as f64);
+                halving && (left == 0. || shown < prior::STAGE_WORLDS)
+            };
+            if !due {
+                break;
+            }
             // Every survivor has seen the same worlds. Ranking their means
             // therefore ranks paired differences against any common leader.
             let mut order: Vec<_> = (0..k).filter(|&i| active[i]).collect();
@@ -1153,20 +1205,16 @@ fn race<T: Send>(
                     _ => prior.map_or(c.mean, |p| blended_root_mean(c, p[i])),
                 }
             };
-            order.sort_by(|&a, &b| mean(b).total_cmp(&mean(a)));
+            let value = |i: usize| estimate(i, mean(i), candidates[i].samples, trust);
+            order.sort_by(|&a, &b| value(b).total_cmp(&value(a)));
             let keep = order.len().div_ceil(2);
             for &i in &order[keep..] {
                 active[i] = false;
             }
             if let Some(trace) = trace.as_deref_mut() {
-                if keep < order.len() {
-                    trace.cut(true, rounds, &active);
-                }
-                if keep == 1 {
-                    trace.stop = if k == 1 { StopReason::OnlyCandidate } else { StopReason::Halved };
-                }
+                trace.cut(true, rounds, &active);
             }
-            if keep == 1 {
+            if fixed_pruning {
                 break;
             }
             stage_start = rounds;
@@ -1179,7 +1227,7 @@ fn race<T: Send>(
         }
         trace.snis = weigher.as_ref().map(|w| crate::belief::snis::Report::of(&book, w));
     }
-    if rounds > 0 && allocator.is_none() {
+    if (rounds > 0 || statics.is_some()) && allocator.is_none() {
         let concurrent = match &evaluation {
             Evaluation::ConcurrentRoot(ready) => ready.points.get().map(|(_, p)| {
                 ready.final_read.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1207,7 +1255,7 @@ fn race<T: Send>(
                     Evaluation::ConcurrentRoot(_) => concurrent.map_or(c.mean, |p| blended_root_mean(&c, p[i])),
                     _ => c.mean,
                 };
-                (active, value, c)
+                (active, estimate(i, value, c.samples, trust), c)
             })
             .collect();
         ranked.sort_by(|a, b| {
@@ -1711,6 +1759,33 @@ mod tests {
         View { board: [0; 225], rack: [0; 27], unseen, opponent_rack_size: 7, scores: [0; 2], scoreless: 0, last: None }
     }
 
+    /// A clocked race stops on evidence or on the clock. When separation thins
+    /// the field early, the larger field's stage end must not halve the last
+    /// two away with time left: it did on a fifth of the turns of a match.
+    #[test]
+    #[ignore = "requires CRAB_KWG and CRAB_KLV English NWL23"]
+    fn a_clocked_race_leaves_no_time_unused_with_two_moves_live() {
+        let read = |key| std::fs::read(std::env::var(key).unwrap()).unwrap();
+        let lex = Kwg::from_bytes(&read("CRAB_KWG")).unwrap();
+        let klv = Klv::from_bytes(&read("CRAB_KLV")).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let grant = Duration::from_millis(300);
+        let mut spent = 0;
+        for (view, seed) in greedy::bench::roots("high") {
+            // The best two and the worst two, which separation removes early.
+            let mut field = crate::player::static_field(&lex, &klv, &view, usize::MAX);
+            field.drain(2..field.len() - 2);
+            let mut trace = RaceTrace { start: Instant::now(), stop: StopReason::Deadline, elapsed: Default::default(),
+                cuts: Vec::new(), snis: None, cancel: None };
+            deep_field(&lex, &klv, &view, field, seed, trace.start + grant, u64::MAX, &pool, None, Some(&mut trace), None, None);
+            if trace.stop == StopReason::Deadline && trace.cuts.iter().any(|c| !c.halving && c.survivors == 0b11) {
+                assert!(trace.start.elapsed() >= grant, "stopped at {:?} of {grant:?}", trace.start.elapsed());
+                spent += 1;
+            }
+        }
+        assert!(spent > 0, "separation left no pair unresolved");
+    }
+
     #[test]
     fn a_dealer_told_nothing_deals_the_worlds_the_race_always_dealt() {
         let view = late_view();
@@ -2167,7 +2242,7 @@ mod tests {
                     5,
                     71,
                     candidates.clone(),
-                    super::super::FixedObjective::MatchExpectation,
+                    super::super::FixedObjective::WinCurve,
                 );
                 for c in &mut candidates {
                     c.samples = 11;

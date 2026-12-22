@@ -19,6 +19,10 @@ pub struct ControlStats {
     pub width: usize,
     pub native_branches: usize,
     pub protected: usize,
+    /// Completed waves of net rollouts, and the time from the screen to the
+    /// end of the last of them, or of the search when none completed.
+    pub waves: u32,
+    pub waves_us: u128,
 }
 
 impl ControlStats {
@@ -33,6 +37,8 @@ pub(super) enum Stage {
     Screen,
     /// Correct with D4. D6 protects a leader only at a subsequent halving cut.
     Search,
+    /// Correct with D4 alone: an analysis that cuts nothing protects nothing.
+    Control,
 }
 
 /// A pool for the wave's native controls beside the reply workers, one per
@@ -71,8 +77,12 @@ pub(super) fn prices(
         return None;
     }
     let len = arms.len();
-    let four = matches!(stage, Stage::Search);
-    let six = !four || len > 2;
+    let four = !matches!(stage, Stage::Screen);
+    let six = match stage {
+        Stage::Screen => true,
+        Stage::Search => len > 2,
+        Stage::Control => false,
+    };
     let prepared = Prepared::new(lex, &view.board);
     let roots: Vec<_> = arms
         .iter()
@@ -123,8 +133,8 @@ pub(super) fn prices(
                     let mut rng = Rng::new(stream);
                     let mut keeps = [s.advance(arm.action, arm.score, *used, &mut rng), [0; 27]];
                     if !s.terminal {
-                        // The hybrid starts at bag 15+, before a draw of at most 7.
-                        debug_assert!(s.bag.len() >= 8);
+                        // A root of 8 tiles or more, before a draw of at most 7.
+                        debug_assert!(!s.bag.is_empty());
                         let mv = crate::profiled!(
                             Replies,
                             replies.best(&s.prepared, s.bag.len(), *dirty)

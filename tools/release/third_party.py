@@ -284,7 +284,7 @@ def render(crates, target, features):
         "crab is licensed under MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE).",
         "It includes the following Rust crates, compiled into the executable",
         f"(target {target or 'host'}, features {features or 'default'}).",
-        "No word list or leave table is included.",
+        "No word list is included.",
         "",
         "Each crate lists its license expression and the license files it ships;",
         "the numbers refer to the texts that follow, each printed once. The list",

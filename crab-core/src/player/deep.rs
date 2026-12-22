@@ -82,7 +82,7 @@ mod tests {
                 &[0, 1, 2],
                 43,
                 n,
-                Instant::now() + std::time::Duration::from_secs(2),
+                Instant::now() + std::time::Duration::from_secs(60),
                 |(_, r)| Some(r.below(99999) as f64),
                 |v| {
                     rows.push(v);

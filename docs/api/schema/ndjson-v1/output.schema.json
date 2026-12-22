@@ -187,7 +187,7 @@
             "null"
           ],
           "minimum": 0,
-          "description": "null only on valued crab-deep-hybrid lines at bag 8+"
+          "description": "null when the search did not measure it; no search leaves it out today"
         },
         "gap_se": {
           "type": [
@@ -195,21 +195,21 @@
             "null"
           ],
           "minimum": 0,
-          "description": "null only on valued crab-deep-hybrid lines at bag 8+"
+          "description": "null when the search did not measure it; no search leaves it out today"
         },
         "spread_gain": {
           "type": [
             "number",
             "null"
           ],
-          "description": "null only on valued crab-deep-hybrid lines at bag 8+"
+          "description": "null when the search did not measure it; no search leaves it out today"
         },
         "final_spread": {
           "type": [
             "number",
             "null"
           ],
-          "description": "null only on valued crab-deep-hybrid lines at bag 8+"
+          "description": "null when the search did not measure it; no search leaves it out today"
         },
         "spread_se": {
           "type": [
@@ -217,7 +217,7 @@
             "null"
           ],
           "minimum": 0,
-          "description": "null only on valued crab-deep-hybrid lines at bag 8+"
+          "description": "null when the search did not measure it; no search leaves it out today"
         },
         "iterations": {
           "type": "integer",
@@ -538,6 +538,10 @@
         "id": {
           "$ref": "#/$defs/id"
         },
+        "search": {
+          "type": "string",
+          "description": "crab-deep-hybrid for the net's own search, else anytime-analysis; new values may be added"
+        },
         "phase": {
           "type": "string",
           "description": "sim, peg-mc or endgame; new values may be added"
@@ -619,6 +623,10 @@
         },
         "id": {
           "$ref": "#/$defs/id"
+        },
+        "search": {
+          "type": "string",
+          "description": "crab-deep-hybrid for the net's own search, else anytime-analysis; new values may be added"
         },
         "phase": {
           "type": "string",
@@ -721,6 +729,20 @@
         },
         "trace": {
           "type": "string"
+        },
+        "clock": {
+          "type": "object",
+          "description": "What the turn did with its time, in ms from the arrival of its play",
+          "properties": {
+            "grant_ms": {"type": "integer", "minimum": 0, "description": "how long the search was meant to run"},
+            "limit_ms": {"type": "integer", "minimum": 0, "description": "when the answer was due"},
+            "elapsed_ms": {"type": "integer", "minimum": 0, "description": "when it answered"},
+            "loading_ms": {"type": "integer", "minimum": 0, "description": "until the word lists and the player were loaded"},
+            "waiting_ms": {"type": "integer", "minimum": 0, "description": "then, until an earlier, stopped search had ended"},
+            "stop": {"type": "string", "description": "time, done, late, stop, loading, busy, spent or error; new values may be added"}
+          },
+          "required": ["grant_ms", "limit_ms", "elapsed_ms", "loading_ms", "waiting_ms", "stop"],
+          "additionalProperties": true
         }
       },
       "required": [
@@ -731,7 +753,8 @@
         "gcg",
         "score",
         "fallback",
-        "trace"
+        "trace",
+        "clock"
       ],
       "additionalProperties": true
     },

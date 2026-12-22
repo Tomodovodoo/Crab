@@ -14,7 +14,7 @@ adds starts with `x-crab-` (`X-Crab-` for options).
 
 ```
 > siu
-< id name Crab 0.1.0
+< id name Crab 0.1.1
 < id author Crab authors
 < id protocol siu 0.3
 < capability gen sim infer endgame peg auto stream stop seed top
@@ -34,8 +34,13 @@ adds starts with `x-crab-` (`X-Crab-` for options).
 ```
 
 Crab loads nothing before `siuok`. It reads its word lists at the first
-`position` (or the first `setoption name Lexicon`), so a host may send `quit`
+`isready` or `position` (or the first `setoption name Lexicon`), so a host may send `quit`
 straight after the handshake to learn the options.
+
+**A word list that is not on this computer.** Crab then fetches it, once per computer
+([cli.md](cli.md#word-lists)), and says so with `info string x-crab-lexica <text>`. `isready` waits
+for it, and no turn's clock includes it. When it cannot be had, `isready` writes `info string error
+data-not-found ...` before `readyok`.
 
 **Loading and `isready`.** `position` reads the word lists before it answers,
 then builds the player in the background, so the reader stays free. `isready`
@@ -61,9 +66,35 @@ x-crab-racknet-resolving …`. A `go sim` adds that line after each progress
 report from then on and as the last line before `bestmove`. The next turn
 after they resolve uses V2.
 
-**Clocks.** A `go`'s `movetime` runs from the moment its line arrives on
-standard input, not from when Crab finishes the command before it. Time spent
-loading the player counts against the turn.
+**Clocks.** Every time a `go` states runs from the moment its line arrives
+on standard input, not from when Crab finishes the command before it. Time
+spent loading the word lists or the player counts against the turn, and the
+turn's answer says how much that was ([Clock report](#clock-report)). Send
+`isready` first and it is nothing.
+
+SIU leaves clocks to the front end. A host that plays a game can still hand
+Crab its clock, in `go auto`:
+
+```
+go auto x-crab-time 300000 x-crab-inc 2000
+go auto x-crab-time 300000 movetime 20000
+```
+
+| Parameter | Meaning, in ms |
+| --- | --- |
+| `movetime <ms>` | The most this move may take. Alone, Crab uses it unless the move is settled sooner |
+| `x-crab-time <ms>` | What is left on the player's clock now, as UCI's `wtime`: this move's increment is not in it yet. Zero or a negative number (overtime) is a flag that is down, and Crab answers at once |
+| `x-crab-inc <ms>` | What the clock gains after each of the player's moves, as UCI's `winc`. Needs `x-crab-time` |
+| `x-crab-basetime <ms>` | The clock the game started on. Optional, and needs `x-crab-time`. Crab divides the time that is left; the starting clock only sizes what it holds back |
+
+With `x-crab-time` Crab decides itself how long the move is worth, and never
+plans past what is left. With `movetime` beside it, `movetime` is a cap.
+Any whole number is accepted, and one above 10^12 (31 years) is read as that.
+Anything else (`1.5`, `soon`, a negative `movetime` or increment, an
+increment with no clock) gets `bad-go` and no search. `go auto` with
+`iterations`, `stopcondition`, `only` or `also` takes the same clock: the
+analysis then gets the time a turn would. The other modes take `movetime`
+only.
 
 **Capabilities.** The modes are `gen`, `sim`, `infer`, `endgame`, `peg` and
 `auto`; the behaviour flags are `stream`, `stop`, `seed` and `top`. The
@@ -75,12 +106,12 @@ pre-endgame ([Results](#results)).
 | Option | Values | Meaning |
 | --- | --- | --- |
 | `Threads` | 1–256 | Search threads. A value outside the range gets `bad-option` |
-| `DataPath` | `;`-separated folders | Where to find `<LEX>.kwg` and `<LEX>.klv2`, in Macondo's or MAGPIE's layout ([cli.md](cli.md#word-lists)). Setting it drops the loaded data |
-| `Lexicon` | a lexicon code | The lexicon for positions without `-lex`. Crab loads it at once, and data that cannot be found gets `data-not-found` |
+| `DataPath` | `;`-separated folders | Where to find `<LEX>.kwg` and `<LEX>.klv2`, in the layout that [cli.md](cli.md#word-lists) describes. Setting it drops the loaded data |
+| `Lexicon` | a lexicon code | The lexicon for positions without `-lex`. Crab loads it at once, fetches it if need be, and answers `data-not-found` if it cannot be had |
 | `LetterDistribution` | `english` | Anything else gets `bad-option` |
 | `EndgameHash` | 1–65536 declared | Any value is accepted, unchecked. Crab sizes its own tables, so a value gets `info string ignored option endgamehash` |
 | `FullRacks` | `true`, `false` (also `1`/`0`, `on`/`off`, `yes`/`no`) | Macondo's option: the opponent holds a full rack of unknown tiles, which is always Crab's model. A false value gets `info string ignored option fullracks`; any other spelling gets `bad-option` |
-| `X-Crab-RackModel` | `uniform`, `bayesian`, `bayesian:<T>`, `racknet` | How sampled worlds deal the opponent's rack ([cli.md](cli.md#rack-models)). `<T>` is a plain decimal (`3`, `0.5`, `.5`); any other spelling, such as `1e2`, `+3` or `3.`, gets `bad-option` and leaves the setting unchanged. `racknet` is the learned rack model. Crab downloads its V2 file on first use and has a small V1 model built in. Both need the NWL23 files that Macondo or MAGPIE install |
+| `X-Crab-RackModel` | `uniform`, `bayesian`, `bayesian:<T>`, `racknet` | How sampled worlds deal the opponent's rack ([cli.md](cli.md#rack-models)). `<T>` is a plain decimal (`3`, `0.5`, `.5`); any other spelling, such as `1e2`, `+3` or `3.`, gets `bad-option` and leaves the setting unchanged. `racknet` is the learned rack model. Crab downloads its V2 file on first use and has a small V1 model built in. Both need NWL23 as Crab downloads it, or the NWL23 files of Macondo or MAGPIE |
 | `X-Crab-Engine` | `crab-deep-v2`, `crab-deep-hybrid` | The player for `go auto` and for analysis at bag 8 and above. The hybrid needs a CUDA build and its verified weights |
 | `X-Crab-Opp-Kept`, `X-Crab-Opp-Drawn`, `X-Crab-Opp-Known` | up to seven tiles, `A`–`Z` in any case and `?`, `.` or `_` for a blank | Pin tiles of the opponent's rack: kept through their last move, drawn after it, or held either way ([cli.md](cli.md#opponent-tiles)). They need a position (`no-position` otherwise) and apply to it; a new `position` clears all three. An empty value or `<empty>` unpins. Pins that do not fit get `bad-position opponent-pins: …` and change nothing. While the bag holds tiles, `go sim` and `go auto` on a position with known opponent tiles write `info string x-crab-opp-rack <display>` after `info string x-crab-known-opponent-tiles conditioned: …`. `go gen` writes neither line, `go infer` refuses the position with `cannot-infer opponent-tiles-known`, and `go endgame` (an empty bag) shows nothing |
 
@@ -127,10 +158,11 @@ seven with tiles in the bag) is refused at `position`
 | Parameter | Modes | Crab |
 | --- | --- | --- |
 | `movetime <ms>` | all | Honoured. `go gen` answers at once whatever it says. Without it `go peg` runs until it is done or stopped |
-| `iterations <n>` | sim, auto | The leader's worlds at the current analysis level. With an empty bag (`go endgame`, or `go auto` at bag 0) it gets `bad-go`: an exact endgame search has no worlds |
+| `x-crab-time <ms>`, `x-crab-inc <ms>`, `x-crab-basetime <ms>` | auto | The player's game clock ([Clocks](#handshake)). In any other mode, `bad-go` |
+| `iterations <n>` | sim, auto | The leader's rollouts, all at level 0. With an empty bag (`go endgame`, or `go auto` at bag 0) it gets `bad-go`: an exact endgame search has no worlds |
 | `candidates <n>` | sim | 1–64. A larger value is clamped to 64 with `info string ignored candidates` |
 | `top <n>` | gen, sim, endgame, peg | Honoured (default 1 for gen and endgame, all for sim and peg) |
-| `stopcondition <pct>` | sim | 50 ≤ pct < 100. At an empty bag it gets `bad-go`, as `iterations` does. Stops once every other move trails the leader by the one-sided normal quantile of pct in paired standard errors on common worlds |
+| `stopcondition <pct>` | sim | 50 ≤ pct < 100. At an empty bag it gets `bad-go`, as `iterations` does. Stops once every other move trails the leader by the one-sided normal quantile of pct in paired sampling errors on common worlds |
 | `seed <n>` | sim, peg, auto | The same seed, build and `threads` give the same worlds. The result repeats only at fixed work (`iterations`, no `movetime`): under `movetime` how much work is done, and so the result, depends on the machine and its load |
 | `threads <n>` | all | This search's threads, clamped to 1–256 (`ignored threads` when clamped) |
 | `only <m> ...`, `also <m> ...` | gen, sim, endgame, peg, auto | Honoured. They make `go auto` an analysis and route it to the classical analyser ([Who analyses](#who-analyses)). In `go peg` every move given is reported, valued or `cut 1` with its reason ([Peg](#peg)) |
@@ -142,10 +174,11 @@ seven with tiles in the bag) is refused at `position`
 | `firstwin` | endgame | `info string ignored firstwin` |
 | `x-crab-interval <ms>` | sim, endgame | Time between progress reports (default 1000, SIU's "about once a second"), clamped to 50–60000 |
 
-With no mode, `auto` is assumed. `go auto` with only `movetime`, or with no
-limit at all, plays the engine's own turn as in a game (10000 ms by default).
-It says `info string mode sim` or `info string mode endgame`, then
-`info x-crab-turn score <points>` and `bestmove`. `go auto` with
+With no mode, `auto` is assumed. `go auto` with only `movetime` or a game
+clock, or with no limit at all, plays the engine's own turn as in a game
+(10000 ms by default). It says `info string mode sim` or `info string mode
+endgame`, then `info x-crab-turn score <points> …` ([Clock
+report](#clock-report)) and `bestmove`. `go auto` with
 `iterations`, `stopcondition`, `only` or `also`, with or without `movetime`,
 is an analysis instead: it runs what `go sim` (bag ≥ 1) or `go endgame`
 (bag 0) would, honours every limit given, and writes `info sim` or
@@ -161,14 +194,14 @@ differ, as the last rows say.
 | Request | Player |
 | --- | --- |
 | `go gen` | No player: the static move list |
-| A game turn (`go auto` with only `movetime`, or no limit) | The `X-Crab-Engine` player. With the CGP naming opponent tiles and tiles in the bag, the classical analyser plays the turn, dealing those tiles in every world |
+| A game turn (`go auto` with only `movetime` or a game clock, or no limit) | The `X-Crab-Engine` player. With the CGP naming opponent tiles and tiles in the bag, the classical analyser plays the turn, dealing those tiles in every world |
 | `go endgame`, and any analysis at bag 0 | The classical endgame search |
 | An analysis at bags 1–7 | The classical analyser |
 | An analysis at bag 8 or more, `X-Crab-Engine crab-deep-v2` | The classical analyser |
-| An analysis at bag 8 or more, `X-Crab-Engine crab-deep-hybrid`, with no opponent tiles known and none of `only`, `also`, `iterations`, `stopcondition`, `candidates` or `depth` | The hybrid (`x-crab-search=crab-deep-hybrid`). The hybrid honours time, `stop` and `x-crab-interval` only |
-| The same with any of those, or with opponent tiles known | The classical analyser, with `info string ignored X-Crab-Engine` |
-| The hybrid selected, its player still building | The unvalued shortlist streams on the interval until the build is done. If the time or `stop` comes first, that unvalued field is the answer |
-| The hybrid selected, its build resolving to `crab-deep-v2` (no usable GPU) | The classical analyser, for the time that is left |
+| An analysis at bag 8 or more, `X-Crab-Engine crab-deep-hybrid` | The hybrid (`x-crab-search=crab-deep-hybrid`), opened by the classical analyser. It takes every limit, `only`, `also`, `candidates` and known opponent tiles |
+| The same with `depth`, or with a `movetime` under 400 | The classical analyser, with `info string ignored X-Crab-Engine` |
+| The hybrid selected, its player still building | The classical analyser, until the build is done. If the time or `stop` comes first, its table is the answer |
+| The hybrid selected, its build resolving to `crab-deep-v2` (no usable GPU) | The classical analyser goes on to the end |
 
 `go sim` at an empty bag and `go endgame` with tiles in the bag get
 `bad-position`.
@@ -201,8 +234,8 @@ info string provenance engine=Crab/<version> leaves=<klv2 file> winpct=crab-nwl2
 An analysis (`go gen`, `go sim`, `go endgame`, and `go auto` with
 `iterations`, `stopcondition`, `only` or `also`) writes it before its first
 result, except a hybrid analysis whose player is still building: its
-unvalued field can stream first ([Who analyses](#who-analyses)). A game
-turn (`go auto` with `movetime` or no limit) writes it at the turn's end, just
+opening can stream first ([Who analyses](#who-analyses)). A game
+turn (`go auto` with `movetime`, a game clock or no limit) writes it at the turn's end, just
 before `bestmove`, because the player may still be loading when the turn
 starts; the turn's `info string mode` and any notes still come first.
 
@@ -216,8 +249,9 @@ starts; the turn's `info string mode` and any notes still come first.
 | A game turn with `X-Crab-Engine crab-deep-hybrid` but without its weights, or without a CUDA device | `x-crab-player=crab-deep-v2 x-crab-fallback=weights-unavailable` or `x-crab-fallback=no-cuda`: crab-deep-v2 played on the CPU, and the session goes on |
 | An analysis with `X-Crab-Engine crab-deep-hybrid` but without its weights or a CUDA device | `x-crab-player=anytime-analysis`, with no `x-crab-search` and no fallback tag: crab-deep-v2's analyser is the classical one. An analysis that started while the player was still building names it when it ends, and only that answer carries the tag: `x-crab-player=anytime-analysis x-crab-fallback=no-cuda` (or `weights-unavailable`) |
 | A game turn with `X-Crab-Engine crab-deep-hybrid` in or after which the GPU failed | `x-crab-player=crab-deep-v2 x-crab-fallback=gpu-failed`: crab-deep-v2 took the time that was left, and plays until Crab is restarted |
-| A hybrid analysis during which the GPU failed | A second provenance line in the final answer, `x-crab-player=anytime-analysis x-crab-fallback=gpu-failed`: the classical analyser took the time that was left. Later analyses carry no tag |
-| An analysis by the hybrid (`X-Crab-Engine crab-deep-hybrid`, bag 8 and above, no `only` or `also`) | `x-crab-player=anytime-analysis model=<sha8> x-crab-search=crab-deep-hybrid` |
+| A hybrid analysis during which the GPU failed | A second provenance line in the final answer, `x-crab-player=anytime-analysis x-crab-fallback=gpu-failed`: the classical analyser took the time that was left. If it had not yet valued its leader on 512 worlds, the hybrid's last table is the answer, under the hybrid's name. Later analyses carry no tag |
+| A hybrid analysis that ended before the hybrid's first wave | A second provenance line, `x-crab-player=anytime-analysis`: the table is the classical opening's |
+| An analysis by the hybrid (`X-Crab-Engine crab-deep-hybrid`, bag 8 and above) | `x-crab-player=anytime-analysis model=<sha8> x-crab-search=crab-deep-hybrid` |
 | Every other analysis | `x-crab-player=anytime-analysis` |
 
 Every analysis is the anytime analysis on the wire. `x-crab-search` names
@@ -225,15 +259,16 @@ the search behind it when that is not the classical analyser, and `model=`
 names the hybrid's checkpoint. The provenance names the player that
 actually searched: a hybrid analysis whose build resolved to `crab-deep-v2`
 has no `model=` or `x-crab-search`. While the hybrid's player is still
-building, its unvalued field can stream before the provenance line, which
-comes once the job knows who searched.
+building, the opening can stream before the provenance line, which comes once
+the job knows who searched.
 
 **gen.** `info gen move <m> score <n> eq <x> leave <tiles>`, best first,
 then any `also` moves outside the top. `eq` is static equity: score plus
-leave value.
+leave value, plus fitted points for the number of tiles a placement plays
+at this bag.
 
-**sim.** These lines are written every `x-crab-interval`, then once more
-after the status line:
+**sim.** These lines are written as soon as the first worlds are in, then
+every `x-crab-interval`, then once more after the status line:
 
 ```
 info progress time <ms> nodes <n> nps <n> iters <n> wp <x> eq <x> best <m> x-crab-level <k> [x-crab-nodecap <n>]
@@ -243,39 +278,36 @@ info sim status <iterations|movetime|threshold|stop|exact> iters <n> rollouts <n
 
 | Key | Meaning |
 | --- | --- |
-| `wp`, `wpse` | Win % for the mover (a draw counts half) and its standard error |
+| `wp`, `wpse` | Win % for the mover (a draw counts half): the leader's, less the move's paired gap to it. `wpse` is its standard error, counting sampling noise, what deeper levels may still change and the finite read of the opponent's rack |
 | `eq`, `eqse` | Expected spread gain: the mover's expected final spread minus the spread now, scored at the rollout horizon with leave values where a rollout stops before the end. This is the quantity Macondo reports as sim equity |
-| `iters` | Worlds this move was valued on at the current analysis level. `rollouts` on the status line, and `nodes` on the progress line, count all levels together |
+| `iters` | Worlds this move was valued on, all levels together; at bags 1 to 4 the opponent's racks priced. `rollouts` on the status line, and `nodes` on the progress line, are the sum over every move |
 | `x-crab-unvalued 1` | No world has valued this move yet: its `wp` and `eq` are the static fallback (50 and its static equity), placeholders and not estimates |
 | `x-crab-spread` | The mover's expected final spread: the spread now plus `eq` |
-| `x-crab-gapse` | Standard error of the paired difference in win % to the leader, on common worlds (0 for the leader) |
-| `x-crab-level` | The analysis level ([how it deepens](../architecture.md#analysis-without-a-time-limit)) |
-| `ply<k>score`, `ply<k>sd`, `ply<k>bingo`, `ply<k>iters` | For each ply k after the move (1 is the opponent's reply) that any of its rollouts reached, up to ply 8: the mean score of the move made there, its sample standard deviation, the share of bingos in %, and how many of the move's `iters` rollouts reached it. They cover the same worlds and level as `iters`. At bags 8 and up the rollout's plies are the replies of the level (five at the default six plies, `depth` of them with `depth`). From one to seven tiles in the bag, and wherever a rollout empties the bag, its plies end at the move that empties it: the endgame after it, solved or played out, counts no ply, so no `ply<k>searched` is written. A move whose rollouts end the game sooner reaches fewer plies |
-| `endgames`, `x-crab-endgamesproved` | Rollouts that reached an empty bag; of those, how many endgame searches finished, so that world's value is exact. At level 0 (node cap 0, `x-crab-nodecap` absent) the endgames are played out with static moves and none is proved. Above it each is searched within the cap, and one the cap stops keeps its static value. With `depth`, rollouts stop after that many plies and reach no endgame. Neither count makes a value or the ranking exact |
+| `x-crab-gapse` | Standard error of the paired difference in win % to the leader (0 for the leader), counting what `wpse` counts. The first line keeps its place until another leads it by one paired sampling error, so a line below it can show a slightly higher `wp` |
+| `x-crab-level` | The deepest analysis level the leader has worlds at ([how it deepens](../architecture.md#analysis-without-a-time-limit)); at bags 1 to 4 the passes the solver finished |
+| `ply<k>score`, `ply<k>sd`, `ply<k>bingo`, `ply<k>iters` | For each ply k after the move (1 is the opponent's reply) that any of its rollouts reached, up to ply 8: the mean score of the move made there, its sample standard deviation, the share of bingos in %, and how many of the move's `iters` rollouts reached it. They cover the same worlds as `iters`. At level 0 of bags 8 and up a rollout's plies are its replies (five at the default six plies, `depth` of them with `depth`). In whole games, and wherever a rollout empties the bag, its plies end at the move that empties it: the endgame after it, solved or played out, counts no ply, so no `ply<k>searched` is written. A move whose rollouts end the game sooner reaches fewer plies. The solver of bags 1 to 4 writes none |
+| `endgames`, `x-crab-endgamesproved` | Rollouts whose endgame was searched under a node cap (levels 1 and up); of those, how many had their win, draw or loss proved. The others were played out with static moves. At bags 1 to 4 the opponent's racks priced, and how many of them the proved part of the result amounts to. Neither count makes a value or the ranking exact |
 
-When the provenance says `x-crab-search=crab-deep-hybrid`, the search measures
-win % only: `wpse`, `eq`, `eqse`, `x-crab-spread` and `x-crab-gapse` are left
-out of its valued lines, never written as placeholders. `iters` is the move's
-own rollouts, and `rollouts` and `nodes` the sum over every candidate. A
-hybrid result that completes after the time limit is dropped, as a game
-turn's is: the answer is what the search had by the limit. Before
-its first rollout finishes, the hybrid reports its shortlist as unvalued
-lines (`x-crab-unvalued 1`, with the static fallback values).
+When the provenance says `x-crab-search=crab-deep-hybrid`, `x-crab-level 0` is
+the classical opening and `x-crab-level 1` the net's own search. At level 1
+`iters` is the worlds the net valued the move on, and `iterations` limits
+those; `rollouts` and `nodes` sum over every move and both levels. Each line's
+`wp` is the leader's less the paired gap, so the order and the values agree. A
+rival takes the first place once it leads by 0.2 or by one standard error,
+whichever is less. `eq` is the spread at the rollout's horizon with leave
+values, as in the classical analysis: the net itself values win % only.
 
-An untimed hybrid analysis (`go sim` with no limit; `iterations` and
-`stopcondition` route to the classical analyser) starts once the hybrid's
-first player build is done,
-usually a few seconds after the first `position`. `stop` and `isready` are
-answered promptly throughout, during that wait as at any other time.
+The hybrid's first player build usually takes a few seconds after the first
+`position`. Analysis, `stop` and `isready` are answered throughout.
 
-The hybrid writes no `ply<k>` keys, and keeps no summary for `result`
-queries.
+At level 1 the hybrid writes no `ply<k>` keys, and keeps no summary for
+`result` queries.
 
 **endgame.** `info progress time <ms> nodes <n> nps <n> depth <d> spread <n>
 best <m>`, then after each level
 
 ```
-info endgame [rank <k>] depth <d> move <m> spread <n> exact <0|1> nodes <n> time <ms> x-crab-field <all|partial> x-crab-ranking <proved|partial> line <m> ...
+info endgame [rank <k>] depth <d> move <m> spread <n> exact <0|1> nodes <n> time <ms> x-crab-field <all|partial> x-crab-ranking <proved|partial> [x-crab-stop <reason>] line <m> ...
 ```
 
 With `top` above 1 or with `also`, ranked lines follow the best one.
@@ -287,21 +319,23 @@ With `top` above 1 or with `also`, ranked lines follow the best one.
 | `exact 1` | This move's own value is proved |
 | `x-crab-field all` | Every legal move is in the list and has been searched |
 | `x-crab-ranking proved` | The field is complete and every value is exact, so the first line is proved the best move. `partial` means it is only the best so far |
+| `x-crab-stop` | On the last lines, why the search ended: `exact`, `movetime`, `stop`, `depth` or `error` |
 
 **auto.** A game turn writes `info string mode <sim|endgame>` and its notes
 when it starts. At its end it writes the provenance line, `info string trace
-<text>` (for people), `info x-crab-turn score <n>`, then `bestmove`. A turn
-ends in one of these ways:
+<text>` (for people), `info x-crab-turn score <n>` with its [clock
+report](#clock-report), then `bestmove`. A turn ends in one of these ways:
 
 | Outcome | Provenance | Trace |
 | --- | --- | --- |
 | Moved: the player chose the move | The player's name | The player's own trace |
 | Loading: the grant ran out while the player was still loading | `static-fallback` | `the best static move: the player was still loading at the deadline` |
-| Stopped: `stop` came before the player finished | `static-fallback` | `the best static move: stopped before the player finished` |
+| Stopped: `stop` came after the search had published a leader | The player's name | `stopped: the search's leader so far: …` ([Partial answers](#partial-answers)) |
+| Stopped: `stop` came before that | `static-fallback` | `the best static move: stopped before the player finished` |
 | Partial: the player ran past its deadline after its search had published a leader | The player's name | `x-crab-partial the search's leader at the deadline: …` ([Partial answers](#partial-answers)) |
 | Overran: the player ran past its deadline before its search published a leader | `static-fallback` | `the best static move: the player ran past its deadline; late turns this session: partial=<n> overran=<n>` |
 | Overran: the player answered without valuing a single world | `static-fallback` | `the best static move: the player ran past its deadline: no world finished in time (<player trace>)`. The move is the player's unsearched first choice |
-| Overran: the grant was spent before the search could start (already when the turn began, or waiting for an earlier, stopped search) | `static-fallback` | `the best static move: the player ran past its deadline: the grant was spent before it could search` |
+| Overran: the time was spent before the search could start | `static-fallback` | `the best static move: the player ran past its deadline: the grant was spent before it could search` |
 | Busy: an earlier, stopped search was still finishing at the deadline | `static-fallback` | `the best static move: x-crab-busy a stopped search was still finishing at the deadline: …`, after `info string x-crab-busy …`. A turn whose clock outlasts the stopped search waits for it and searches |
 | Failed: the search failed | `static-fallback` | `the turn failed: the best static move`, after `info string error x-crab-turn-failed <reason>` |
 
@@ -321,26 +355,39 @@ x-crab-belief-impossible-last-move …`.
 With opponent tiles known and tiles in the bag, the classical analyser plays
 the turn, conditioned on those tiles, and writes `info string
 x-crab-known-opponent-tiles conditioned: every world deals them to the
-opponent` with its notes. Its endings differ:
-
-| Outcome | Provenance | Trace |
-| --- | --- | --- |
-| Moved | The analyser | Its own trace |
-| Stopped: `stop` came during the search | The analyser | `stopped: <its trace>`. The move is its leader so far, valued on the worlds it ran |
-| No world valued any move by the deadline | `static-fallback` | `the best static move: no world finished in time` |
-| Failed | `static-fallback` | as above |
+opponent` with its notes. It ends in the same ways, with
+`x-crab-player=anytime-analysis` where the table says the player's name. When
+no world valued any move in time, the trace is `the best static move: no
+world finished in time`.
 
 Traces are for people and may change; hosts should read the provenance.
 
+### Clock report
+
+A turn says what it did with its time, in ms from the arrival of its `go`:
+
+```
+info x-crab-turn score <n> grant <ms> limit <ms> time <ms> loading <ms> waiting <ms> stop <reason>
+```
+
+| Key | Meaning |
+| --- | --- |
+| `grant` | How long Crab meant the search to run. It may run on towards `limit` while more time could still change the move |
+| `limit` | When the answer was due: `movetime`, or the most the game clock allows this move |
+| `time` | When it answered |
+| `loading` | Of that, how long until the word lists and the player were loaded |
+| `waiting` | Then, how long until an earlier, stopped search had ended |
+| `stop` | Why it ended: `time` (the search ran to its grant), `done` (the search ended by itself), `late` (the search had not returned at the limit), `stop`, `loading`, `busy` or `spent` (the time went on loading, on an earlier search, or before the turn began), `error`. New values may be added |
+
 ### Partial answers
 
-A timed turn's search runs until a little before the deadline: the reserve
-is 5% of the time, between 1 and 20 ms. While it runs, the search publishes
-its current leader. Every native search does this: the race, the hybrid's
-pipelined and halving searches, the pre-endgame search (bags 2 to 7), the
-bag-1 search and the endgame solver. If the player has not answered by the
-deadline, Crab plays the leader the search last published. This answer is
-the partial answer. It is not a static fallback: the provenance names the
+A turn's search runs until a little before its answer is due: the reserve
+is 5% of the time, between 1 and 20 ms (half of it below 2 ms). While it
+runs, the search publishes its current leader. Every native search does this:
+the race, the hybrid's pipelined and halving searches, the pre-endgame solver
+(bags 1 to 4) and refinement (bags 5 to 7), and the endgame solver. If the player has not
+answered 2 ms before the answer is due, Crab plays the leader the search last
+published. This answer is the partial answer. It is not a static fallback: the provenance names the
 player that searched, and the trace reads
 
 ```
@@ -349,15 +396,15 @@ x-crab-partial the search's leader at the deadline: source=<source> rounds=<n> s
 
 | Field | Meaning |
 | --- | --- |
-| `source` | The search that published the leader: `race`, `reply-halving`, `peg`, `one-tile` or `endgame` |
-| `rounds` | How far that search had got: rounds or waves for `race` and `reply-halving`, compared pairs for `peg`, leaves searched for `one-tile`, finished depth for `endgame` |
-| `samples` | Worlds that valued the leader (pairs for `peg`; 0 for `one-tile` and `endgame`, which solve rather than sample) |
+| `source` | The search that published the leader: `race`, `reply-halving`, `pre-endgame`, `peg`, `endgame` or `analysis` |
+| `rounds` | How far that search had got: rounds or waves for `race` and `reply-halving`, finished passes for `pre-endgame`, compared pairs for `peg`, finished depth for `endgame` |
+| `samples` | Worlds that valued the leader (opponent racks for `pre-endgame`, pairs for `peg`, 0 for `endgame`) |
 | `value` | The source's own estimate for the leader, on that source's scale. Compare it only with other values from the same source |
 | `partial`, `overran` | Late turns in this session so far, this turn included. `partial` counts turns answered with a published leader. `overran` counts late turns whose search published nothing, which are answered with the best static move |
 
 The published leader is always a move the player itself could play. The
-bag-1 search never publishes a pass, because the player plays a pass there
-only when its last-draw check proves the pass better. A move the solver has
+pre-endgame solver publishes a pass only once the replies to it were
+searched against every rack the opponent can hold. A move the solver has
 proved displaces any unproved one. An unproved move never displaces a
 proved one.
 
@@ -365,12 +412,17 @@ At the deadline Crab stops taking leaders and answers. A search result
 that arrives after the deadline is thrown away, even when it is complete:
 the answer is what the search had by the deadline. A turn that ends without
 a published leader is answered with the best static move, as before.
+`stop` ends a turn the same way: at once, with the leader published so far.
+Either way the search is told that the turn was answered and ends within its
+current wave of worlds, so the next turn finds the player free.
 Publishing never changes what a search computes: the search writes its
 leader but never reads it back, so fixed-work results are the same with it
 as without it.
 
 **bestmove.** Exactly one `bestmove` ends every `go` that started, on its
-limit, on `stop`, or when every value is exact. A refused `go` gets one
+limit, on `stop`, or when every value is exact. An analysis whose worlds in
+progress are not done 20 ms after its `movetime` or a `stop` is
+answered then with its latest report, and `result` has nothing to show for it. A refused `go` gets one
 error line and no `bestmove`.
 
 ### Infer
@@ -403,7 +455,10 @@ go infer [seed <n>] [top <n>] [movetime <ms>] [threads <n>] [x-crab-model rackne
   - `bayesian`: the posterior the live search weighs worlds by (SNIS): the
     physical prior times the likelihood of the move seen, under the static
     choice model at temperature T. Each leave line gives its `prior` and
-    `likelihood` (relative). After an exchange or a pass the move carries no
+    `likelihood` (relative). Up to bag 14 the posterior is mixed with the
+    proposal in the shares the search uses (the static read has 0.3 at bags
+    1 to 4, 0.4 at 5 to 7, 0.5 at 8 to 10, 0.65 at 11 to 14), so `prob` is
+    not proportional to `prior` times `likelihood` there. After an exchange or a pass the move carries no
     likelihood, and the read is the proposal's (`x-crab-unweighted 1`), as
     SNIS gives such worlds weight one.
   - The target is the one the live search samples, but the estimators
@@ -491,12 +546,14 @@ go peg [movetime <ms>] [depth <n>] [top <n>] [threads <n>] [seed <n>] [only <m> 
 ```
 
 - **The search.** Nothing in it is changed for `go peg`: it hands back the
-  values it already reads. The `crab bench` signatures are the same with
-  and without it.
-  - Bag 1: the last-draw search crab-deep-v2's bag-one guard runs, over
-    every legal move and every physical last tile, its empty-bag leaves
-    solved by the v2 solver, a pass played only when certified.
-  - Bags 2 to 7: crab-deep-v2's screen (its six-ply search, on half the
+  values it already reads.
+  - Bags 1 to 4: the pre-endgame solver every turn there uses, over every
+    legal move and every opponent rack, at rising effort until the best move
+    is proved. Each player answers with one move for all the draws they
+    cannot tell apart, and an empty bag is played out perfectly. The rack
+    model weighs the opponent's racks in the choice of move; the orderings
+    below are physical draws. `only` (with `also`) limits the moves compared.
+  - Bags 5 to 7: crab-deep-v2's screen (its six-ply search, on half the
     time and at most 2 seconds), then its PEG comparison of the six
     finalists over ordered draws of the bag. With `only`, the same screen
     ranks the moves given and all of them are finalists; past 64 moves (the
@@ -515,11 +572,10 @@ go peg [movetime <ms>] [depth <n>] [top <n>] [threads <n>] [seed <n>] [only <m> 
   - `x-crab-proved` of them have a proved result (the endgame solve
     finished, or the game ended); `x-crab-unproved` have a played-out
     estimate.
-  - Moves can be valued over different numbers of orderings. At bags 2 to
-    7 a finalist the comparison sets aside stops being valued, and keeps
-    the orderings it had. At bag 1 the search skips a move once it cannot
-    beat the best, and values the rest of a move's draws as it reaches them.
-  - `cut 1`: never valued, and `x-crab-cut` says why: `screen` (at bags 2
+  - Moves can be valued over different numbers of orderings. A move set
+    aside stops being valued, and keeps the orderings it had. At bags 1 to 4
+    a move behind the others can still be on a quick look at a few racks.
+  - `cut 1`: never valued, and `x-crab-cut` says why: `screen` (at bags 5
     to 7, a move of the screen that is not a finalist), `bound` (the search
     set it aside, as one that could not be best) or `time` (`movetime` or
     `stop` ended the search first). Every move of `only` and `also` is
@@ -529,16 +585,17 @@ go peg [movetime <ms>] [depth <n>] [top <n>] [threads <n>] [seed <n>] [only <m> 
   - `orderings` is the orderings the move played was valued over, and
     `x-crab-population` all orderings of the unseen tiles.
     `x-crab-exhaustive 1` when they are equal. Otherwise, at bags 5 to 7
-    the counts are over a uniform sample of orderings, and at bags 2 to 4
+    the counts are over a uniform sample of orderings, and at bags 1 to 4
     over the orderings reached before the search ended.
   - `done`: the search ended on its own, or after `depth`'s passes, with at
     least one pass finished. `movetime` or `stopped`: its deadline (kept a
     little inside `movetime`) or `stop` cut it short, and the lines are its
     latest values. A move is cut `bound` only in a `done` search, and
     `time` only in one cut short.
-  - `depth` counts the passes finished: the first valuation of the
-    orderings, then each deeper solve of their endgames (when every
-    finalist empties the bag). At bags 5 to 7 the one pass ends only when
+  - `depth` counts the passes finished: at bags 1 to 4 the solver's passes
+    of rising effort, at bags 5 to 7 the first valuation of the orderings,
+    then each deeper solve of their endgames (when every finalist empties
+    the bag). At bags 5 to 7 the one pass ends only when
     the comparison is decided, so a timed search there says `depth 0`.
   - `endgames` counts the empty-bag searches run.
   - At bags 5 to 7, the tiles of at most 65,536 distinct sampled orderings
@@ -550,10 +607,10 @@ go peg [movetime <ms>] [depth <n>] [top <n>] [threads <n>] [seed <n>] [only <m> 
   counts the orderings valued so far over all moves.
 - **Orderings.** `outcomes`, or `result outcomes <m>` afterwards, lists a
   move's orderings, one line per group with the same tiles and result, the
-  tiles in the order they are drawn (`?` the blank). When every finalist
-  empties the bag the order of the draw cannot matter: then each line is a
-  set of tiles, sorted, with `x-crab-any-order 1`, and its `count` is all
-  orderings of that set.
+  tiles in the order they are drawn (`?` the blank). When a move at bags 1
+  to 4, or every finalist at bags 5 to 7, empties the bag, the order of the
+  draw cannot matter: then each line is a set of tiles, sorted, with
+  `x-crab-any-order 1`, and its `count` is all orderings of that set.
 - **Limits.** `movetime` runs from the `go` line's arrival; without it the
   search runs until done or `stop`. `stop` ends it within about 0.1 s, in
   the screen too, which starts no wave once stopped. `depth <n>` stops after
@@ -613,10 +670,12 @@ SIU leaves these to the engine:
   (`winpct=crab-nwl23-logistic`). On other lexica treat it as approximate.
 - **Search.** A sim is Crab's anytime analyser. All moves share common,
   prefix-paired worlds, and no move is pruned for good
-  ([architecture.md](../architecture.md#analysis-without-a-time-limit)). At bags 1–7 each rollout runs to an empty bag and then to the end of the game. The endgame it reaches is played out with static moves at level 0 (node cap 0, no search at all) and searched within the level's node cap above that; a search the cap stops keeps the static play-out value. A finished search is exact (`x-crab-endgamesproved`). Only
-  `x-crab-ranking proved` (bag 0) says the ranking is exact. A sim samples
-  worlds; `go peg` is the search that counts orderings of the bag
-  ([Peg](#peg)).
+  ([how it deepens](../architecture.md#analysis-without-a-time-limit)). With one to four tiles in the bag it is the
+  pre-endgame solver, which prices every legal move against every rack the
+  opponent can hold and ends by itself (`exact`) once the best is proved; with
+  `iterations`, `stopcondition` or `depth` it samples worlds there too.
+  `x-crab-ranking proved` (bag 0) says the ranking is exact. `go peg` counts
+  orderings of the bag ([Peg](#peg)).
 - **Threads** default to half the logical processors.
 - **End of input** acts like `quit`, except that a search with a limit runs
   to its limit and writes its `bestmove` first.
@@ -646,8 +705,8 @@ summaries until the next `position`, `go` or `siunewgame`, and answers the
 
 - `<m>` is a candidate of the last sim, in SIU notation; `<ply>` is 1 (the
   opponent's reply) or 2 (the move after it). Plies 1 and 2 are summarized.
-- The summaries cover the worlds the final `info sim move` lines report: the
-  same level, and each candidate's `iters` rollouts. So `total` is that
+- The summaries cover the worlds the final `info sim move` lines report:
+  each candidate's `iters` rollouts. So `total` is that
   ply's `ply<k>iters`, the `scores` counts sum to it, and so do `placements`,
   `single` and `scoreless` (moves of two tiles or more, of one tile, and
   passes and exchanges).

@@ -16,13 +16,14 @@
 use crate::{
     Observation, Rack,
     klv::Klv,
-    movegen::{Action, Kwg, Prepared, nonplacements},
+    movegen::{Action, Hand, Kwg, Prepared, Supply, nonplacements},
     player::Rng,
     referee::{DISTRIBUTION, Draw, Placed, Public, PublicMove, scalar_board},
 };
 use std::time::Instant;
 pub mod history;
 pub mod kept;
+pub mod late;
 pub mod multiset;
 pub mod pins;
 pub mod racknet;
@@ -162,12 +163,12 @@ pub(crate) fn racknet_choice(lex: &Kwg, klv: &Klv) -> multiset::Choice {
         multiset::Choice::V2 => {}
         multiset::Choice::V1 => {
             static NOTICE: std::sync::Once = std::sync::Once::new();
-            NOTICE.call_once(|| eprintln!("crab: no RackNet V2 weights for this lexicon; racknet, and bayesian's proposal, run the built-in V1 model"));
+            NOTICE.call_once(|| eprintln!("crab: the RackNet file is not here; the smaller RackNet inside crab guesses the opponent's tiles"));
         }
         // Neither model was fitted on this lexicon.
         multiset::Choice::Uniform => {
             static NOTICE: std::sync::Once = std::sync::Once::new();
-            NOTICE.call_once(|| eprintln!("crab: RackNet works only with the NWL23 files of Macondo or MAGPIE, and these word lists are others; bayesian guesses the opponent's tiles from their last move only, and racknet deals random racks"));
+            NOTICE.call_once(|| eprintln!("crab: RackNet knows only the published NWL23 files; with this word list crab guesses the opponent's tiles from their last move alone"));
         }
     }
     choice
@@ -188,7 +189,10 @@ struct Snis {
     last: LastMove,
     policy: Policy,
     unit: bool,
-    /// Set once `snis::SCORE_CAP` leaves are scored; later worlds draw from it.
+    /// The static read's share of the target, and the unique leaves scored
+    /// before the posterior freezes (`snis::Likelihood::with_target`).
+    target: (f64, usize),
+    /// Set once that many leaves are scored; later worlds draw from it.
     frozen: std::sync::OnceLock<snis::Particles>,
 }
 
@@ -215,7 +219,10 @@ impl RootBelief {
                 // where its weights match, V1 on NWL23. Elsewhere SNIS
                 // weighs the physical prior, and snis-unit deals uniform
                 // worlds as racknet does.
-                let (law, refill): (Box<dyn LeaveModel>, _) = match racknet_choice(lex, klv) {
+                let choice = racknet_choice(lex, klv);
+                let share = snis::static_share(last.bag_after(), choice != multiset::Choice::Uniform);
+                let cap = snis::score_cap(deadline.saturating_duration_since(Instant::now()));
+                let (law, refill): (Box<dyn LeaveModel>, _) = match choice {
                     multiset::Choice::V2 => (Box::new(multiset::Law::predict(lex, klv, last, spread(), None)
                         .expect("matching V2 weights")), snis::Refill::Draw),
                     multiset::Choice::V1 => (Box::new(racknet::Law::predict(lex, klv, last, spread())), snis::Refill::TileByTile),
@@ -236,6 +243,7 @@ impl RootBelief {
                     last: last.clone(),
                     policy,
                     unit: mode == RackBelief::SnisUnit,
+                    target: (share, cap),
                     frozen: Default::default(),
                 }))
             }
@@ -304,7 +312,7 @@ impl RootBelief {
     pub fn weigher<'a>(&'a self, lex: &'a Kwg, klv: &'a Klv, threads: usize) -> Option<snis::Weigher<'a>> {
         let PreparedModel::Snis(s) = &self.model else { return None };
         Some(snis::Weigher {
-            likelihood: snis::Likelihood::new(lex, klv, &s.last, s.policy, s.unit),
+            likelihood: snis::Likelihood::new(lex, klv, &s.last, s.policy, s.unit).with_target(s.target.0, s.target.1),
             pool: snis::pool(threads),
             frozen: &s.frozen,
             barrier: Default::default(),
@@ -573,6 +581,11 @@ impl LastMove {
         }
     }
 
+    /// The bag once the move is made and refilled.
+    pub fn bag_after(&self) -> usize {
+        self.bag.saturating_sub(count(&self.placed()))
+    }
+
     /// Uniform physical-tile probability of a leave, with the played tiles
     /// removed from the pool. For an exchange the leave is any subset of the
     /// unseen pool.
@@ -708,6 +721,49 @@ impl Scored {
     }
 }
 
+/// The leave value of every part of one rack. A rack with blanks lists tens
+/// of thousands of moves, and they leave at most 128 different sets of tiles.
+struct Left {
+    rack: Rack,
+    /// What one tile of each kind adds to a part's index.
+    strides: [u8; 27],
+    values: Vec<f32>,
+}
+
+/// Part of a rack while its moves are listed, and its index in [`Left`].
+#[derive(Clone, Copy)]
+struct Held<'l> {
+    hand: Hand,
+    at: usize,
+    strides: &'l [u8; 27],
+}
+
+impl Supply for Held<'_> {
+    fn natural_letters(self) -> u32 {
+        self.hand.natural_letters()
+    }
+
+    fn take(self, tile: u8) -> Option<Self> {
+        let hand = self.hand.take(tile)?;
+        Some(Self { hand, at: self.at - usize::from(self.strides[usize::from(tile)]), ..self })
+    }
+}
+
+impl Left {
+    fn new(klv: &Klv, rack: &Rack) -> Self {
+        let (mut strides, mut parts) = ([0; 27], vec![[0; 27]]);
+        for t in (0..27).filter(|&t| rack[t] > 0) {
+            strides[t] = parts.len() as u8;
+            parts = (0..=rack[t]).flat_map(|n| parts.iter().map(move |p| { let mut p = *p; p[t] = n; p })).collect();
+        }
+        Self { rack: *rack, strides, values: parts.iter().map(|p| klv.leave_value(p)).collect() }
+    }
+
+    fn whole(&self) -> Held<'_> {
+        Held { hand: self.rack.into(), at: self.values.len() - 1, strides: &self.strides }
+    }
+}
+
 pub struct Predictor<'a> {
     klv: &'a Klv,
     prepared: Prepared<'a>,
@@ -728,10 +784,11 @@ impl<'a> Predictor<'a> {
         out.seen.clear();
         let seen = &self.last.seen;
         out.hidden = matches!(seen, Seen::Exchange(_));
+        let left = Left::new(self.klv, rack);
         for lane in 0..30 {
             self.prepared
-                .walk_lane(lane, *rack, |action, score, leave: Rack| {
-                    let equity = score as f32 + self.klv.leave_value(&leave);
+                .walk_lane(lane, left.whole(), |action, score, leave: Held| {
+                    let equity = score as f32 + left.values[leave.at];
                     out.equities.push(equity);
                     if let Seen::Place(placement, used) = seen
                         && *placement == action

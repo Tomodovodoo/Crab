@@ -4,6 +4,7 @@ Formats are told by their first bytes, not their names, except word lists and
 leave tables, which have no signature and are told by extension.
 """
 
+import hashlib
 import re
 
 WORDLIST = re.compile(r"(?i)\.(kwg|klv2?|wmp|gaddag|dawg|kad)$")
@@ -30,6 +31,21 @@ ARCHIVES = (
     (b"Rar!\x1a\x07", "rar"),
     (b"MSCF", "cab"),
 )
+
+
+# The word list of the tests: ENABLE, in the public domain, with a leave table of
+# our own (data/lexica/README.md). Only these paths with these bytes pass the
+# word-list checks of the tree and the public export. No zip holds a word list.
+FREE_LISTS = {
+    "data/lexica/ENABLE.kwg": "19f028c7e042e44e8e35b81a7a94858070408401f135345519623389acf23309",
+    "data/lexica/ENABLE.klv2": "23a77a0529893df8fe5a33ece09ad3e41a6699f99e21ab28b7c6d69d6c22e9db",
+}
+
+
+def is_free_list(path, data):
+    """The bytes of a word list that may be published, at its own path."""
+    want = FREE_LISTS.get(path)
+    return want is not None and hashlib.sha256(data).hexdigest() == want
 
 
 def is_wordlist(name):

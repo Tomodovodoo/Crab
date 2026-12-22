@@ -468,7 +468,26 @@
         "movetime": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 18446744073709551615
+          "maximum": 18446744073709551615,
+          "description": "ms this move may take at most; 5000 when neither it nor time is given"
+        },
+        "time": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 18446744073709551615,
+          "description": "ms left on the player's clock now, before this move's increment; zero or less is a flag that is down"
+        },
+        "inc": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615,
+          "description": "ms the clock gains after each of the player's moves"
+        },
+        "basetime": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615,
+          "description": "ms the player's clock started the game with; optional, it only sizes what Crab holds back"
         },
         "seed": {
           "type": "integer",
@@ -479,6 +498,14 @@
       "required": [
         "cmd"
       ],
+      "dependentRequired": {
+        "inc": [
+          "time"
+        ],
+        "basetime": [
+          "time"
+        ]
+      },
       "additionalProperties": false
     }
   }

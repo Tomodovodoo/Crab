@@ -40,8 +40,9 @@ on NWL23. The suites need Python 3.12 or later and `jsonschema`
 
 ```
 cd tools/conformance
-export CRAB_BIN=/path/to/crab CRAB_DATA=/path/to/macondo/data CRAB_TEST_LEXICON=NWL23
-python -m unittest -v test_siu test_ndjson test_formats test_cli test_client test_harness
+export CRAB_BIN=/path/to/crab CRAB_DATA=/path/to/data CRAB_TEST_LEXICON=NWL23
+python -m unittest -v test_siu test_ndjson test_formats test_cli test_client test_harness test_clock
+python clock_torture.py --gpu --arena
 python fuzz.py --iterations 2000
 python run_open_protocols.py --open-protocols /path/to/open-protocols
 python macondo_e2e.py --macondo /path/to/macondo --nats-server /path/to/nats-server --gui-tests
@@ -56,5 +57,7 @@ python macondo_e2e.py --macondo /path/to/macondo --nats-server /path/to/nats-ser
 | `test_cli.py` | Exit codes, option checking, data and weights errors |
 | `test_client.py` | The Python client and the example in [library.md](library.md) |
 | `test_harness.py` | The harness's own hygiene: no diagnostic prints a secret, and a bot legality control counts as refused only on the checker's own `FAIL illegal move:` verdict |
+| `test_clock.py` | The fast part of `clock_torture.py`, under a minute: every request gets one legal answer, near its limit, that says why it stopped |
+| `clock_torture.py` | The clock on every interface: limits from 1 ms to 30 s, whole games, a clock that is almost gone at every bag size, stops, iteration limits, odd positions, 1 to 24 threads, cold starts, a busy machine, no GPU, long sessions. Its quick suite takes under 10 minutes on a quiet machine, and each failure prints the command that repeats it. `--suite full` is exhaustive |
 | `fuzz.py` | Malformed input in both protocols never panics, hangs, or reports an undocumented error |
 | `macondo_e2e.py` | Macondo's own shell (Lua script), Woogles' bot interface (a `BotRequest` over NATS to Macondo's bot server) and, with `--gui-tests`, the desktop app's service tests (on NWL23, or in CI on NWLCI served under the name NWL23, the lexicon those tests assume), all with Crab as their engine |

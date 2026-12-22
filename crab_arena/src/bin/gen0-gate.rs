@@ -272,8 +272,6 @@ impl Gate {
                 .env("CRAB_SPATIAL_LEAF_DEPTH", self.depth.to_string())
                 .env("CRAB_SPATIAL_LEAF_BATCH", self.batch.to_string())
                 .env_remove("CRAB_ARENA_CPU_MASK")
-                .env_remove("CRAB_CLOCK_V1")
-                .env_remove("CRAB_CLOCK_V2")
                 .status()?;
             ensure!(status.success(), "arena failed at deal {seed}: {status}");
         }

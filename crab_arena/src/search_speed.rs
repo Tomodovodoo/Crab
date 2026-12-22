@@ -246,7 +246,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                     work.greedy_branches
                 };
                 let (choice, trace) = actor.turn(
-                    &lex, &klv, &view, obs.public, seed, until, cap, &workers, None,
+                    &lex, &klv, &view, obs.public, seed, until, cap, &workers,
                 )?;
                 (choice, trace, None)
             } else {

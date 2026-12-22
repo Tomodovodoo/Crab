@@ -1,6 +1,7 @@
 mod packing;
 use packing::{Ordered, Packet, Packets};
 use super::{Candidate, InFlight, PipelineTiming, Rack};
+use crate::player::cutoff::prior::{self, Statics};
 use crate::movegen::words::CommonReplies;
 use crate::player::cutoff::top_two::{Evidence, Options, Report, SCOUT, Stop};
 use crate::player::{
@@ -321,6 +322,7 @@ impl<T: Send> InFlight<'_, T> {
         until: Instant,
         timing: &PipelineTiming,
         mut pairs: Option<&mut Pairs>,
+        statics: Option<&Statics>,
         mut snis: Option<&mut Snis<'_, '_>>,
         mut deal: impl FnMut() -> Deal + Send,
         rollout: impl Fn(&Deal, usize, Instant, &mut HashMap<Rack, CommonReplies>) -> Option<Branch<T>>
@@ -338,9 +340,8 @@ impl<T: Send> InFlight<'_, T> {
             }
         };
         let mut deadline = stage_end(active.iter().filter(|&&on| on).count());
-        let mut stage_start = 0;
         let mut next_look = 24;
-        while rounds < limit && Instant::now() < until {
+        while rounds < limit && Instant::now() < until && !crate::player::published::answered() {
             let mut arms: Vec<_> = (0..field.len()).filter(|&i| active[i]).collect();
             let remaining = if let Some(cap) = leaf_cap {
                 if arms.len() == 1 { 1 } else {
@@ -389,10 +390,14 @@ impl<T: Send> InFlight<'_, T> {
             if let Some(kept) = ledger.kept.take() {
                 snis.as_deref_mut().expect("kept worlds belong to a weighted search").settle(kept, field);
             }
+            let worlds = rounds as f64 * snis.as_deref().map_or(1., |s| prior::trust(&s.book));
+            let value = |i: usize| statics.map_or(field[i].mean, |s| s.estimate(i, field[i].mean, worlds));
             // The leader after this stage, for a caller answering by a
             // deadline (player::published). Read only. Under SNIS the means
             // are the weighted ones settled above.
-            crate::player::published::post_best_here("race", rounds, field, (0..field.len()).filter(|&i| active[i]));
+            if rounds > 0 && let Some(i) = prior::best(arms.iter().copied(), value) {
+                crate::player::published::post_here("race", rounds, &field[i]);
+            }
             timing.committed_neural.fetch_add(neural, Relaxed);
             timing.committed_terminal.fetch_add(terminal, Relaxed);
             timing.committed_empty_proof.fetch_add(proof, Relaxed);
@@ -405,10 +410,7 @@ impl<T: Send> InFlight<'_, T> {
             }
             if pairs.is_some() && rounds == next_look {
                 let look = (next_look / 24).ilog2();
-                let leader = *arms
-                    .iter()
-                    .max_by(|&&i, &&j| field[i].mean.total_cmp(&field[j].mean))
-                    .unwrap();
+                let leader = prior::best(arms.iter().copied(), value).unwrap();
                 let evidence = pairs.as_deref().unwrap();
                 let old_stages = arms.len().next_power_of_two().ilog2();
                 let k = field.len();
@@ -420,10 +422,16 @@ impl<T: Send> InFlight<'_, T> {
                 if arms.len() == 1 {
                     break;
                 }
+                let stake: f64 = arms.iter().filter(|&&i| i != leader).map(|&i| {
+                    let (_, _, se) = evidence.gap(leader, i);
+                    prior::at_stake(value(leader) - value(i), se * (rounds as f64 / worlds).sqrt())
+                }).sum();
+                if rounds >= prior::SETTLING_WORLDS && stake < prior::STAKE {
+                    break;
+                }
                 if arms.len().next_power_of_two().ilog2() < old_stages {
                     // Separation has already done the work of one or more
                     // timed cuts. Give the surviving field its remaining stages.
-                    stage_start = rounds;
                     deadline = deadline.max(stage_end(arms.len()));
                 }
                 next_look *= 2;
@@ -434,12 +442,7 @@ impl<T: Send> InFlight<'_, T> {
             if (deadline == until && leaf_cap.is_none()) || arms.len() <= 2 {
                 break;
             }
-            if leaf_cap.is_none() && rounds - stage_start < 2 {
-                // The first cut needs paired evidence. Give the same field the rest of the grant.
-                deadline = until;
-                continue;
-            }
-            arms.sort_by(|&a, &b| field[b].mean.total_cmp(&field[a].mean));
+            arms.sort_by(|&a, &b| value(b).total_cmp(&value(a)));
             for &i in &arms[arms.len().div_ceil(2)..] {
                 active[i] = false;
             }
@@ -447,7 +450,6 @@ impl<T: Send> InFlight<'_, T> {
             if keep == 1 {
                 break;
             }
-            stage_start = rounds;
             deadline = stage_end(keep);
         }
         Ok(rounds)

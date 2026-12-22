@@ -5,6 +5,7 @@ use crab_core::{
     movegen::Kwg,
     player::{
         Choice, View,
+        clock::Deadline,
         cutoff::{
             self,
             greedy::{self, Horizon, Slots, reply::{ReplyPlies, ReplySearch}},
@@ -46,6 +47,7 @@ pub struct Actor<S = LeafSlots> {
     hybrid_sha256: Option<String>,
     /// While set, the root field is restricted to these actions.
     pub(super) finalists: Option<Vec<crab_core::movegen::Action>>,
+    pace: Pace,
 }
 struct Turn {
     allocation: Option<cutoff::top_two::Report>,
@@ -56,6 +58,80 @@ struct Turn {
     admission: Duration,
     native_screen_rounds: Option<u64>,
     fallback: bool,
+}
+
+/// Bags at which the hybrid's game turns are crab-deep-v2's at every clock. On
+/// the hybrid's own turns there v2's move priced better by 1.80 (0.73) match
+/// points a hundred games with v2 finishing the game, and by 0.56 (0.88) with
+/// the hybrid finishing it.
+pub const V2_BAGS: std::ops::RangeInclusive<usize> = 15..=30;
+
+/// What the hybrid's search costs on this machine, in seconds, measured on
+/// its own turns. A turn it cannot do justice to is crab-deep-v2's.
+#[derive(Clone, Copy, Debug)]
+struct Pace {
+    /// The whole D6 screen, and one wave of net rollouts, at bags 31 and up.
+    screen: f64,
+    wave: f64,
+    /// One net-valued rollout at bags 8 to 14.
+    rollout: f64,
+}
+
+/// Two waves at each of the five cuts from 32 moves. In simulation on
+/// recorded roots a search of 9 waves loses 0.5 match points a hundred games
+/// more to noise than crab-deep-v2 does in the same time, and one of 16
+/// loses 0.2. The two played level at 60 seconds.
+const LEAST_WAVES: f64 = 10.;
+/// A hundred worlds of the whole field.
+const LEAST_ROLLOUTS: f64 = 6400.;
+
+/// Twelve threads and a 3070 Ti, until the first turn is measured.
+impl Default for Pace {
+    fn default() -> Self {
+        Self { screen: 0.18, wave: 0.08, rollout: 1. / 20_000. }
+    }
+}
+
+impl Pace {
+    /// The least time in which the hybrid is worth playing. The screen never
+    /// takes more than a third of a turn.
+    fn least(&self, bag: usize) -> f64 {
+        if bag > 14 {
+            let waves = LEAST_WAVES * self.wave;
+            waves + self.screen.min(waves / 2.)
+        } else {
+            LEAST_ROLLOUTS * self.rollout
+        }
+    }
+
+    fn hands_over(&mut self, bag: usize, time: Option<Duration>) -> Option<&'static str> {
+        if V2_BAGS.contains(&bag) {
+            return Some("band");
+        }
+        if time.is_none_or(|t| t.as_secs_f64() >= self.least(bag)) {
+            return None;
+        }
+        // A stall must not shut the net out for the rest of a session, so its
+        // costs are believed a little less each time a turn is passed over.
+        let costs: &mut [&mut f64] = if bag > 14 { &mut [&mut self.screen, &mut self.wave] } else { &mut [&mut self.rollout] };
+        for cost in costs {
+            **cost *= 0.9;
+        }
+        Some("short")
+    }
+
+    /// Meet a new measurement halfway: one turn can be unlucky.
+    fn learn(old: &mut f64, seconds: f64) {
+        *old = 0.5 * (*old + seconds);
+    }
+
+    /// Learn a controlled search's costs. A screen or a wave the clock cut
+    /// short took at least the time it was given.
+    fn learn_controlled(&mut self, c: &greedy::ControlStats) {
+        let whole = greedy::ControlStats::SCREEN as f64 / c.screen.max(32) as f64;
+        Self::learn(&mut self.screen, c.screen_us as f64 * 1e-6 * whole);
+        Self::learn(&mut self.wave, c.waves_us as f64 * 1e-6 / f64::from(c.waves.max(1)));
+    }
 }
 
 pub struct FixedSearch {
@@ -243,9 +319,15 @@ impl Actor {
             playing_depths: false, hybrid_sha256: None,
             rack_model: Default::default(), belief_used: false,
             finalists: None,
+            pace: Pace::default(),
         })
     }
 
+}
+
+/// A search leaf as the net's input row.
+fn encode(row: greedy::Leaf<'_, '_>) -> LeafCriticInput {
+    LeafCriticInput::from_leaf(row)
 }
 
 impl<S: greedy::Scorer<LeafCriticInput>> Actor<S> {
@@ -260,7 +342,7 @@ impl<S: greedy::Scorer<LeafCriticInput>> Actor<S> {
         let mut slots = Slots::with_slots(scorer, 2, true).map_err(anyhow::Error::msg)?;
         slots.paired_stopping = true;
         Ok(Self {
-            slots, reply: ReplySearch::default(), batch, supports_empty, playing_depths: false, hybrid_sha256: None, finalists: None, depth: 2, top_two: true,
+            slots, reply: ReplySearch::default(), batch, supports_empty, playing_depths: false, hybrid_sha256: None, finalists: None, pace: Pace::default(), depth: 2, top_two: true,
             rack_model: Default::default(), belief_used: false,
             score_empty_leaves: false, clock_price: None, field_size: 64,
         })
@@ -274,10 +356,36 @@ impl<S: greedy::Scorer<LeafCriticInput>> Actor<S> {
         ensure!(!options.score_empty || self.supports_empty);
         self.score_empty_leaves = options.score_empty;
         self.reply = ReplySearch::default();
-        self.turn(lex, klv, v, public, seed, deadline, u64::MAX, workers, None)
+        self.turn(lex, klv, v, public, seed, deadline, u64::MAX, workers)
+    }
+
+    /// Analyse with the hybrid's replies and depth for this bag, one
+    /// accumulating search (`greedy::anytime`) that `limits` end. `ask` is the
+    /// rows shown, the seed and when the request came.
+    #[allow(clippy::too_many_arguments)]
+    pub fn analyze(&mut self, lex: &Kwg, klv: &Klv, v: &View, public: &Public, opening: &crab_core::player::analysis::Report,
+        ask: (usize, u64, Instant), deals: &greedy::anytime::Deals, limits: &crab_core::player::analysis::Limits,
+        workers: &rayon::ThreadPool, report: &mut dyn FnMut(&crab_core::player::analysis::Report))
+        -> Result<crab_core::player::analysis::Report> {
+        let (depth, reply) = hybrid_policy(root_bag(v));
+        self.slots.root_exchanges = exchanges(public);
+        self.slots.scorer_mut().begin_turn_timing();
+        let settings = greedy::anytime::Settings {
+            opening, multipv: ask.0, seed: ask.1, start: ask.2, depth, reply, batch: self.batch,
+            valuation: if self.score_empty_leaves { greedy::Valuation::ModelWithEmptyLeaves } else { greedy::Valuation::Model { empty_nodes: 0 } },
+        };
+        greedy::anytime::analyze(lex, klv, v, &settings, deals, limits, workers, &mut self.slots, encode, report)
+            .map_err(anyhow::Error::msg)
     }
 
     pub fn is_hybrid(&self) -> bool { self.hybrid_sha256.is_some() }
+
+    /// Why a game turn at this bag is crab-deep-v2's to search though this
+    /// player has a net, or None for a turn of its own. `time` is a clocked
+    /// turn's. An analysis does not ask: it searches every bag it supports.
+    pub fn hands_over(&mut self, bag: usize, time: Option<Duration>) -> Option<&'static str> {
+        if self.is_hybrid() { self.pace.hands_over(bag, time) } else { None }
+    }
 
     /// Plies of the playing search, the root move included.
     pub fn depth(&self) -> usize {
@@ -566,25 +674,8 @@ impl<S: greedy::Scorer<LeafCriticInput>> Actor<S> {
         Ok((a.choice.action, b.choice.action, margin, a.choice.rounds, b.choice.rounds))
     }
 
-    /// The turn deadline the searched late route sets in place of the
-    /// caller's, when it takes this bag.
-    pub fn late_deadline(&self, game_clock: Option<(Instant, Duration, Instant, usize)>) -> Option<Instant> {
-        match game_clock {
-            Some((start, remaining, hard, bag)) if self.reply.late(bag) =>
-                Some(hard.min(start + Duration::from_secs(8).min(remaining / 3))),
-            _ => None,
-        }
-    }
-
-    /// The deadline `turn` searches to and where it comes from: the top-two
-    /// clock runs to the hard limit and prices its own stops.
-    pub fn granted(&self, deadline: Instant, game_clock: Option<(Instant, Duration, Instant, usize)>) -> (Instant, &'static str) {
-        if let (true, Some((_, _, hard, _)), Some(_)) = (self.top_two, game_clock, self.clock_price) {
-            return (self.late_deadline(game_clock).unwrap_or(hard), "top-two-clock");
-        }
-        self.late_deadline(game_clock).map_or((deadline, "challenger"), |d| (d, "late-route"))
-    }
-
+    /// The turn on `deadline`: to its target, or to its hard limit under the
+    /// top-two clock, which prices every packet past the target itself.
     pub fn turn(
         &mut self,
         lex: &Kwg,
@@ -592,21 +683,15 @@ impl<S: greedy::Scorer<LeafCriticInput>> Actor<S> {
         v: &View,
         public: &Public,
         seed: u64,
-        deadline: Instant,
+        deadline: impl Into<Deadline>,
         worlds: u64,
         workers: &rayon::ThreadPool,
-        game_clock: Option<(Instant, Duration, Instant, usize)>,
     ) -> Result<(Choice, String)> {
-        let (deadline, clock) = match (self.top_two, game_clock, self.clock_price) {
-            (true, Some((start, remaining, hard, bag)), Some(price)) =>
-                (hard, Some(cutoff::top_two::TurnClock::new(start, remaining, bag, price))),
-            _ => (deadline, None),
-        };
-        let ordinary_deadline = deadline;
-        let deadline = self.late_deadline(game_clock).unwrap_or(deadline);
-        let start = game_clock.map_or_else(Instant::now, |(start, _, _, _)| start);
+        let turn: Deadline = deadline.into();
+        let clock = self.clock_price.filter(|_| self.top_two).map(|price| cutoff::top_two::TurnClock::new(turn, price));
+        let deadline = turn.until(clock.is_some());
         let native_grant = (worlds == u64::MAX && self.reply.late(2)).then(||
-            ordinary_deadline.min(start + deadline.saturating_duration_since(start) / 2));
+            turn.start + deadline.saturating_duration_since(turn.start) / 2);
         // A finite hybrid replay takes whole K4 waves per cut above bag 14
         // and a fixed branch allowance for greedy successive halving below it.
         let cap = (self.is_hybrid() && worlds != u64::MAX && root_bag(v) < 15)
@@ -618,10 +703,19 @@ impl<S: greedy::Scorer<LeafCriticInput>> Actor<S> {
         self.slots.root_belief = crab_core::belief::RootBelief::prepare(
             lex, klv, v, self.rack_model, seed, deadline,
         );
+        let searched = Instant::now();
         let result = self.search_with_clock(lex, klv, v, exchanges(public), seed, deadline, worlds, workers, clock, cap, native_grant);
         let inferred = self.slots.root_belief.take().is_some();
         self.belief_used = inferred;
         let t = result?;
+        if self.is_hybrid() && worlds == u64::MAX {
+            if root_bag(v) >= 15 {
+                self.pace.learn_controlled(&self.slots.control);
+            } else {
+                let rollouts: u64 = t.choice.candidates.iter().map(|c| c.samples).sum();
+                Pace::learn(&mut self.pace.rollout, searched.elapsed().as_secs_f64() / rollouts.max(1) as f64);
+            }
+        }
         let mut trace = format!(
             "search=spatial-leaf plies={} batch={} spatial-leaf-fallback={} crab-rounds={} committed-leaves={} submitted-leaves={}",
             self.depth,
@@ -667,10 +761,7 @@ impl<S: greedy::Scorer<LeafCriticInput>> Actor<S> {
         if self.top_two {
             let packet = cutoff::top_two::Options::for_device(worlds, self.batch).packet;
             let a = t.allocation.context("missing clocked allocation")?;
-            if let Some((start, _, _, _)) = game_clock {
-                let hard = clock.map_or(deadline, |c| deadline.min(c.deadline()));
-                trace.push_str(&format!(" hard-grant-us={}", hard.saturating_duration_since(start).as_micros()));
-            }
+            trace.push_str(&format!(" hard-grant-us={}", deadline.saturating_duration_since(turn.start).as_micros()));
             let candidates = t.choice.candidates.len();
             let branches = candidates as u64 * a.full_deals + 2 * a.pair_deals;
             trace.push_str(&format!(" allocator=top-two packet={packet} stop={:?} candidates={candidates} branch-leaves={branches} full-deals={} pair-deals={} extensions={}",
@@ -690,6 +781,28 @@ impl<S: greedy::Scorer<LeafCriticInput>> Actor<S> {
 mod tests {
     use super::*;
     use crab_core::{Seat, referee};
+
+    /// The net takes a turn only when this machine's measured pace buys two
+    /// waves a cut, and never one at bags 15 to 30.
+    #[test]
+    fn the_net_takes_the_turns_its_measured_pace_can_fill() {
+        let ms = |n| Some(Duration::from_millis(n));
+        let mut pace = Pace::default();
+        for (bag, time, want) in [(40, ms(1500), None), (31, ms(500), Some("short")), (8, ms(1500), None), (14, ms(100), Some("short")),
+            (15, ms(60_000), Some("band")), (30, None, Some("band")), (31, None, None), (14, None, None)] {
+            assert_eq!(pace.hands_over(bag, time), want, "bag {bag} {time:?}");
+        }
+        // A device five times slower moves the crossover, at its own bags.
+        let mut pace = Pace::default();
+        let slow = greedy::ControlStats { screen: 192, screen_us: 180_000, waves: 8, waves_us: 3_200_000, ..Default::default() };
+        for _ in 0..6 { pace.learn_controlled(&slow); }
+        assert!((3.5..4.5).contains(&pace.least(40)) && pace.least(10) < 0.5, "{pace:?}");
+        // One turn stalled with no wave back is not held against it for good.
+        let mut pace = Pace::default();
+        pace.learn_controlled(&greedy::ControlStats { screen: 0, screen_us: 330_000, waves: 0, waves_us: 670_000, ..Default::default() });
+        let passed = (0..100).take_while(|_| pace.hands_over(40, ms(1500)).is_some()).count();
+        assert!((1..20).contains(&passed), "{passed}");
+    }
 
     /// Exercise the actual producers without constructing a CUDA device. A
     /// constant test scorer checks the ledger, not the strength of the policy.
@@ -746,7 +859,7 @@ mod tests {
                 let session = Session::start(&workers, true);
                 let (choice, trace) = actor.turn(
                     &lex, &klv, &view, obs.public, 73, Instant::now()+Duration::from_secs(120),
-                    if bag < 15 { 3072 } else { 1 }, &workers, None,
+                    if bag < 15 { 3072 } else { 1 }, &workers,
                 )?;
                 let p = session.finish();
                 assert_eq!(trace.contains(" belief=racknet"), view.last.as_ref().is_some_and(|x| x.draws() < 7));
@@ -836,8 +949,7 @@ pub fn bench(
             for expired in [true, false] {
                 let start = Instant::now();
                 let deadline = if expired { start } else { start + Duration::from_secs(30) };
-                let (choice, trace) = actor.turn(lex, klv, &view, obs.public, seed, deadline, 64, &workers,
-                    Some((start, Duration::from_secs(600), deadline, obs.bag_size)))?;
+                let (choice, trace) = actor.turn(lex, klv, &view, obs.public, seed, deadline, 64, &workers)?;
                 ensure!(choice.candidates.iter().any(|c| c.action == choice.action));
                 ensure!(expired == (choice.rounds == 0));
                 ensure!(trace.contains(if expired {"spatial-leaf-fallback=1"} else {"spatial-leaf-fallback=0"}));

@@ -1,32 +1,54 @@
-//! Infinite analysis for the neural hybrid (`--engine hybrid`): its own turn
-//! search run again and again with a doubling budget (0.5 s, 1 s, 2 s, ...,
-//! up to a minute) and a fresh seed, each finished search reported as a
-//! level. The hybrid searches the classical top 64 with the value net at the
-//! rollout leaf, so the table is its root candidates by match points.
+//! Analysis on the GPU (`--engine hybrid`, bags 8 and up): one search that
+//! accumulates until it is told to stop (`crab_core::player::cutoff::greedy::
+//! anytime`), opened by the classical analysis.
 //!
-//! It honours time, `stop` and the progress interval only; the engine sends
-//! every other request (moves, iterations, a threshold, a width, a level, a
-//! depth, known opponent tiles) to the classical analyser instead. Its turn
-//! search reports match points per candidate and nothing about spread, so
-//! a line's spread and every SE are NaN: unknown, and written as unknown.
+//! The opening gives the first answer within milliseconds, runs on while the
+//! hybrid's player is still loading, and stays in the net's estimates as a
+//! prior (level 0 on the wire; the net's own search is level 1). Every world
+//! counts towards the answer, no move is ever cut, and the lines carry win,
+//! spread and standard errors that mean the same as the classical ones.
 //!
-//! The job always ends with one final report. `stop` answers at once with
-//! the last finished search, or the best static move before the first one
-//! finishes; a search still running holds its player until it ends and is
-//! joined as an orphan, so the next search on that player waits for it.
-use super::{Engine, Request, position::Position};
-#[cfg(feature = "spatial")]
-use anyhow::Context;
-use anyhow::{Result, ensure};
-use crab_core::player::analysis::{Line, Phase, Report};
+//! Two threads: the searcher posts its table after every wave, and the job
+//! watches `stop`, the time and the report interval. A stop or a time limit
+//! is therefore answered at once, from everything finished by then, whatever
+//! the searcher is doing. The searcher ends within a wave (about 0.1 s), and
+//! is joined later if it had not ended yet.
+//!
+//! It falls back on the classical analysis, for the time that is left, when
+//! the player turns out to have no GPU or weights, or the GPU fails; a table
+//! the net built stays the answer until the classical one has the worlds to
+//! replace it.
+use super::{Data, Engine, Request, RootDeals, Source, position::Position};
+use anyhow::{Context, Result, ensure};
+use crab_core::{
+    movegen::Action,
+    player::{
+        Rng, View,
+        analysis::{self, Limits, Line, Report},
+        cutoff::{self, greedy::anytime},
+    },
+};
 use std::{
     sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc},
     time::{Duration, Instant},
 };
 
+/// A time limit below this goes to the classical analysis alone: after the
+/// opening it would buy the net a wave or two.
+pub const SHORTEST_MS: u64 = 400;
+/// The opening ends once its leader has this many worlds and the player is
+/// ready, or at a quarter of the time, a second at most.
+const OPENING_WORLDS: u64 = 192;
+const LONGEST_OPENING: Duration = Duration::from_secs(1);
+/// Without a GPU, or after it fails, the table so far is the answer until the
+/// classical analysis has this many worlds for its leader.
+const TAKES_OVER_AT: u64 = 512;
+
+type Who = (String, String);
+
 /// A line no world has valued: the static fallback (a spread gain of its
 /// static equity, an even chance), `worlds` 0.
-fn unvalued(pos: &Position, action: crab_core::movegen::Action, score: i32, equity: f32) -> Line {
+fn unvalued(pos: &Position, action: Action, score: i32, equity: f32) -> Line {
     let mut leave = pos.racks()[0];
     for (k, u) in leave.iter_mut().zip(action.consumed()) {
         *k = k.saturating_sub(u);
@@ -38,262 +60,270 @@ fn unvalued(pos: &Position, action: crab_core::movegen::Action, score: i32, equi
     }
 }
 
-/// Before the first search finishes: the hybrid's field (the static top 64),
-/// every line unvalued.
-pub(super) fn opening(data: &super::Data, pos: &Position, start: Instant) -> Report {
-    let lines = pos.view().map(|v| crab_core::player::static_field(&data.kwg, &data.klv, &v, 64)).unwrap_or_default()
-        .into_iter().map(|c| unvalued(pos, c.action, c.score, c.prior)).collect::<Vec<_>>();
-    let mut r = super::static_report(data, pos, start, "stop");
-    if !lines.is_empty() {
-        r.lines = lines;
-    }
+/// Before any world is valued: the field in static order, every line
+/// unvalued.
+pub(super) fn unsearched(data: &Data, pos: &Position, moves: &[(Action, i32)], width: usize, start: Instant) -> Report {
+    let mut r = super::static_report_among(data, pos, moves, start, "stop");
     r.stop = None;
+    if let Ok(v) = pos.view() {
+        let wanted = if moves.is_empty() { width } else { usize::MAX };
+        let mut lines: Vec<Line> = crab_core::player::static_field(&data.kwg, &data.klv, &v, wanted).into_iter()
+            .filter(|c| moves.is_empty() || moves.iter().any(|m| m.0 == c.action))
+            .map(|c| unvalued(pos, c.action, c.score, c.prior))
+            .collect();
+        for &(action, score) in moves {
+            if !lines.iter().any(|l| l.action == action) {
+                lines.push(unvalued(pos, action, score, score as f32));
+            }
+        }
+        if !lines.is_empty() {
+            r.lines = lines;
+        }
+    }
     r
 }
 
-/// One finished search. `work` is rollouts (a world applied to a candidate),
-/// summed over every search so far; `plies` the actor's playing depth.
-fn report(choice: &crab_core::player::Choice, pos: &Position, level: usize, work: u64, plies: usize, start: Instant, stop: Option<&'static str>) -> Report {
-    let mut cands = choice.candidates.clone();
-    // The chosen move first, then by mean among the searched.
-    cands.sort_by(|a, b| {
-        (b.action == choice.action).cmp(&(a.action == choice.action))
-            .then((b.samples > 0).cmp(&(a.samples > 0)))
-            .then(b.mean.total_cmp(&a.mean))
-    });
-    let lines = cands
-        .iter()
-        .map(|c| {
-            if c.samples == 0 || !c.mean.is_finite() {
-                return unvalued(pos, c.action, c.score, c.prior);
+/// What the searcher needs, and where it posts.
+struct Search {
+    data: Arc<Data>,
+    pos: Position,
+    req: Request,
+    /// The user's candidate list; empty for the hybrid's own field.
+    moves: Vec<(Action, i32)>,
+    model: super::RackBelief,
+    threads: usize,
+    stop: Arc<AtomicBool>,
+    /// The table as it stands and who made it.
+    shown: Arc<Mutex<Option<(Report, Who)>>>,
+}
+
+impl Search {
+    fn post(&self, r: &Report, who: &Who) {
+        *self.shown.lock().unwrap_or_else(|p| p.into_inner()) = Some((r.clone(), who.clone()));
+    }
+
+    /// Why the search ends now, if it does.
+    fn ended(&self) -> Option<&'static str> {
+        if self.stop.load(Ordering::Relaxed) {
+            Some("stop")
+        } else if self.req.until().is_some_and(|u| Instant::now() >= u) {
+            Some("movetime")
+        } else {
+            None
+        }
+    }
+
+    /// The whole search on this thread: the reason it ended. The answer is
+    /// the last table posted.
+    fn run(&self, source: Source) -> Result<&'static str> {
+        let (data, req) = (&*self.data, &self.req);
+        let until = req.until();
+        if !data.words_ready(until, &self.stop) {
+            return Ok(self.ended().unwrap_or("stop"));
+        }
+        let view = self.pos.view()?;
+        let deals = RootDeals::prepare(data, &self.pos, &view, self.model, req.seed, until.unwrap_or(req.start + Duration::from_secs(60)));
+        let weigher = deals.weigher(data);
+        let field = match (self.moves.is_empty(), req.width) {
+            (false, _) => self.moves.clone(),
+            // The hybrid's own field: no two openings that mirror each other.
+            (true, None) => cutoff::deep_candidates(&data.kwg, &data.klv, &view).into_iter().map(|c| (c.action, c.score)).collect(),
+            (true, Some(n)) => crab_core::player::static_field(&data.kwg, &data.klv, &view, n).into_iter().map(|c| (c.action, c.score)).collect(),
+        };
+        let mark = |r: &Report| Report { elapsed: req.start.elapsed(), rack_approximate: deals.approximate(), ..r.clone() };
+
+        // The opening, until there is a player to go on with.
+        let (mut player, building) = match source {
+            Ok(built) => (Some(Ok(built)), None),
+            Err(building) => (None, Some(building)),
+        };
+        // A fixed number of worlds is a fixed result: no clock in it, however
+        // slow the machine.
+        let fixed = req.worlds.is_some() && until.is_none();
+        let longest = until.map_or(LONGEST_OPENING, |u| (u.saturating_duration_since(Instant::now()) / 4).min(LONGEST_OPENING));
+        let (enough, opened_at) = (AtomicBool::new(false), Instant::now());
+        let sampler = |world: u64, rng: &mut Rng| deals.sample(world, rng);
+        let opening = analysis::analyze(
+            &data.kwg, &data.klv, &view,
+            &analysis::Settings {
+                moves: field,
+                threads: self.threads,
+                seed: req.seed,
+                interval: Duration::from_millis(20),
+                max_level: Some(0),
+                sampler: deals.informed().then_some(&sampler as &analysis::RackSampler),
+                weigher: weigher.as_ref(),
+                summaries: req.summaries,
+                ..analysis::Settings::default()
+            },
+            &Limits { stop: &enough, until, leader_worlds: fixed.then_some(OPENING_WORLDS), threshold_z: None },
+            |r| {
+                if player.is_none() && let Some((builder, key)) = &building {
+                    player = builder.wait(key, Some(Instant::now()), None, false);
+                }
+                let over = match &player {
+                    None => false,
+                    Some(Ok((_, actual))) if super::runs_hybrid(actual) => !fixed && (r.lines[0].worlds >= OPENING_WORLDS || opened_at.elapsed() >= longest),
+                    Some(_) => true,
+                };
+                if over || self.stop.load(Ordering::Relaxed) {
+                    enough.store(true, Ordering::Relaxed);
+                }
+                self.post(&Report { belief_impossible: weigher.as_ref().is_some_and(|w| w.likelihood.impossible()), ..mark(r) }, &(super::ANALYSER.to_string(), String::new()));
+            },
+        );
+        if let Some(reason) = self.ended() {
+            return Ok(reason);
+        }
+        if player.is_none() && let Some((builder, key)) = &building {
+            player = builder.wait(key, until, Some(&self.stop), true);
+        }
+        let Some(built) = player else {
+            return self.ended().context("x-crab-internal the player build was replaced");
+        };
+        let (player, actual) = built?;
+        if !super::runs_hybrid(&actual) {
+            return self.classically(super::runs_as(actual));
+        }
+
+        // The net's search, once no stopped search holds the player.
+        let held = || match player.try_lock() {
+            Ok(p) => Some(p),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        let Some(gpu) = super::wait_until(until, Some(&self.stop), held) else { return Ok(self.ended().unwrap_or("stop")) };
+        // World 0 of a sampler is always a fresh draw of the proposal.
+        let draw = |rng: &mut Rng| deals.sample(0, rng).expect("an informed deal");
+        let worlds = anytime::Deals {
+            draw: deals.informed().then_some(&draw as &(dyn Fn(&mut Rng) -> _ + Sync)),
+            weigher: weigher.as_ref(),
+            refill: deals.belief.is_some(),
+        };
+        let limits = Limits { stop: &self.stop, until, leader_worlds: req.worlds, threshold_z: req.threshold_z };
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            net_search(&gpu, data, &self.pos, &view, &opening, req, &worlds, &limits, &mut |r| self.post(&mark(r), &actual))
+        }))
+        .unwrap_or_else(|p| Err(anyhow::anyhow!("x-crab-internal {}", super::panic_text(&*p))));
+        drop(gpu);
+        match ran {
+            Ok(r) => {
+                let reason = r.stop.unwrap_or("done");
+                self.post(&mark(&r), &actual);
+                Ok(reason)
             }
-            // Match points only: the search measures no spread and no SE.
-            Line { win: c.mean, worlds: c.samples, win_se: f64::NAN, gap_se: f64::NAN, spread: f64::NAN, spread_se: f64::NAN, ..unvalued(pos, c.action, c.score, c.prior) }
-        })
-        .collect();
-    Report {
-        phase: Phase::Midgame, level, plies, node_cap: 0, lines, work, nodes: 0, elapsed: start.elapsed(),
-        done: false, complete_field: false, stop, rack_approximate: false, belief_impossible: false, summary: None,
+            Err(err) => {
+                crate::crab::retire_gpu(&err);
+                self.classically(super::runs_as(actual))
+            }
+        }
+    }
+
+    /// crab-deep-v2's analysis on the time that is left. The table shown
+    /// stays until this one has [`TAKES_OVER_AT`] worlds, or as many as the
+    /// opening had if the net never answered, or all it may have.
+    fn classically(&self, who: Who) -> Result<&'static str> {
+        let enough = match &mut *self.shown.lock().unwrap_or_else(|p| p.into_inner()) {
+            // The opening is this search's own work, and answers in its name.
+            Some((opening, by)) if opening.level == 0 => {
+                *by = who.clone();
+                opening.lines[0].worlds
+            }
+            _ => TAKES_OVER_AT,
+        }.min(self.req.worlds.unwrap_or(u64::MAX));
+        let r = super::classical(&self.data, &self.pos, &self.req, self.moves.clone(), self.req.width.unwrap_or(64), self.model, self.threads,
+            &self.stop, self.req.start, None, &mut |r| if r.lines[0].worlds >= enough { self.post(r, &who) })?;
+        Ok(r.stop.unwrap_or("done"))
     }
 }
 
-pub fn start(e: &mut Engine, req: Request, source: super::Source, sink: impl FnMut(&Report, &Position, &(String, String)) + Send + 'static) -> Result<()> {
+/// The accumulating search on the hybrid's own device, replies and depth.
+#[allow(clippy::too_many_arguments)]
+fn net_search(
+    player: &crate::crab::Crab, data: &Data, pos: &Position, view: &View, opening: &Report, req: &Request,
+    deals: &anytime::Deals, limits: &Limits, report: &mut dyn FnMut(&Report),
+) -> Result<Report> {
+    #[cfg(test)]
+    if let Some(ran) = super::tests::hybrid_analysis::mocked(data, view, opening, req, deals, limits, report) {
+        return ran;
+    }
+    #[cfg(feature = "spatial")]
+    { player.spatial_analysis(&data.kwg, view, &pos.public(), opening, (req.multipv, req.seed, req.start), deals, limits, report) }
+    #[cfg(not(feature = "spatial"))]
+    {
+        let _ = (player, data, pos, view, opening, req, deals, limits, report);
+        anyhow::bail!("x-crab-weights-unavailable no neural player in this build")
+    }
+}
+
+pub fn start(e: &mut Engine, req: Request, moves: Vec<(Action, i32)>, source: Source, mut sink: impl FnMut(&Report, &Position, &Who) + Send + 'static) -> Result<()> {
     let pos = e.position()?.clone();
     ensure!(pos.bag()? >= 8, "bad-position the hybrid searches bags 8 and up; use the classical analysis below that");
-    let threads = req.threads.unwrap_or(e.threads);
+    debug_assert!(!req.classical_only());
     let model = req.rack_model.unwrap_or(e.rack_model);
+    if super::uses_racknet(model) {
+        crab_core::belief::multiset::resolve_in_background();
+    }
     let data = e.data()?;
     let orphans = e.orphans.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
     let (flag, finished) = (stop.clone(), done.clone());
-    debug_assert!(!req.classical_only());
     let limited = req.limited();
     let interval = Duration::from_millis(req.interval_ms.clamp(50, 60_000));
-    let sink = Arc::new(Mutex::new(sink));
+    let shown = Arc::new(Mutex::new(None));
+    let search = Search {
+        data: data.clone(), pos: pos.clone(), moves: moves.clone(), model, threads: req.threads.unwrap_or(e.threads),
+        stop: stop.clone(), shown: shown.clone(), req: req.clone(),
+    };
     let handle = std::thread::spawn(move || {
-        let start = req.start;
-        // Who analyses: the hybrid once its player is known; until then
-        // (a job stopped while the player builds) nothing but the static
-        // field, the anytime analysis's placeholder.
-        let who = Mutex::new((super::ANALYSER.to_string(), String::new()));
-        let answer = |r: &Report| {
-            if r.stop.is_some() {
-                finished.store(true, Ordering::Release);
-            }
-            let w = who.lock().unwrap_or_else(|p| p.into_inner()).clone();
-            let mut s = sink.lock().unwrap_or_else(|p| p.into_inner());
-            (*s)(r, &pos, &w);
-        };
+        let (tx, rx) = mpsc::channel();
+        let searcher = std::thread::spawn(move || {
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| search.run(source)))
+                .unwrap_or_else(|p| Err(anyhow::anyhow!("x-crab-internal {}", super::panic_text(&*p))));
+            let _ = tx.send(ran.unwrap_or_else(|err| {
+                eprintln!("crab: error: {}", format!("{err:#}").replace('\n', "; "));
+                "error"
+            }));
+        });
         let until = req.until();
-        // Why the job ends now, if it does.
-        let ended = || {
-            if flag.load(Ordering::Relaxed) {
-                Some("stop")
-            } else if until.is_some_and(|u| Instant::now() >= u) {
-                Some("movetime")
-            } else {
-                None
-            }
+        // Shown until the opening has valued something.
+        let first = unsearched(&data, &pos, &moves, req.width.unwrap_or(64), req.start);
+        let current = || {
+            let (mut r, who): (Report, Who) = shown.lock().unwrap_or_else(|p| p.into_inner()).clone()
+                .unwrap_or_else(|| (first.clone(), (super::ANALYSER.to_string(), String::new())));
+            r.elapsed = req.start.elapsed();
+            (r, who)
         };
-        let mut last_report = start;
-        // The final report: the last finished search, or the unvalued field
-        // (as shown on the interval) when none finished.
-        let finish = |last: Option<Report>, first: &Report, reason: &'static str| {
-            let mut r = last.unwrap_or_else(|| first.clone());
-            r.stop = Some(reason);
-            r.elapsed = start.elapsed();
-            answer(&r);
-        };
-        let mut budget = Duration::from_millis(500);
-        let mut last: Option<Report> = None;
-        // Shown on the interval until the first search finishes.
-        let mut first = opening(&data, &pos, start);
-        let mut work = 0u64;
-        // The last finished search again on the interval, or the unvalued
-        // field before the first one: in every wait.
-        let tick = |last: &mut Option<Report>, first: &mut Report, last_report: &mut Instant| {
-            if last_report.elapsed() >= interval {
-                let r = last.as_mut().unwrap_or(first);
-                *last_report = Instant::now();
-                r.elapsed = start.elapsed();
-                answer(r);
-            }
-        };
-        // crab-deep-v2's analysis on the time that is left, where there is no
-        // GPU to search with.
-        let classically = |last: Option<Report>, first: &Report| {
-            let ran = super::classical(&data, &pos, &req, Vec::new(), 64, model, threads, &flag, start, None, &mut |r: &Report| answer(r));
-            if let Err(err) = ran {
-                eprintln!("crab: error: x-crab-internal search failed: {err:#}");
-                finish(last, first, "error");
-            }
-        };
-        // The player, waited for here (never on the reader) while the field
-        // shows on the interval and `stop` and the time are watched.
-        let player = match source {
-            Ok((p, actual)) => {
-                *who.lock().unwrap_or_else(|p| p.into_inner()) = actual;
-                p
-            }
-            Err((builder, key)) => loop {
-                if let Some(reason) = ended() {
-                    return finish(None, &first, reason);
-                }
-                let next = last_report + interval;
-                let until_tick = until.map_or(next, |u| u.min(next));
-                // Precise only when the time limit comes before the tick.
-                let precise = until.is_some_and(|u| u <= next);
-                match builder.wait(&key, Some(until_tick), Some(&flag), precise) {
-                    Some(Ok((p, actual))) => {
-                        *who.lock().unwrap_or_else(|p| p.into_inner()) = super::runs_as(actual.clone());
-                        if !super::runs_hybrid(&actual) {
-                            return classically(None, &first);
-                        }
-                        break p;
-                    }
-                    Some(Err(err)) => {
-                        eprintln!("crab: error: {}", format!("{err:#}").replace('\n', "; "));
-                        return finish(None, &first, "error");
-                    }
-                    None if Instant::now() < until_tick && ended().is_none() => {
-                        eprintln!("crab: error: x-crab-internal the player build was replaced");
-                        return finish(None, &first, "error");
-                    }
-                    None => tick(&mut last, &mut first, &mut last_report),
-                }
-            },
-        };
-        for level in 0.. {
-            if let Some(reason) = ended() {
-                return finish(last, &first, reason);
-            }
-            let deadline = until.map_or(Instant::now() + budget, |u| u.min(Instant::now() + budget));
-            // A stopped search still holds the player: wait for it, within
-            // this level's budget and watching `stop`, before taking it.
-            let mut free = false;
-            while Instant::now() < deadline && ended().is_none() {
-                let wake = deadline.min(last_report + interval);
-                let wait = if until.is_some_and(|u| u <= wake) { super::wait_until } else { super::wait_coarse };
-                if wait(Some(wake), Some(&flag), || orphans.lock().expect("orphans").iter().all(std::thread::JoinHandle::is_finished).then_some(())).is_some() {
-                    free = true;
-                    break;
-                }
-                tick(&mut last, &mut first, &mut last_report);
-            }
-            if !free {
-                budget = (budget * 2).min(Duration::from_secs(60));
-                continue;
-            }
-            let (tx, rx) = mpsc::channel();
-            let (player, data, pos2) = (player.clone(), data.clone(), pos.clone());
-            let seed = req.seed.wrapping_add(level as u64);
-            let child = std::thread::spawn(move || {
-                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    #[cfg(test)]
-                    {
-                        let mock = *crate::crab::MOCK_SEARCH.lock().unwrap_or_else(|p| p.into_inner());
-                        if let Some(mock) = mock {
-                            return mock(deadline);
-                        }
-                    }
-                    let public = pos2.public();
-                    let own = crab_core::Player { rack: pos2.racks()[0], private_history: Vec::new() };
-                    let obs = pos2.observation(&public, &own)?;
-                    let mut p = player.lock().unwrap_or_else(|p| p.into_inner());
-                    p.rack_belief = model;
-                    #[cfg(feature = "spatial")]
-                    { p.spatial_choice(&data.kwg, &obs, seed, deadline)?.context("x-crab-internal the hybrid does not search this bag") }
-                    #[cfg(not(feature = "spatial"))]
-                    { let _ = (&p, &data, obs, seed, deadline); anyhow::bail!("x-crab-weights-unavailable no neural player in this build") }
-                }));
-                let result: Result<(crab_core::player::Choice, String, usize)> =
-                    ran.unwrap_or_else(|p| Err(anyhow::anyhow!("x-crab-internal {}", super::panic_text(&*p))));
-                // Here, so that a search nobody waits for any more does it too.
-                if let Err(err) = &result {
-                    crate::crab::retire_gpu(err);
-                }
-                // Stamped when it completed: a result after the time limit
-                // is dropped, as a turn's is.
-                let _ = tx.send((result, Instant::now()));
-            });
-            loop {
-                // Until the search's result, the next report, the time limit
-                // or a stop, precisely.
-                let next = last_report + interval;
-                let wake = until.map_or(next, |u| u.min(next));
-                // Precise only toward the time limit; a report tick or an
-                // unlimited search sleeps.
-                let wait = if until.is_some_and(|u| u <= next) { super::wait_until } else { super::wait_coarse };
-                let got = wait(Some(wake), Some(&flag), || match rx.try_recv() {
-                    Err(mpsc::TryRecvError::Empty) => None,
-                    Ok(r) => Some(Ok(r)),
-                    Err(mpsc::TryRecvError::Disconnected) => Some(Err(mpsc::RecvTimeoutError::Disconnected)),
-                })
-                .unwrap_or(Err(mpsc::RecvTimeoutError::Timeout));
-                match got {
-                    Ok((Err(_), _)) => {
-                        let _ = child.join();
-                        let mut w = who.lock().unwrap_or_else(|p| p.into_inner());
-                        *w = super::runs_as(w.clone());
-                        drop(w);
-                        return match ended() {
-                            Some(reason) => finish(last, &first, reason),
-                            None => classically(last, &first),
-                        };
-                    }
-                    Ok((_, at)) if until.is_some_and(|u| at > u) => {
-                        let _ = child.join();
-                        return finish(last, &first, "movetime");
-                    }
-                    Ok((Ok((choice, _trace, plies)), _)) => {
-                        let _ = child.join();
-                        // A search the deadline ended before its first round
-                        // has nothing to report.
-                        if choice.rounds > 0 {
-                            work += choice.candidates.iter().map(|c| c.samples).sum::<u64>();
-                            let r = report(&choice, &pos, level, work, plies, start, None);
-                            answer(&r);
-                            last_report = Instant::now();
-                            last = Some(r);
-                        }
-                        tick(&mut last, &mut first, &mut last_report);
-                        break;
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if let Some(reason) = ended() {
-                            orphans.lock().expect("orphans").push(child);
-                            return finish(last, &first, reason);
-                        }
-                        tick(&mut last, &mut first, &mut last_report);
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        let _ = child.join();
-                        return finish(last, &first, "error");
-                    }
+        let mut tick = Instant::now() + interval;
+        let reason = loop {
+            // Precise only toward the time limit; a report tick or an
+            // unlimited search sleeps.
+            let wake = until.map_or(tick, |u| u.min(tick));
+            let wait = if until.is_some_and(|u| u <= tick) { super::wait_until } else { super::wait_coarse };
+            match wait(Some(wake), Some(&flag), || match rx.try_recv() {
+                Ok(reason) => Some(reason),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some("error"),
+            }) {
+                Some(reason) => break reason,
+                None if flag.load(Ordering::Relaxed) => break "stop",
+                None if until.is_some_and(|u| Instant::now() >= u) => break "movetime",
+                None => {
+                    let (r, who) = current();
+                    sink(&Report { stop: None, ..r }, &pos, &who);
+                    tick = Instant::now() + interval;
                 }
             }
-            budget = (budget * 2).min(Duration::from_secs(60));
+        };
+        let (r, who) = current();
+        finished.store(true, Ordering::Release);
+        sink(&Report { stop: Some(reason), ..r }, &pos, &who);
+        // It ends within a wave of a stop. The player is its until then.
+        if searcher.is_finished() {
+            let _ = searcher.join();
+        } else {
+            orphans.lock().expect("orphans").push(searcher);
         }
     });
     e.running = Some(super::Running { stop, done, handle, limited });

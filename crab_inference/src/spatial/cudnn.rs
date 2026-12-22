@@ -15,7 +15,7 @@
 //! `[t * c + cin, cout]`. cuDNN's cross-correlation with padding 1 reads
 //! `x[row + kh - 1, col + kw - 1]` against the NHWC filter `[cout, kh, kw, cin]`. So
 //! `kh = t / 3`, `kw = t % 3`, and the filter is the transpose of the weight matrix.
-use super::{Buf, Device, Raw, Res, err, threads};
+use super::{Buf, Device, Op, Precision, Raw, Res, err, threads};
 use cudarc::{cudnn::sys as dnn, driver::*};
 use std::{collections::HashMap, ffi::c_void, ptr::null_mut, sync::Arc};
 
@@ -67,11 +67,7 @@ impl Cudnn {
     fn new(stream: &Arc<CudaStream>, width: usize) -> Res<Self> {
         // cudarc panics when the library is absent, so look before the first call.
         if !unsafe { dnn::is_culib_present() } {
-            return Err(format!(
-                "the leaf critic's 3x3 convolution needs cuDNN 9 and no cuDNN library is on the search path \
-                 (looked for cudnn64_9.dll among {} names). It ships beside cuBLAS in PyTorch's lib directory",
-                cudarc::get_lib_name_candidates("cudnn").len()
-            ));
+            return Err("the cuDNN 9 library was not found (`crab setup gpu` fetches it)".into());
         }
         let version = unsafe { dnn::cudnnGetVersion() };
         if version / 10_000 != 9 {
@@ -288,6 +284,27 @@ impl Device {
     }
 }
 
+/// A convolution and a product, each by an identity weight at the network's width, must
+/// give back their input. This runs a kernel that NVRTC compiled, cuBLAS and cuDNN.
+pub fn self_test() -> Res<()> {
+    let (boards, c) = (4, 256);
+    let d = Device::new(Precision::F16)?;
+    let operand = |host: Vec<f32>| -> Res<Buf> { d.cast(&d.stream.clone_htod(&host).map_err(err)?) };
+    let eye = |rows: usize, first: usize| (0..rows * c).map(|i| f32::from(u8::from(i / c == first + i % c))).collect();
+    let x = operand((0..boards * 225 * c).map(|i| (i * 7 % 31) as f32 / 16. - 1.).collect())?;
+    let sent = d.read(&x)?;
+    let convolved = d.conv3_half(0, &*operand(eye(9 * c, 4 * c))?, &x, boards, c)?;
+    if d.read(&convolved)? != sent {
+        return Err("the cuDNN test convolution gave a wrong result".into());
+    }
+    let weight = operand(eye(c, 0))?;
+    let product = d.mm_half(boards * 225, c, c, Op::Act(&x), Op::Act(&weight))?;
+    if d.read(&product)? != sent {
+        return Err("the cuBLAS test product gave a wrong result".into());
+    }
+    Ok(())
+}
+
 /// The FP16 values packed two to an FP32 slot, as the device stores product operands.
 #[cfg(test)]
 pub(super) fn halves(packed: &[f32]) -> Vec<u16> {
@@ -312,7 +329,6 @@ fn half_to_f32(h: u16) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Op, Precision};
     use super::*;
     use crate::fixture::Rng;
 

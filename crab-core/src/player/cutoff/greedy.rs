@@ -444,6 +444,7 @@ fn encode_state<T>(
     })
 }
 
+pub mod anytime;
 pub mod bench;
 pub mod reply;
 pub mod teacher;
@@ -654,8 +655,7 @@ mod tests {
         for game_cap_first in [true, false] {
             let now = Instant::now();
             let future = Duration::from_secs(60);
-            let remaining = if game_cap_first { Duration::from_millis(100) } else { future };
-            let clock = TurnClock::new(now, remaining, 60, 1e-12);
+            let clock = TurnClock::new((if game_cap_first { now } else { now + future }).into(), 1e-12);
             let dispatch = if game_cap_first { now + future } else { now };
             assert_eq!(clock.deadline() == now, game_cap_first);
             let (choice, report) = search_top_two(&lex, &klv, &view, field.clone(), 27,
@@ -691,7 +691,7 @@ mod tests {
             let timing = PipelineTiming::default();
             let rounds = pipe.run(
                 &mut field, &mut [true; 3], 61, None, 8, pack, &workers,
-                start + Duration::from_secs(30), &timing, None,
+                start + Duration::from_secs(30), &timing, None, None,
                 None,
                 || {
                     let ordinal = next;
@@ -744,7 +744,7 @@ mod tests {
                     let mut pipe=InFlight { scorer:&mut scorer,busy:&mut busy,event_wait:false,paired_stopping:false,
                         origin:start,trace:None,valuation:Valuation::ModelWithEmptyLeaves,error:None, snis: None};
                     pipe.run(&mut field,&mut active,120,Some(120),batch,false,&workers,start+std::time::Duration::from_secs(30),
-                        &PipelineTiming::default(),None,None,|| ([0;27],crate::player::DrawBag::new(&[]),0,true),
+                        &PipelineTiming::default(),None,None,None,|| ([0;27],crate::player::DrawBag::new(&[]),0,true),
                         |_,i,_,_| Some(Branch::Cutoff(1.-i as f32/8., i as f64/8.))).unwrap();
                     assert_eq!(active,[false,false,false,true,true]);
                     assert_eq!(field.iter().map(|c|c.samples).collect::<Vec<_>>(),[8,8,21,41,41]);
@@ -792,7 +792,7 @@ mod tests {
                 ([0; 27], crate::player::DrawBag::new(&[]), w, true)
             };
             let (limit, until) = (if cap.is_some() { 400 } else { 300 }, start + std::time::Duration::from_secs(60));
-            pipe.run(&mut field, &mut active, limit, cap, 7, false, &workers, until, &PipelineTiming::default(), None,
+            pipe.run(&mut field, &mut active, limit, cap, 7, false, &workers, until, &PipelineTiming::default(), None, None,
                 snis.as_mut(), deal, |d, i, _, _| Some(Branch::Settled(value(d.2, i), true))).unwrap();
             (field, snis.map(|s| (s.book.gamma(), s.weighted.iter().map(|w| w.values().iter().map(|v| v.0).collect::<Vec<_>>()).collect::<Vec<_>>())))
         };
@@ -869,7 +869,7 @@ mod tests {
                 ([0; 27], crate::player::DrawBag::new(&[]), w, true)
             };
             pipe.run(&mut field, &mut active, u64::MAX, None, 7, false, &workers, start + std::time::Duration::from_millis(1_500),
-                &PipelineTiming::default(), Some(&mut pairs), Some(&mut snis), deal,
+                &PipelineTiming::default(), Some(&mut pairs), None, Some(&mut snis), deal,
                 |d, i, _, _| Some(Branch::Settled(value(d.2, i), true))).unwrap();
             assert!(snis.book.unit());
             field.iter().map(|c| c.samples).collect::<Vec<_>>()
@@ -1105,6 +1105,7 @@ mod tests {
                 &timing,
                 Some(&mut pairs),
                 None,
+                None,
                 || {
                     world += 1;
                     ([0; 27], crate::player::DrawBag::new(&[]), world, true)
@@ -1202,6 +1203,7 @@ mod tests {
                 &workers,
                 deadline,
                 &timing,
+                None,
                 None,
                 None,
                 || {

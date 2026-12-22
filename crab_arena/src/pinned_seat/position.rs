@@ -192,11 +192,12 @@ pub(super) fn decode(
         let delta = public.scores[1 - leg] - prev.scores[1 - leg];
         let last = if placed.is_empty() {
             ensure!(delta == 0, "points without a play");
-            // A plain CGP omits exchanges. The selected policies only consume
-            // exchange counts. Check these against the real public history
-            // before accepting any pair, including at the first response.
+            // A plain CGP omits exchanges and their size. Crab exchanges four
+            // tiles in the median, which the rack model reads. The other
+            // policies only consume the number of exchanges, which the pinned
+            // record checks against the real public history.
             if bag >= 7 {
-                PublicMove::Exchange(1)
+                PublicMove::Exchange(4)
             } else {
                 PublicMove::Pass
             }

@@ -395,6 +395,7 @@ fn main() {
                                 &lex,
                                 klv,
                                 &view,
+                                &crab_core::belief::late::RackWeights::uniform(&view),
                                 baseline.clone(),
                                 0x5eed,
                                 until,

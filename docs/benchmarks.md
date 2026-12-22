@@ -1,14 +1,20 @@
 # Benchmarks
 
-This page has three measurements: games against Macondo and MAGPIE, how well Crab
-guesses the opponent's tiles, and the speed test built into `crab`.
+This page has four measurements: games against Macondo and MAGPIE, fast games between
+Crab 0.1.1 and the build before 0.1.0, how well Crab guesses the opponent's tiles, and the
+speed test built into `crab`.
+
+**Which version?** Version 0.1.1 plays other moves than 0.1.0. The games against Macondo and
+MAGPIE belong to 0.1.0, and 0.1.1 has not played those programs. For 0.1.1 there are only the
+[fast games against the older Crab](#version-011-against-the-older-crab).
 
 Everything was measured on one computer: a Ryzen 9 5900X (12 cores, 24 threads)
 with an RTX 3070 Ti (8 GB), on Windows 10.
 
 ## Games against Macondo and MAGPIE
 
-`crab-deep-hybrid`, the GPU engine, played 302 deals against each opponent.
+These results belong to version 0.1.0. `crab-deep-hybrid`, the GPU engine, played 302
+deals against each opponent.
 
 <!-- match-results:start -->
 | Opponent | Figure | Crab's score | Luck-adjusted score | Wins / ties / losses | Deals won / even / lost | Elo difference |
@@ -25,7 +31,7 @@ Of its 60 seconds, Crab used on average 41 seconds a game against Macondo, which
 Other programs were also using this computer during part of the match, and at times they slowed Crab. In 102 of the 604 deals Crab's own work ran clearly slower than usual (its GPU batches took over 15% longer than the match's median, or its CPU batches over three times as long). In 23 deals Crab did not finish the first step of its search on at least one turn. We replayed those deals once, after the match, and the "with replays" figures use the replay instead.
 <!-- match-results:end -->
 
-The default CPU engine, `crab-deep-v2`, has not played these versions. There is no
+The default CPU engine, `crab-deep-v2`, has not played these programs. There is no
 result for it, and no result at other time limits.
 
 ### How to read the table
@@ -71,7 +77,7 @@ result for it, and no result at other time limits.
 - **Checks.** A separate program replayed every game from the recorded tile order. It
   checked every move, score and clock.
 
-**The Crab that played.** The match started before this release was final. It used
+**The Crab that played.** The match started before version 0.1.0 was final. It used
 development build `5068980c`. Version 0.1.0 adds three fixes: it uses the clock better in
 games that are not 60 seconds long, it carries on when the GPU fails, and RackNet accepts
 the NWL23 files of both Macondo and MAGPIE. None of them changes play in a 60-second game
@@ -79,16 +85,16 @@ with the files below.
 
 ### Word list files
 
-All three players used NWL23. Macondo and MAGPIE each publish a word graph and a leave
+All three players used NWL23. Woogles, for Macondo, and MAGPIE each publish a word graph and a leave
 table for it, under the same names. The two word graphs hold the same words of up to 15
 letters. The leave tables differ.
 
 | File | SHA-256 | Used by |
 | --- | --- | --- |
-| `NWL23.kwg`, Macondo's word graph | `950492fe8d4c75ad5e595c756d10c5ec671a711fe5b21a5dd05eef63b21d688f` | Crab, Macondo |
+| `NWL23.kwg`, Macondo's word graph, which Crab now downloads | `950492fe8d4c75ad5e595c756d10c5ec671a711fe5b21a5dd05eef63b21d688f` | Crab, Macondo |
 | `NWL23.kwg`, MAGPIE's word graph | `3e74af981fdd974e107283f686da0fe4b7ec84ad0d825d444330c338c33b91ba` | MAGPIE |
 | `NWL23.klv2`, MAGPIE's leave table | `8ff8db0d2eacf3482041e6dd51957bdc0ccc777184f91ea29d868c253c45fa03` | Crab, MAGPIE |
-| `NWL23.klv2`, Macondo's leave table | `c9526d6e2e4bd7735e9542dc257a337064ee776048c81773625c4bbfb18cb02a` | Macondo |
+| `NWL23.klv2`, Macondo's leave table, which Crab now downloads | `c9526d6e2e4bd7735e9542dc257a337064ee776048c81773625c4bbfb18cb02a` | Macondo |
 
 Crab works with the files of either program. With Macondo's leave table it values some
 leaves a little differently than in this match. We have not measured the difference in
@@ -132,6 +138,29 @@ audit deal-macondo.json "$CRAB_KWG"
 `60000` is the clock in milliseconds. The program does not overwrite a file, so give
 each deal a new name. For the CPU engine, write `crab-deep-v2` instead of
 `crab-deep-hybrid`.
+
+## Version 0.1.1 against the older Crab
+
+Version 0.1.1 has a changed CPU engine. We played it against the build that played the match
+above, `5068980c`. Both sides ran `crab-deep-v2` with one thread, and every deal was played
+twice with the seats swapped.
+
+| Clock for the whole game | Deals | Score of the new engine | Standard error |
+| --- | ---: | ---: | ---: |
+| 1 second | 240 | 87.6% | 1.5 |
+| 5 seconds | 240 | 62.0% | 2.3 |
+
+- **These are fast games.** On the 1-second clock the older engine had time for three to six
+  sampled worlds a turn, and played the move that happened to do best in them. The new engine
+  starts from each move's equity. The gain is smaller at 5 seconds, and we have no result for
+  longer games.
+- **It says nothing about other programs.** A gain against an older Crab need not be a gain of
+  the same size against Macondo or MAGPIE.
+- **The builds.** The new side was a build from a few hours before the release. Version 0.1.0
+  had two small repairs that the older side lacked, both for turns with almost no time
+  left.
+- **Conditions.** Our own computer, twelve games at a time on twelve cores, NWL23. No game was
+  lost on time.
 
 ## Network files
 
@@ -213,19 +242,21 @@ longest was 30 ms.
 `crab bench` does a fixed amount of work on 88 built-in NWL23 positions and prints how
 fast it went. It also prints a signature, a number made from all the results. The
 signature does not depend on the speed of the computer or the number of threads, so it
-shows whether a build computes the same thing as this release.
+shows whether a build computes the same thing as this version.
 
 ```sh
 crab bench --kwg /path/to/NWL23.kwg --klv /path/to/NWL23.klv2 --threads 6
 ```
 
-| Leave table | Signature |
-| --- | --- |
-| MAGPIE's `NWL23.klv2` (`8ff8db0d…`) | `425cb223d41d258f` |
-| Macondo's `NWL23.klv2` (`c9526d6e…`) | `829b36e2ad13bfbf` |
+| Leave table | Signature of 0.1.1 | Signature of 0.1.0 |
+| --- | --- | --- |
+| The `NWL23.klv2` that Crab downloads, also Macondo's (`c9526d6e…`) | `7bcc722d5658343d` | `829b36e2ad13bfbf` |
+| MAGPIE's `NWL23.klv2` (`8ff8db0d…`) | `394ef06925defdd1` | `425cb223d41d258f` |
 
 Any other file gives another signature. `--scale N` multiplies the work, and changes
 the signature too.
+
+The rates are from version 0.1.0:
 
 <!-- bench-rates:start -->
 | Workload | Positions | What it does | Rate |

@@ -29,6 +29,7 @@ X_CRAB_CODES = {"x-crab-data-invalid", "x-crab-data-read-failed", "x-crab-weight
 POSITIONS = [OPENING, MIDGAME, BAG3, ENDGAME]
 GO_WORDS = ["gen", "sim", "endgame", "auto", "infer", "peg", "movetime", "iterations", "candidates", "top", "seed",
             "threads", "depth", "stopcondition", "useinference", "firstwin", "only", "also", "x-crab-interval",
+            "x-crab-time", "x-crab-inc", "x-crab-basetime",
             "cap", "leafbag", "id", "bogus"]
 VALUES = ["0", "1", "-1", "7", "50", "99.9", "100", "1e9", "18446744073709551616", "abc", "", "nan", "8D.RETAINS",
           "pass", "ex.ABC", "ex.4", "phony.8D.RETAINS", "H8.(Q)I", "8G.S(CAT)TER", "rack.AEI", "8D.", ".", "?"]
@@ -134,6 +135,7 @@ def json_seeds(rng: random.Random) -> list[dict]:
         {"cmd": "set", "threads": 2, "rack_model": "uniform"},
         {"cmd": "position", "gcg": "#player1 a A\n#player2 b B\n>a: AEINRST 8D RETAINS +66 66\n", "turn": 2},
         {"cmd": "play", "movetime": 50},
+        {"cmd": "play", "time": 1000, "inc": 10, "movetime": 50},
         {"cmd": "isready", "id": "x"},
     ]
 

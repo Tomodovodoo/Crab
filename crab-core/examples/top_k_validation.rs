@@ -1,7 +1,7 @@
 //! Usage: top_k_validation NWL23.kwg NWL23.klv2 matched-train-parts.txt [K]
 use crab_core::{
     klv::Klv,
-    movegen::{Action, Kwg, Prepared, best::Best, generate, words},
+    movegen::{Action, Kwg, Prepared, best::Best, generate, tiles_left, words},
     player::leave_term,
     referee::DISTRIBUTION,
     warm,
@@ -67,7 +67,11 @@ fn main() {
                     for (v, n) in leave.iter_mut().zip(m.consumed) {
                         *v -= n;
                     }
-                    Best { action: m.action, score: m.score, equity: m.score as f32 + term(&leave) }
+                    let left = match m.action {
+                        Action::Place(_) => tiles_left::by_played(bag)[usize::from(m.consumed.iter().sum::<u8>())],
+                        _ => 0.,
+                    };
+                    Best { action: m.action, score: m.score, equity: m.score as f32 + left + term(&leave) }
                 })
                 .collect();
             full.sort_unstable_by(|a, b| {

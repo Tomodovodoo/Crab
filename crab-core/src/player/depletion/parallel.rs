@@ -2,13 +2,18 @@
 //! one deal. The coordinator credits draws in their sampled order, including
 //! repeated physical copies, independently of which worker finishes first.
 use super::*;
+use crate::belief::late::Sampler;
 use crossbeam_channel::{Receiver, Sender};
 
 struct Deal {
     held: Rack,
     draw: Vec<u8>,
     seed: u64,
-    mass: usize,
+    /// How often it stands in the drawing order: its physical orderings
+    /// under uniform weights.
+    copies: usize,
+    /// Its share of `Pool::whole`: physical orderings times the rack's ratio.
+    mass: f64,
     rows: Vec<Option<Outcome>>,
     credited: bool,
 }
@@ -16,7 +21,14 @@ struct Deal {
 struct Pool {
     deals: Vec<Deal>,
     order: Vec<usize>,
+    /// Draws in the order at first, when the deals are enumerated.
     size: Option<usize>,
+    /// The enumerated deals' weight together.
+    whole: f64,
+    /// Enumerated deals not yet credited.
+    open: usize,
+    /// Racks by weight, for deals that are sampled under a belief.
+    sampler: Option<Sampler>,
     bag: usize,
     tiles: Vec<u8>,
     fixed_rack: Option<Rack>,
@@ -25,17 +37,21 @@ struct Pool {
 }
 /// Distinct unordered refills with their uniform physical multiplicities.
 pub(super) fn draining_deals(v: &View) -> Vec<(Vec<u8>, Rack, i64)> {
-    let mut deals: Vec<_> = Pool::new(v, 0, 0, true, None)
+    let mut deals: Vec<_> = Pool::new(v, &RackWeights::uniform(v), 0, 0, true, None)
         .deals
         .into_iter()
-        .map(|d| (d.draw, d.held, d.mass as i64))
+        .map(|d| (d.draw, d.held, d.copies as i64))
         .collect();
     deals.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     deals
 }
 
 impl Pool {
-    fn new(v: &View, ranks: usize, seed: u64, unordered: bool, fixed_rack: Option<Rack>) -> Self {
+    /// The fewest draws a belief's deals are sampled as, so that rounding
+    /// their weights to whole draws hardly moves them.
+    const DRAWS: f64 = 4096.;
+
+    fn new(v: &View, racks: &RackWeights, ranks: usize, seed: u64, unordered: bool, fixed_rack: Option<Rack>) -> Self {
         crate::profile_scope!(Draw);
         let bag = count(&v.unseen) - v.opponent_rack_size;
         let stock = if let Some(rack) = fixed_rack {
@@ -54,13 +70,18 @@ impl Pool {
             deals: Vec::new(),
             order: Vec::new(),
             size: None,
+            whole: 0.,
+            open: 0,
+            sampler: None,
             bag,
             tiles,
             fixed_rack,
             ranks,
             rng: Rng::new(seed),
         };
+        let weighed = fixed_rack.is_none() && !racks.is_uniform();
         if bag > 4 && !unordered {
+            pool.sampler = weighed.then(|| racks.sampler());
             return pool;
         }
         let mut index = HashMap::new();
@@ -70,13 +91,14 @@ impl Pool {
                     held: fixed_rack.unwrap_or(held),
                     draw,
                     seed: 0,
-                    mass: 0,
+                    copies: 0,
+                    mass: 0.,
                     rows: vec![None; ranks],
                     credited: false,
                 });
                 pool.deals.len() - 1
             });
-            pool.deals[id].mass += 1;
+            pool.deals[id].copies += 1;
             pool.order.push(id);
         };
         if unordered {
@@ -97,6 +119,20 @@ impl Pool {
                 add(held, draw);
             }
         }
+        for d in &mut pool.deals {
+            d.mass = d.copies as f64 * if weighed { racks.ratio(&d.held) } else { 1. };
+            pool.whole += d.mass;
+        }
+        if weighed {
+            // Draws in proportion to the weights, at least one of each deal.
+            let scale = Self::DRAWS.max(pool.order.len() as f64) / pool.whole;
+            pool.order.clear();
+            for (id, d) in pool.deals.iter_mut().enumerate() {
+                d.copies = (d.mass * scale).round().max(1.) as usize;
+                pool.order.extend(std::iter::repeat_n(id, d.copies));
+            }
+        }
+        pool.open = pool.deals.len();
         pool.size = Some(pool.order.len());
         for i in (1..pool.order.len()).rev() {
             let j = pool.rng.below(i + 1);
@@ -114,17 +150,32 @@ impl Pool {
         }
         self.deals.clear();
         for _ in 0..length {
-            self.rng.shuffle(&mut self.tiles);
-            let (draw, rest) = self.tiles.split_at(self.bag);
-            let mut held = [0; 27];
-            for &t in rest {
-                held[t as usize] += 1;
-            }
+            let (held, draw) = if let Some(sampler) = &self.sampler {
+                // The rack by weight; the bag is the rest in any order.
+                let held = sampler.draw(&mut self.rng);
+                let mut left = held;
+                let mut draw: Vec<u8> = self.tiles.iter().copied().filter(|&t| {
+                    let kept = left[usize::from(t)] > 0;
+                    left[usize::from(t)] -= u8::from(kept);
+                    !kept
+                }).collect();
+                self.rng.shuffle(&mut draw);
+                (held, draw)
+            } else {
+                self.rng.shuffle(&mut self.tiles);
+                let (draw, rest) = self.tiles.split_at(self.bag);
+                let mut held = [0; 27];
+                for &t in rest {
+                    held[t as usize] += 1;
+                }
+                (self.fixed_rack.unwrap_or(held), draw.to_vec())
+            };
             self.deals.push(Deal {
-                held: self.fixed_rack.unwrap_or(held),
-                draw: draw.to_vec(),
+                held,
+                draw,
                 seed: self.rng.next(),
-                mass: 0,
+                copies: 0,
+                mass: 0.,
                 rows: vec![None; self.ranks],
                 credited: false,
             });
@@ -260,6 +311,7 @@ pub(super) fn compare(
     kwg: &Kwg,
     klv: &Klv,
     v: &View,
+    racks: &RackWeights,
     candidates: &[Candidate],
     seed: u64,
     stop: Instant,
@@ -271,7 +323,8 @@ pub(super) fn compare(
     batch_limit: Option<usize>,
     mut report: Option<&mut Report<'_>>,
 ) -> (Vec<Race>, Work) {
-    let cancel = report.as_ref().and_then(|r| r.cancel);
+    let answered = crate::player::published::answered_flag();
+    let cancel = report.as_ref().and_then(|r| r.cancel).or(answered.as_deref());
     // `go peg` values a lone finalist too, with no rival to race: until its
     // deals are done, or proved once deepening. Never in play.
     let solo = report.is_some() && candidates.len() == 1;
@@ -281,21 +334,28 @@ pub(super) fn compare(
     let unordered = candidates.iter().all(
         |c| matches!(c.action,Action::Place(slots) if slots.iter().filter(|&&s|s!=0).count()>=bag),
     );
+    // A report counts physical orderings.
+    assert!(report.is_none() || racks.is_uniform());
     let mut pool = Pool::new(
         v,
+        racks,
         candidates.len(),
         seed ^ 0xcf167b3d20ed,
         unordered,
         fixed_rack,
     );
-    // Chance bounds must count the same physical stock as the deal pool.
+    // Chance bounds must count the same physical stock as the deal pool: with
+    // the rack known, only the bag is left to chance.
     let mut chance = v.clone();
     if let Some(held) = fixed_rack {
         chance.unseen = std::array::from_fn(|t| v.unseen[t] - held[t]);
+        chance.opponent_rack_size = 0;
     }
-    let mut classes = DrawClasses::for_candidates(&chance, candidates, bag, unordered, searched);
+    let known = fixed_rack.map(|_| RackWeights::uniform(&chance));
+    let racks = known.as_ref().unwrap_or(racks);
+    let mut classes = DrawClasses::for_candidates(racks, candidates, bag, unordered, searched);
     let mut races: Vec<_> = (1..candidates.len())
-        .map(|r| Race::new(r, pool.size))
+        .map(|r| Race::new(r, pool.size, pool.whole))
         .collect();
     let size = workers * 2;
     let mut work = Work::default();
@@ -358,7 +418,8 @@ pub(super) fn compare(
                     cut_short = true;
                     break 'sampling;
                 }
-                let mass = if d.credited { 0 } else { d.mass };
+                let mass = if d.credited { 0. } else { d.mass };
+                pool.open -= usize::from(pool.size.is_some() && !d.credited);
                 d.credited = true;
                 if pool.size.is_none() && let Some(r) = report.as_deref_mut() {
                     // A sampled deal counts each time it is drawn.
@@ -381,16 +442,29 @@ pub(super) fn compare(
                         wide && !unordered,
                         candidates.len() - 1,
                     );
-                    r.constrain(&classes);
+                    r.constrain(&classes, racks.total());
                 }
                 if solo && settled(&lone) {
                     break;
                 }
             }
+            // Every deal is in: more draws of them would only blur their
+            // weighted mean.
+            let all = pool.size.is_some() && pool.open == 0;
+            if all {
+                for r in races.iter_mut().filter(|r| !r.dropped) {
+                    r.count(pool.deals.iter().map(|d| {
+                        d.mass * (d.rows[r.rank].unwrap().estimate - d.rows[0].unwrap().estimate)
+                    }).sum());
+                }
+            }
             post_selection(v, candidates, &races);
+            if all {
+                break;
+            }
         }
         let mut passes = usize::from(!cut_short && !over());
-        if unordered && pool.order.is_empty() && pool.deals.iter().all(|d| d.credited) {
+        if unordered && pool.open == 0 {
             let mut cap = 768u64;
             let more = |done: usize, r: &Option<&mut Report<'_>>| r.as_ref().and_then(|r| r.passes).is_none_or(|p| done < p);
             while left > 0 && !over() && (if solo { open(&pool.deals) } else { races.iter().any(|r| !r.dropped) }) && more(passes, &report) {
@@ -420,6 +494,7 @@ pub(super) fn compare(
                                 [old[0].unwrap(), old[r.rank].unwrap()],
                                 [d.rows[0].unwrap(), d.rows[r.rank].unwrap()],
                                 d.mass,
+                                d.copies,
                             );
                         }
                     }
@@ -455,7 +530,7 @@ fn valued(d: &Deal, weight: usize) -> Valued {
 
 /// The credited deals, each once with its physical multiplicity.
 fn snapshot(deals: &[Deal]) -> Vec<Valued> {
-    deals.iter().filter(|d| d.credited).map(|d| valued(d, d.mass)).collect()
+    deals.iter().filter(|d| d.credited).map(|d| valued(d, d.copies)).collect()
 }
 
 #[cfg(test)]
@@ -471,8 +546,10 @@ mod tests {
         }
         for bag in 2..=6 {
             let orders: usize = (0..bag).map(|i| tiles.len() - i).product();
+            let v = View { board: [0; 225], rack: [0; 27], unseen: stock, opponent_rack_size: tiles.len() - bag, scores: [0; 2], scoreless: 0, last: None };
+            let racks = RackWeights::uniform(&v);
             for take in 0..=bag {
-                let mut classes = DrawClasses::new(tiles.len(), bag, take);
+                let mut classes = DrawClasses::new(&racks, bag, take);
                 let mut exact = 0.;
                 for id in 0..orders {
                     let (held, draw) = decode(id, &tiles, bag);
@@ -490,9 +567,53 @@ mod tests {
                 assert_eq!(classes.limits[0], classes.limits[1]);
                 assert_eq!(
                     classes.limits[0] * orders as f64,
-                    exact * classes.total as f64
+                    exact * racks.total() * classes.orders
                 );
-                assert_eq!(difference(Some(&classes), Some(&classes)), [0., 0.]);
+                assert_eq!(difference(racks.total(), Some(&classes), Some(&classes)), [0., 0.]);
+            }
+        }
+
+        // Weighed racks: the classes of any split add up to the racks'
+        // weight, exactly, and price a value that depends on the rack.
+        let mut v = View { board: [0; 225], rack: [0; 27], unseen: stock, opponent_rack_size: 0, scores: [0; 2], scoreless: 0, last: None };
+        for bag in 2..=6 {
+            v.opponent_rack_size = tiles.len() - bag;
+            let racks = RackWeights::given(&v, |r| 0.2 + f64::from(r[26]) * 1.3 + f64::from(r[0]));
+            let mut pool = Pool::new(&v, &racks, 1, 5, false, None);
+            if bag <= 4 {
+                assert!(pool.order.len() >= 4000 && pool.open == pool.deals.len());
+                let orders: usize = (1..=bag).product();
+                assert_eq!(pool.whole, racks.total() * orders as f64);
+                let mean: f64 = pool.order.iter().map(|&i| f64::from(pool.deals[i].held[26])).sum::<f64>() / pool.order.len() as f64;
+                let exact: f64 = racks.racks().iter().map(|(r, w)| w * f64::from(r[26])).sum::<f64>() / racks.total();
+                assert!((mean - exact).abs() < 0.02, "bag {bag}: {mean} {exact}");
+            } else {
+                // Sampled deals follow the weights too, and fill the stock.
+                let ids = pool.batch(20_000);
+                let mut blanks = 0.;
+                for i in ids {
+                    let d = &pool.deals[i];
+                    let mut full = d.held;
+                    d.draw.iter().for_each(|&t| full[usize::from(t)] += 1);
+                    assert_eq!((full, d.draw.len()), (stock, bag));
+                    blanks += f64::from(d.held[26]) / 20_000.;
+                }
+                let exact: f64 = racks.racks().iter().map(|(r, w)| w * f64::from(r[26])).sum::<f64>() / racks.total();
+                assert!((blanks - exact).abs() < 0.02, "bag {bag}: {blanks} {exact}");
+            }
+            for take in 0..=bag {
+                let mut classes = DrawClasses::new(&racks, bag, take);
+                let mut exact = 0.;
+                for id in 0..(0..bag).map(|i| tiles.len() - i).product::<usize>() {
+                    let (held, draw) = decode(id, &tiles, bag);
+                    let value = f64::from(held[26].min(2)) / 2.;
+                    exact += value * racks.ratio(&held);
+                    classes.observe(stock, &draw, [value; 2]);
+                }
+                let orders: usize = (1..=bag).product();
+                assert_eq!(classes.limits[0], classes.limits[1]);
+                assert_eq!(classes.limits[0] * orders as f64, exact * classes.orders);
+                assert_eq!(difference(racks.total(), Some(&classes), Some(&classes)), [0., 0.]);
             }
         }
 
@@ -513,7 +634,7 @@ mod tests {
                     last: None,
                 };
                 for (unordered, n) in [(false, 2), (true, 1)] {
-                    let pool = Pool::new(&v, 2, 71, unordered, Some(held));
+                    let pool = Pool::new(&v, &RackWeights::uniform(&v), 2, 71, unordered, Some(held));
                     assert_eq!(pool.size, Some(n));
                     assert_eq!(pool.deals.len(), n);
                     for d in pool.deals {
@@ -542,7 +663,7 @@ mod tests {
                 v.unseen[1] = 2;
                 v.unseen[26] = 1;
                 for (unordered, n) in [(true, 10), (false, 20)] {
-                    let mut pool = Pool::new(&v, 2, 42, unordered, None);
+                    let mut pool = Pool::new(&v, &RackWeights::uniform(&v), 2, 42, unordered, None);
                     assert_eq!(pool.size, Some(n));
                     let mut visits = vec![0; pool.deals.len()];
                     while !pool.order.is_empty() {
@@ -551,8 +672,8 @@ mod tests {
                         }
                     }
                     for (times, d) in visits.into_iter().zip(pool.deals) {
-                        assert_eq!(times, d.mass);
-                        assert_eq!(d.mass, draw_mass(v.unseen, &d.draw, unordered));
+                        assert_eq!((times, times as f64), (d.copies, d.mass));
+                        assert_eq!(times, draw_mass(v.unseen, &d.draw, unordered));
                     }
                 }
         }

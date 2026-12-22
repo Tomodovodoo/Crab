@@ -39,10 +39,10 @@ fn depth(l: &Line) -> usize {
     if l.worlds > 0 { l.depth + 1 } else { 0 }
 }
 
-/// The ranking is proved: every legal move is in it and every value is
-/// exact. Only then is the best line the best move.
+/// The first line is proved the best move: every legal move was compared,
+/// and none is worth more however the hidden tiles lie.
 fn ranking_proved(r: &Report) -> bool {
-    r.complete_field && r.done && r.lines.iter().all(|l| l.exact)
+    r.complete_field && r.done
 }
 
 /// SIU progress: `info progress ...` and the `info sim move ...` set, or an
@@ -70,7 +70,7 @@ pub fn siu(r: &Report, pos: &Position, pick: &dyn Fn(&Line, usize) -> bool) -> S
     s
 }
 
-/// `info endgame [rank <k>] depth <d> move <m> spread <n> exact <0|1> nodes <n> time <ms> x-crab-field <all|partial> x-crab-ranking <proved|partial> line ...`.
+/// `info endgame [rank <k>] depth <d> move <m> spread <n> exact <0|1> nodes <n> time <ms> x-crab-field <all|partial> x-crab-ranking <proved|partial> [x-crab-stop <reason>] line ...`.
 /// `spread` is the change in the mover's spread from now to the game's end
 /// and `depth` the plies this move's deepest finished search reached (0:
 /// none finished, and `spread` is the static fallback). `exact 1` says this
@@ -85,10 +85,11 @@ fn endgame_line(l: &Line, r: &Report, pos: &Position, rank: Option<usize>) -> St
     }
     let all = r.complete_field && r.lines.iter().all(|l| l.worlds > 0);
     format!(
-        "info endgame {}depth {} move {} spread {} exact {} nodes {} time {} x-crab-field {} x-crab-ranking {} line {}\n",
+        "info endgame {}depth {} move {} spread {} exact {} nodes {} time {} x-crab-field {} x-crab-ranking {}{} line {}\n",
         rank.map_or(String::new(), |k| format!("rank {k} ")),
         depth(l), siu_move(l.action, &pos.board), (l.spread - spread_now(pos)).round() as i64, u8::from(l.exact), r.nodes,
-        r.elapsed.as_millis(), if all { "all" } else { "partial" }, if ranking_proved(r) { "proved" } else { "partial" }, line
+        r.elapsed.as_millis(), if all { "all" } else { "partial" }, if ranking_proved(r) { "proved" } else { "partial" },
+        r.stop.map_or(String::new(), |why| format!(" x-crab-stop {why}")), line
     )
 }
 
@@ -143,7 +144,7 @@ pub fn table(r: &Report, pos: &Position, top: usize, also: &[crab_core::movegen:
         "{} level {} {}{}  {:.1}s  {} {}\n",
         phase_name(r.phase),
         r.level,
-        if r.plies > 0 { format!("plies {}", r.plies) } else { String::new() },
+        if r.plies > 0 { format!("plies {}", r.plies) } else if r.node_cap > 0 { "whole games,".into() } else { String::new() },
         if r.node_cap > 0 { format!(" node cap {}", r.node_cap) } else { String::new() },
         r.elapsed.as_secs_f64(),
         r.work,
@@ -155,6 +156,8 @@ pub fn table(r: &Report, pos: &Position, top: usize, also: &[crab_core::movegen:
             "unvalued (static)".to_string()
         } else if r.phase == Phase::Endgame {
             if l.exact { "exact".to_string() } else { format!("depth {}", l.depth + 1) }
+        } else if l.exact {
+            "exact".to_string()
         } else if l.endgames > 0 {
             format!("{:.0}% of {}", 100. * l.proved as f64 / l.endgames as f64, l.endgames)
         } else {
@@ -172,6 +175,9 @@ pub fn table(r: &Report, pos: &Position, top: usize, also: &[crab_core::movegen:
     }
     if r.phase == Phase::Endgame && ranking_proved(r) {
         s += "every legal move solved exactly: the first is the best move\n";
+    }
+    if r.phase == Phase::PreEndgame && ranking_proved(r) {
+        s += "proved: no legal move is worth more than the first, whatever the opponent holds\n";
     }
     if let Some(stop) = r.stop {
         s += &format!("stopped: {stop}\n");
@@ -249,7 +255,7 @@ pub fn json_report(r: &Report, pos: &Position, top: usize, also: &[crab_core::mo
         "nodes": r.nodes,
         "done": r.done,
         "complete_field": r.complete_field,
-        // Every legal move is ranked and every value is exact: `best` is
+        // Every legal move was compared and none is worth more: `best` is
         // the best move, not only the best of a list.
         "best_proved": ranking_proved(r),
         "stop": r.stop.map(|s| if s == "worlds" { "iterations" } else { s }),

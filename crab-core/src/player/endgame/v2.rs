@@ -460,6 +460,92 @@ impl Table {
     }
 }
 
+/// One worker's solver for many separate short solves. Each result depends
+/// only on the position and the node cap, never on what this worker solved
+/// before, so a search that spreads its solves over any number of workers
+/// gets the same answers. What is kept between solves holds complete move
+/// lists by lane, which no result depends on.
+pub(in crate::player) struct Leaves<'k> {
+    kwg: &'k Kwg,
+    // Always there until drop, which returns it to `IDLE`.
+    table: Option<SharedTable>,
+    /// The most buckets a solve of this worker used.
+    used: usize,
+}
+
+/// Tables of finished workers with the lexicon their lane lists were made
+/// from, for the next search. One that has grown is freed instead, by a
+/// thread of its own: nothing is freed on a turn's clock, and a long session
+/// keeps at most 10 MB or so a table.
+static IDLE: std::sync::Mutex<Vec<([u8; 32], SharedTable)>> = std::sync::Mutex::new(Vec::new());
+
+impl Drop for Leaves<'_> {
+    fn drop(&mut self) {
+        let Some(mut table) = self.table.take() else { return };
+        let caches = table.parked.get_mut().unwrap_or_else(|p| p.into_inner());
+        if self.used <= Self::KEPT && caches.iter().all(|Parked(c)| c.lane_rows.capacity() <= Self::KEPT) {
+            let mut idle = IDLE.lock().unwrap_or_else(|p| p.into_inner());
+            if idle.len() < MAX_PARKED {
+                idle.push((self.kwg.sha256(), table));
+                return;
+            }
+        }
+        // Without a thread to spare the closure, and the table, end here.
+        let _ = std::thread::Builder::new().spawn(move || drop(table));
+    }
+}
+
+impl<'k> Leaves<'k> {
+    /// The most buckets a solve uses (16 MB; pages are mapped when touched).
+    const BUCKETS: usize = 1 << 18;
+    /// The most buckets, and the most lane rows, of a table that is kept:
+    /// about 4 MB each.
+    const KEPT: usize = 1 << 16;
+    /// Lists and rows of the move and lane caches: about 10 MB each.
+    const ROOM: [usize; 2] = [1 << 14, 1 << 18];
+
+    pub(in crate::player) fn new(kwg: &'k Kwg) -> Self {
+        let mut idle = IDLE.lock().unwrap_or_else(|p| p.into_inner());
+        let table = idle.iter().position(|(sha, _)| *sha == kwg.sha256()).map(|i| idle.swap_remove(i).1);
+        drop(idle);
+        Self { kwg, table: Some(table.unwrap_or_else(|| SharedTable::new(Self::BUCKETS))), used: 0 }
+    }
+
+    fn forget(&mut self, cap: u64) -> &SharedTable {
+        let table = self.table.as_mut().expect("a table until drop");
+        // Two entries a bucket and at most one a node.
+        let buckets = (cap.min(Self::BUCKETS as u64) as usize).next_power_of_two().clamp(1 << 8, Self::BUCKETS);
+        table.mask = buckets - 1;
+        self.used = self.used.max(buckets);
+        for w in table.buckets[..buckets].iter_mut().flat_map(|b| b.0.iter_mut()) {
+            *w.get_mut() = 0;
+        }
+        for Parked(c) in table.parked.get_mut().unwrap_or_else(|p| p.into_inner()) {
+            c.moves.clear();
+            c.move_order.clear();
+            c.cached_rows = 0;
+        }
+        table
+    }
+
+    /// The match result under `cap` nodes, without a principal variation.
+    /// `prepared` holds the view's cells. None when `deadline` or a stop cut
+    /// the solve: only a finished one is a function of its inputs.
+    pub(in crate::player) fn solve(
+        &mut self, view: &View, prepared: &Prepared<'k>, cap: u64, deadline: Instant, stops: [Option<&'k AtomicBool>; 3],
+    ) -> Option<Solution> {
+        let kwg = self.kwg;
+        let mut solver = Solver::new(kwg, deadline, self.forget(cap), None, None);
+        solver.stops = stops;
+        solver.prepared = Some(prepared.clone());
+        solver.room = Self::ROOM;
+        solver.pv_within_deadline = true;
+        solver.pv_node_limit = Some(0);
+        let solution = solver.wdl(view, cap);
+        (!solver.out_of_time).then_some(solution)
+    }
+}
+
 /// `solve_wdl` on one thread with a caller-owned table.
 pub fn solve_wdl_in(
     table: &Table,
@@ -500,7 +586,12 @@ pub(crate) fn spread_without_line(kwg: &Kwg, view: &View, until: Instant, nodes:
 
 /// Single-worker finite work, including any principal-variation extraction.
 pub fn fixed_in(table: &Table, kwg: &Kwg, view: &View, until: Instant, nodes: u64, spread: bool) -> Solution {
-    let mut solver = Solver::new(kwg, until, &table.0, None, None);
+    fixed_stop_in(table, kwg, view, until, nodes, spread, None)
+}
+
+/// `fixed_in`, which also ends when `stop` is set.
+pub fn fixed_stop_in(table: &Table, kwg: &Kwg, view: &View, until: Instant, nodes: u64, spread: bool, stop: Option<&AtomicBool>) -> Solution {
+    let mut solver = Solver::new(kwg, until, &table.0, stop, None);
     solver.pv_within_deadline = true;
     solver.pv_node_limit = Some(nodes);
     if spread { solver.spread(view,nodes) } else { solver.wdl(view,nodes) }
@@ -637,7 +728,7 @@ fn wdl_threads(
         let mut solver = Solver::new(kwg, deadline, table, Some(stop), Some(busy));
         let r = solver.wdl(view, node_cap);
         let returned = Instant::now();
-        if r.wdl.is_some() {
+        if r.wdl.is_some() || crate::player::published::answered() {
             stop.store(true, AtomicOrdering::Relaxed);
         }
         let noticed = (solver.noticed, solver.longest_clear);
@@ -686,7 +777,10 @@ pub fn solve_spread(kwg: &Kwg, view: &View, deadline: Instant, node_cap: u64) ->
 pub(crate) struct Solver<'k> {
     kwg: &'k Kwg,
     table: &'k SharedTable,
-    stop: Option<&'k AtomicBool>,
+    /// Flags that end the search as the deadline does.
+    stops: [Option<&'k AtomicBool>; 3],
+    /// The root's cells, when the caller has them.
+    prepared: Option<Prepared<'k>>,
     // Positions other searchers are expanding, by key; shared with them.
     busy: Option<&'k [std::sync::atomic::AtomicU64]>,
     order_bufs: Vec<Vec<usize>>,
@@ -697,6 +791,9 @@ pub(crate) struct Solver<'k> {
     lane_moves: FastMap<([u64; 2], Hand), std::ops::Range<usize>>,
     lane_rows: Vec<(Action, i32, Hand)>,
     lane_scratch: Vec<(Action, i32, Hand)>,
+    /// The most lists and rows kept: the lane cache holds twice as
+    /// many lists.
+    room: [usize; 2],
     deadline: Instant,
     pv_within_deadline: bool,
     pv_node_limit: Option<u64>,
@@ -759,7 +856,8 @@ impl<'k> Solver<'k> {
         Self {
             kwg,
             table,
-            stop,
+            stops: [stop, None, None],
+            prepared: None,
             busy,
             order_bufs: Vec::new(),
             moves: caches.moves,
@@ -768,6 +866,7 @@ impl<'k> Solver<'k> {
             lane_moves: caches.lane_moves,
             lane_rows: caches.lane_rows,
             lane_scratch: Vec::new(),
+            room: [1 << 15, 1 << 21],
             deadline,
             pv_within_deadline: false,
             pv_node_limit: None,
@@ -793,7 +892,7 @@ impl<'k> Solver<'k> {
             h[0] ^= k[0];
             h[1] ^= k[1];
         }
-        let prepared = Box::new(Prepared::new(self.kwg, &tiles));
+        let prepared = Box::new(self.prepared.take().unwrap_or_else(|| Prepared::new(self.kwg, &tiles)));
         Plate {
             h,
             tiles,
@@ -865,7 +964,7 @@ impl<'k> Solver<'k> {
             self.ticks = self.ticks.wrapping_add(1);
             if self.ticks & 63 == 0 {
                 let now = Instant::now();
-                if now >= self.deadline || self.stop.is_some_and(|f| f.load(AtomicOrdering::Relaxed)) {
+                if now >= self.deadline || self.stops.iter().flatten().any(|f| f.load(AtomicOrdering::Relaxed)) || crate::player::published::answered() {
                     self.out_of_time = true;
                     self.noticed = Some(now);
                 }
@@ -911,7 +1010,7 @@ impl<'k> Solver<'k> {
             // at once freed up to 2M rows in one step and kept a thread off
             // the clock for up to 0.33 s on the 60-second series.
             let t = Instant::now();
-            while self.moves.len() >= 1 << 15 || self.cached_rows + moves.len() > 1 << 21 {
+            while self.moves.len() >= self.room[0] || self.cached_rows + moves.len() > self.room[1] {
                 let Some(old) = self.move_order.pop_front() else { break };
                 if let Some(list) = self.moves.remove(&old) {
                     self.cached_rows -= list.len();
@@ -994,8 +1093,8 @@ impl<'k> Solver<'k> {
                     self.lane_scratch.clear();
                     prep.walk_lane(lane, rack, |a, s, r| self.lane_scratch.push((a, s, r)));
                     // A full cache starts over rather than freezing.
-                    if self.lane_moves.len() >= 1 << 16
-                        || self.lane_rows.len() + self.lane_scratch.len() > 1 << 21
+                    if self.lane_moves.len() >= 2 * self.room[0]
+                        || self.lane_rows.len() + self.lane_scratch.len() > self.room[1]
                     {
                         let t = Instant::now();
                         self.lane_moves.clear();

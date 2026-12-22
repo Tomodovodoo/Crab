@@ -96,9 +96,8 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                 && src.cgp == turn.cgp
                 && src.racks == turn.racks
                 && src.actor == turn.actor
-                && src.bag_count == turn.bag_count
-                && src.budget_ms == turn.budget_ms,
-            "state or clock at the fork diverged"
+                && src.bag_count == turn.bag_count,
+            "state at the fork diverged"
         );
         game(&m, leg, &lex, None, Some(&played))?;
         played

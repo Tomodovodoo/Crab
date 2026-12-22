@@ -378,6 +378,50 @@ class Searches(unittest.TestCase):
             if player == "static-fallback":
                 self.assertTrue(any(r in trace for r in reasons), trace)
 
+    def clocked(self, args: str) -> dict:
+        got = self.s.go("auto " + args, timeout=30)
+        self.assertTrue(is_bestmove(got[-1]) and MOVE.match(got[-1].split()[1]), got)
+        line = [l.split()[2:] for l in got if l.startswith("info x-crab-turn ")]
+        self.assertEqual(len(line), 1, got)
+        keys = dict(zip(line[0][::2], line[0][1::2]))
+        self.assertEqual(list(keys), ["score", "grant", "limit", "time", "loading", "waiting", "stop"], got)
+        return {k: v if k == "stop" else int(v) for k, v in keys.items()}
+
+    def test_game_clock(self):
+        # siu.md, Clocks and Clock report.
+        self.s.position(MIDGAME)
+        self.assertEqual(self.clocked("movetime 200")["limit"], 200)
+        plain = self.clocked("x-crab-time 5000")
+        self.assertTrue(0 < plain["grant"] <= plain["limit"] <= 5000, plain)
+        richer = self.clocked("x-crab-time 5000 x-crab-inc 1000 x-crab-basetime 60000")
+        self.assertGreater(richer["grant"], plain["grant"])
+        self.assertEqual(self.clocked("x-crab-time 1500000 x-crab-inc 5000 movetime 150")["limit"], 150)
+        for down in ["0", "-3000"]:
+            self.assertLessEqual(self.clocked(f"x-crab-time {down}")["limit"], 2)
+        for huge in ["18446744073709551616", "9" * 60]:
+            capped = self.clocked(f"x-crab-time {huge} x-crab-inc {huge} movetime 50")
+            self.assertEqual(capped["limit"], 50)
+
+    def test_bad_clocks_refuse_the_go(self):
+        self.s.position(MIDGAME)
+        for args in ["auto x-crab-inc 5", "auto x-crab-basetime 5", "auto x-crab-time", "auto x-crab-time soon",
+                     "auto x-crab-time 1.5", "auto x-crab-time 9 x-crab-inc -1", "auto movetime -1", "sim x-crab-time 900"]:
+            got = self.s.go(args, timeout=10)
+            self.assertTrue(got[-1].startswith("info string error bad-go"), (args, got))
+
+    def test_stop_plays_the_best_so_far_and_frees_the_player(self):
+        # siu.md, Partial answers: the stopped turn plays its search's leader,
+        # and that search does not hold up the next turn.
+        self.s.position(MIDGAME)
+        self.s.e.send("go auto movetime 60000")
+        time.sleep(2)
+        self.s.e.send("stop")
+        got = self.s.e.read_until(is_bestmove, timeout=5)
+        self.assertTrue(any(l.startswith("info string trace stopped: the search's leader so far") for l in got), got)
+        self.assertTrue(got[-2].endswith(" stop stop"), got)
+        after = self.clocked("movetime 3000")
+        self.assertLess(after["waiting"], 2500, after)
+
     def test_turn_sent_without_isready_still_answers(self):
         # A `go` straight after `position` may find the player still loading:
         # the turn must still end, on time, with one legal bestmove.
@@ -597,12 +641,12 @@ class Searches(unittest.TestCase):
                 self.assertTrue([l for l in got if l.startswith(f"info string error {want}")], got)
 
     def test_who_analyses(self):
-        # siu.md, Who analyses. With the hybrid selected, a limited request
-        # goes to the classical analyser and says so; nothing here needs the
+        # siu.md, Who analyses. With the hybrid selected, a request
+        # with a depth goes to the classical analyser and says so; nothing here needs the
         # hybrid's weights, so it runs on any build.
         self.s.e.send("setoption name X-Crab-Engine value crab-deep-hybrid")
         self.s.position(MIDGAME)
-        got = self.s.go("sim iterations 2 top 2", timeout=30)
+        got = self.s.go("sim depth 4 iterations 2 top 2", timeout=30)
         self.assertTrue(is_bestmove(got[-1]), got[-3:])
         self.assertIn("X-Crab-Engine", ignored(got))
         prov = next(l for l in got if l.startswith("info string provenance "))

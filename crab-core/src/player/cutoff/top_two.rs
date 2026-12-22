@@ -1,31 +1,22 @@
 //! Paired top-two allocation for a single frozen root field.
 use super::{Candidate, Evaluation, PipelineTiming};
-use crate::{klv::Klv, movegen::{Kwg, words::ReplyMap}, player::{Choice, View}};
+use crate::{klv::Klv, movegen::{Kwg, words::ReplyMap}, player::{Choice, View, clock::Deadline}};
 use std::{sync::OnceLock, time::{Duration, Instant}};
 
-/// A player may spend up to three ordinary grants on a contested turn. The
-/// caller's absolute dispatch deadline always takes precedence.
+/// A turn's deadline, and the price of each second past its target.
 #[derive(Clone, Copy)]
 pub struct TurnClock {
-    soft: Instant,
-    hard: Instant,
+    turn: Deadline,
     price_per_second: f64,
 }
 
 impl TurnClock {
-    pub fn new(start: Instant, remaining: Duration, bag: usize, price_per_second: f64) -> Self {
+    pub fn new(turn: Deadline, price_per_second: f64) -> Self {
         assert!(price_per_second.is_finite() && price_per_second > 0.);
-        let turns = 4. + bag.div_ceil(9) as f64;
-        let spendable = remaining.saturating_sub(Duration::from_millis(100));
-        let ordinary = remaining.mul_f64(0.75 / turns).min(spendable);
-        Self {
-            soft: start + ordinary,
-            hard: start + ordinary.saturating_mul(3).min(spendable),
-            price_per_second,
-        }
+        Self { turn, price_per_second }
     }
 
-    pub fn deadline(self) -> Instant { self.hard }
+    pub fn deadline(self) -> Instant { self.turn.hard }
 }
 
 #[derive(Clone, Copy)]
@@ -316,7 +307,7 @@ impl Evidence {
 
 impl TurnClock {
     pub(super) fn packet_cost(self, now: Instant, seconds: f64) -> Option<f64> {
-        (now + Duration::from_secs_f64(seconds) >= self.soft)
+        (now + Duration::from_secs_f64(seconds) >= self.turn.target)
             .then_some(self.price_per_second * seconds)
     }
 }
@@ -440,12 +431,11 @@ mod tests {
         // Merged case: clock_prices_only_packets_extending_past_the_soft_grant
         {
                 let start = Instant::now();
-                let clock = TurnClock::new(start, Duration::from_secs(60), 45, 0.01);
-                assert_eq!(clock.deadline() - start, Duration::from_secs(15));
+                let at = |s| start + Duration::from_secs(s);
+                let clock = TurnClock::new(Deadline { start, target: at(5), hard: at(15) }, 0.01);
+                assert_eq!(clock.deadline(), at(15));
                 assert_eq!(clock.packet_cost(start, 1.), None);
                 assert_eq!(clock.packet_cost(start + Duration::from_secs(4), 1.), Some(0.01));
-                let spent = TurnClock::new(start, Duration::from_millis(80), 0, 0.01);
-                assert_eq!(spent.deadline(), start);
         }
 
     }

@@ -101,7 +101,6 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             start + Duration::from_secs(600),
             r.worlds / 64,
             &workers,
-            None,
         )?;
         ensure!(
             choice.rounds == r.worlds && choice.candidates.len() == 2,

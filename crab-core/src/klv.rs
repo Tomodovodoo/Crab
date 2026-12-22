@@ -234,10 +234,114 @@ impl Klv {
     }
 }
 
+/// A KLV2 file with `value` for every leave of one to six tiles, blank first
+/// and then A to Z, a leave before the longer ones that start with it.
+pub fn encode(mut value: impl FnMut(&Rack) -> f32) -> Vec<u8> {
+    // Tiles in graph order: 0 is the blank, 1..=26 are A to Z.
+    let copies = |t: usize| crate::referee::DISTRIBUTION[(t + 26) % 27];
+    /// The list of tiles that may follow `tile`, with `left` more copies of it
+    /// and room for `room` tiles in all. Lists that are the tail of the full
+    /// list for the same room are not stored again.
+    struct Graph<C> {
+        nodes: Vec<u32>,
+        full: [usize; 7],
+        made: std::collections::HashMap<(usize, u8, usize), usize>,
+        copies: C,
+    }
+    impl<C: Fn(usize) -> u8> Graph<C> {
+        fn list(&mut self, tile: usize, left: u8, room: usize) -> usize {
+            if room == 0 || (left == 0 && tile == 26) {
+                return 0;
+            }
+            let left = left.min(room as u8);
+            if left == 0 {
+                return self.full(room) + tile + 1;
+            }
+            if left == (self.copies)(tile).min(room as u8) {
+                return self.full(room) + tile;
+            }
+            if let Some(&at) = self.made.get(&(tile, left, room)) {
+                return at;
+            }
+            let at = self.add(tile, left, room);
+            self.made.insert((tile, left, room), at);
+            at
+        }
+        fn full(&mut self, room: usize) -> usize {
+            if self.full[room] == 0 {
+                // Reserved before it is filled: its nodes ask for shorter lists only.
+                self.full[room] = self.nodes.len();
+                self.add(0, (self.copies)(0), room);
+            }
+            self.full[room]
+        }
+        fn add(&mut self, tile: usize, left: u8, room: usize) -> usize {
+            let at = self.nodes.len();
+            self.nodes.resize(at + 27 - tile, 0);
+            for t in tile..27 {
+                let held = if t == tile { left } else { (self.copies)(t) };
+                let arc = self.list(t, held - 1, room - 1) as u32;
+                let end = if t == 26 { END } else { 0 };
+                self.nodes[at + t - tile] = (t as u32) << 24 | ACCEPT | end | arc;
+            }
+            at
+        }
+    }
+    // Node 0 leads to the leaves; node 1 would lead to a GADDAG.
+    let mut graph = Graph { nodes: vec![END | 2, END], full: [0; 7], made: Default::default(), copies };
+    graph.full(6);
+
+    let mut values = Vec::new();
+    fn visit(from: usize, room: usize, leave: &mut Rack, each: &mut impl FnMut(&Rack)) {
+        for t in from..27 {
+            let tile = (t + 26) % 27;
+            if room > 0 && leave[tile] < crate::referee::DISTRIBUTION[tile] {
+                leave[tile] += 1;
+                each(leave);
+                visit(t, room - 1, leave, each);
+                leave[tile] -= 1;
+            }
+        }
+    }
+    visit(0, 6, &mut [0; 27], &mut |leave| values.push(value(leave)));
+
+    let mut bytes = Vec::with_capacity(8 + 4 * (graph.nodes.len() + values.len()));
+    bytes.extend((graph.nodes.len() as u32).to_le_bytes());
+    bytes.extend(graph.nodes.iter().flat_map(|n| n.to_le_bytes()));
+    bytes.extend((values.len() as u32).to_le_bytes());
+    bytes.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{player::Rng, referee::DISTRIBUTION};
+
+    #[test]
+    fn a_written_table_reads_back() {
+        let worth = |leave: &Rack| {
+            leave.iter().enumerate().fold(1u32, |h, (t, &n)| h.wrapping_mul(31).wrapping_add(u32::from(n) * (t as u32 + 7))) as f32
+        };
+        let klv = Klv::from_bytes(&encode(worth)).unwrap();
+        assert_eq!(klv.values.len(), 914_624);
+        let mut rng = Rng::new(7);
+        for draw in 0..20_000 {
+            let mut bag = DISTRIBUTION;
+            let mut leave = [0; 27];
+            for _ in 0..1 + draw % 6 {
+                let mut at = rng.below(bag.iter().map(|&n| usize::from(n)).sum());
+                let tile = (0..27).find(|&t| {
+                    let here = at < usize::from(bag[t]);
+                    at = at.wrapping_sub(usize::from(bag[t]));
+                    here
+                }).unwrap();
+                bag[tile] -= 1;
+                leave[tile] += 1;
+            }
+            assert_eq!(klv.leave_value(&leave), worth(&leave), "{leave:?}");
+        }
+    }
 
     #[test]
     #[ignore = "requires CRAB_KLV"]

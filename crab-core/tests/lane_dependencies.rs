@@ -151,13 +151,19 @@ fn placements(lex: &Kwg, board: &[u8; 225], rack: Rack) -> Vec<[u16; 7]> {
 // Compare the screened windows with an independent, complete GADDAG walk.
 // A constant leave makes the canonical order observable on tied scores.
 fn check_ranked(lex: &Kwg, board: &[u8; 225], racks: &[Rack]) {
-    use crab_core::movegen::words::top_k;
+    use crab_core::movegen::{tiles_left::by_played, words::top_k};
     let prepared = Prepared::new(lex, board);
     // Swapping in stress blanks can exceed the physical limit of two.
     for (i, rack) in racks.iter().enumerate().filter(|(_, r)| r[26] <= 2) {
         let bag = 6 + i % 2;
         let mut moves = generate(lex, board, &[*rack], bag);
-        moves.sort_unstable_by_key(|m| (-m.score, m.action));
+        // Static equity: the score and the value of playing that many tiles.
+        let points = by_played(bag);
+        let equity = |m: &crab_core::movegen::PackedMove| m.score as f32 + match m.action {
+            Action::Place(slots) => points[slots.iter().filter(|&&s| s != 0).count()],
+            _ => 0.,
+        };
+        moves.sort_unstable_by(|a, b| equity(b).total_cmp(&equity(a)).then(a.action.cmp(&b.action)));
         moves.truncate(4);
         let ranked = top_k(&prepared, lex.word_map(), rack, bag, |_| 0., 4);
         assert_eq!(ranked.len(), moves.len());

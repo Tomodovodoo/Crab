@@ -202,7 +202,6 @@ pub fn run(args: &[String]) -> Result<()> {
                 start + limit,
                 u64::MAX,
                 &workers,
-                None,
             )?;
             println!(
                 "{}",

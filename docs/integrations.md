@@ -1,40 +1,45 @@
 # Use Crab with other programs
 
+You need none of the programs on this page to use Crab. Crab gets its own word
+lists and has its own console, commands and game review. This page is for people
+who want Crab as the engine inside another program, or who want to call it from
+their own code.
+
 Crab runs as a separate program that others start and talk to. It speaks **SIU
-0.3**, the protocol of Macondo 1.0, and a **JSON protocol** with a Python
-client. It reads the usual **GCG** and **CGP** formats and the `.kwg` and
-`.klv2` word lists of Macondo and MAGPIE.
+0.3**, the engine protocol of Macondo 1.0, and a **JSON protocol** with a Python
+client. It reads the usual **GCG** and **CGP** formats and word lists in the
+`.kwg` and `.klv2` formats.
 
 The full descriptions of the protocols and formats are in
 [api/README.md](api/README.md).
 
 ## Which programs work
 
-| Program | Engine interface | Works with Crab? | Shared formats |
-| --- | --- | --- | --- |
-| **Macondo 1.0 shell** | SIU 0.3 child process (`siuengine`) | **Yes** (`setconfig zig-engine` or `MACONDO_ZIG_ENGINE`) | CGP, GCG, KWG/KLV2 |
-| **Macondo 1.0 desktop app** | SIU 0.3 child process | **Yes** (same setting) | CGP, GCG, Woogles / cross-tables imports |
-| **Woogles (liwords) bots** | Protobuf `BotRequest`/`BotResponse` on NATS via Macondo `cmd/bot` and `cmd/lambda` | **Self-hosted liwords: yes** (`MACONDO_ZIG_ENGINE`). **woogles.io: no** (bot accounts are internal) | Macondo `GameHistory`, CGP |
-| **Woogles analysis board / macondo-web** | An engine inside the browser | No. A browser cannot start a program such as Crab | GCG, CGP |
-| **open-protocols SIU suite** | SIU 0.3 child process | **Yes** | CGP |
-| **MAGPIE** | Own shell and C API (`libmagpie`) | MAGPIE cannot start other engines. It shares word lists and formats with Crab | CGP, GCG, KWG/KLV2 |
-| **wolges** | SIU 0.3 engine (`shell --siu`) | It is an engine too. Useful to compare answers | CGP, GCG, KWG/KLV2 |
-| **Quackle 1.1** | In-process C++ library | Cannot start other engines | GCG (Crab reads Quackle GCGs) |
-| **cross-tables.com** | Web site and GCG downloads | No engine interface | GCG (Crab reads its GCGs) |
+| Program | Can it use Crab as its engine? | What the two share |
+| --- | --- | --- |
+| **Macondo 1.0**, shell and desktop app | **Yes**, with [one setting](#macondo-10) | CGP, GCG, KWG/KLV2 |
+| **Your own Woogles (liwords) server** | **Yes**, through Macondo's [bot server](#a-bot-on-your-own-woogles-server) | Macondo's `GameHistory`, CGP |
+| **woogles.io** | No. Its bot accounts are internal, and its analysis board runs inside the browser | GCG, CGP |
+| **Any program that speaks SIU 0.3** | **Yes**: start `crab siu` | CGP |
+| **MAGPIE** | No. It cannot start other engines | CGP, GCG, KWG/KLV2 |
+| **wolges** | No. It is an engine too, and speaks SIU, so you can compare answers | CGP, GCG, KWG/KLV2 |
+| **Quackle 1.1** | No. Its engine is built in | GCG |
+| **cross-tables.com** | No. It is a web site | GCG |
 
 ## Macondo 1.0
 
-Macondo 1.0 has its engine in a separate program and starts it without
-arguments. The setting `zig-engine`, or the environment variable
-`MACONDO_ZIG_ENGINE`, says which program. Point it at Crab and the shell, the
-desktop app and the bot server all use Crab.
+[Macondo](https://github.com/domino14/macondo) is a Scrabble program with a
+shell, a desktop app and its own engine. It keeps that engine in a separate
+program, and one setting says which. Point the setting at Crab, and the shell,
+the desktop app and the bot server all use Crab.
 
 ### Set-up
 
-1. Install [Macondo 1.0](https://github.com/domino14/macondo/releases) and let
-   it download its word lists. Crab finds them by itself.
-2. Unzip Crab anywhere. Keep the name `crab` or `crab.exe`: under that name
-   Crab knows by itself that it must speak SIU.
+1. Have Macondo 1.0 installed, from its
+   [releases page](https://github.com/domino14/macondo/releases).
+2. Unzip Crab anywhere. Keep the name `crab` or `crab.exe`. Macondo starts its
+   engine without arguments, and under that name Crab knows by itself that it must
+   speak SIU.
 3. In Macondo's shell, on Windows:
 
    ```text
@@ -52,11 +57,13 @@ desktop app and the bot server all use Crab.
 
    In place of this you can set the environment variable `MACONDO_ZIG_ENGINE`
    to the same path, without quotes in it.
-4. Restart Macondo. The engine panel of the desktop app now shows
-   `Crab 0.1.0`.
+4. Restart Macondo. The engine panel of the desktop app now shows `Crab` and its
+   version.
 
 To go back to Macondo's own engine, type `setconfig zig-engine ""`, and unset
 `MACONDO_ZIG_ENGINE` if you set it.
+
+Macondo tells Crab where its own word lists are, and Crab reads those first.
 
 ### Use the GPU engine in Macondo
 
@@ -131,14 +138,13 @@ turn. Check the history before you send it.
 ## MAGPIE
 
 [MAGPIE](https://github.com/jvc56/MAGPIE) cannot start Crab, but the two share
-files:
+files and commands:
 
-- Crab finds MAGPIE's data folder by itself (`%LOCALAPPDATA%\MAGPIE\data` on
-  Windows, `~/.magpie/data` on Linux and macOS, or `data` beside a `magpie`
-  program on `PATH`).
-- The console of Crab takes many of MAGPIE's commands: `load`, `cgp`, `goto`,
-  `next`, `previous`, `rack`, `generate`, `simulate`, `endgame`, `peg`,
-  `-threads N` and `-tlim S`. See [the list](cli.md#crab-repl).
+- If you have MAGPIE, Crab can read the word lists in its data folder
+  ([where Crab looks](cli.md#where-crab-looks-for-word-lists)).
+- Crab's console takes many of MAGPIE's commands: `load`, `cgp`, `goto`, `next`,
+  `previous`, `rack`, `generate`, `simulate`, `endgame`, `peg`, `-threads N` and
+  `-tlim S`. See [the list](cli.md#the-console).
 - You can copy a CGP from one to the other. The CGP that `show` prints in Crab
   has no lexicon and no last move, so add `-lex` and `-lm` yourself if you need
   them.
@@ -217,6 +223,10 @@ with Crab(lexicon="NWL23", threads=6) as crab:
     # Ask the active engine for its game move
     turn = crab.play(movetime=2000)
     print("play:", turn["move"], "score:", turn["score"])
+
+    # Or on its game clock: five minutes left, two seconds added per move
+    turn = crab.play(time=300_000, inc=2_000)
+    print("play:", turn["move"], "after", turn["clock"]["elapsed_ms"], "ms")
 ```
 
 - `Crab(...)` also takes `exe="/path/to/crab"`, `data`, `engine` (`"v2"` or

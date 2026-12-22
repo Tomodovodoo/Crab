@@ -44,7 +44,7 @@ its size, SHA-256 and first bytes against that list:
 | Key | File | Format | Used by |
 | --- | --- | --- | --- |
 | `crab-net` | `crab-net-v1.bin` | `CRABSP01` | the GPU engine |
-| `racknet` | `crab-racknet-v2.bin` | `CRABRN02` | the rack models `bayesian` and `racknet`, on the NWL23 files of Macondo and MAGPIE |
+| `racknet` | `crab-racknet-v2.bin` | `CRABRN02` | the rack models `bayesian` and `racknet`, on NWL23 as Crab downloads it, or the NWL23 files of Macondo and MAGPIE |
 
 The build of a tag runs `package.py check-weights`. It downloads every file and
 stops if one is missing or differs from the list. So this release must exist
@@ -79,8 +79,10 @@ refuses a name that the list already has with other bytes.
 2. Set `version` in `crab_arena/Cargo.toml` and run `cargo update -w` in
    `crab_arena`, so that `Cargo.lock` agrees. Add the version to
    `CHANGELOG.md`.
-3. `README.md` must have no `RELEASE-TODO` left. The build of a tag stops when
-   it finds one.
+3. In `README.md`, put the new version in the download links. A player clicks them
+   on the project page, so they name the zip of one version. The build of a tag
+   stops when a link of a platform is missing or names another version, and when
+   a `RELEASE-TODO` is left.
 4. If you like, try it first: **Actions > Release > Run workflow** builds
    everything and publishes nothing.
 5. Push the tag: `git tag v<version>` and `git push origin v<version>`. The
@@ -90,12 +92,36 @@ refuses a name that the list already has with other bytes.
    zip names the commit, compiler, target, flags and features. The workflow then
    writes `SHA256SUMS` and makes a **draft** release.
 6. Download a zip, compare it with `SHA256SUMS`, run `crab --version` and a
-   short analysis. Then publish the draft.
+   short analysis. Then publish the draft. The `first-run` jobs of the workflow
+   show how each zip does on a new computer. Look at them if they are done; you
+   do not have to wait for them.
 
 A zip is called `crab-v<version>-<platform>.zip`. `SHA256SUMS` has one line for
 each: `<sha256>  <file>`. The platforms are listed once, in `PLATFORMS` in
-`tools/release/package.py`. The build of a tag stops if the README's download
-table leaves one out.
+`tools/release/package.py`.
 
 The workflow runs only by hand or on a tag. It builds Linux aarch64 on an x86_64
 machine.
+
+### How a zip does on a new computer
+
+On the public repository, the workflow starts every zip on one of GitHub's own
+Windows, Linux or macOS machines, as somebody who has just downloaded it. This
+informs you and decides nothing: the draft appears whether these jobs are green,
+red or still running, and a red one does not make the run red. The summary of the
+run has one line for each check.
+
+To do the same with a release that is already out: **Actions > Release > Run
+workflow**, with its tag in `start`, such as `v0.1.1`. That builds nothing.
+
+You can also run it yourself on your own system:
+
+```sh
+python tools/release/first_run.py crab-v<version>-windows-x86_64.zip
+```
+
+`tools/release/first_run.py` unpacks the zip into a new folder and starts `crab`
+with an empty home folder and no settings, so that nothing on the computer can
+help it. The word lists come from a small server in the script. It serves the free
+list in `data/lexica` under the name NWL23. With `--real`, as in one job of the
+workflow, Crab fetches NWL23 from the real site instead.

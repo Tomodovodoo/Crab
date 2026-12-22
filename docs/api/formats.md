@@ -214,7 +214,7 @@ forms, read in SIU `moves` and CGP's `lm`; in `only` or `also` they get
 
 ## Lexica
 
-Crab reads Macondo/MAGPIE `.kwg` word graphs and `.klv2` leave files. They
-are not bundled ([cli.md](cli.md#word-lists)). The lexicon code is the file
+Crab reads `.kwg` word graphs and `.klv2` leave files, the formats of wolges that Macondo
+and MAGPIE also use. It fetches the published lists by itself ([cli.md](cli.md#word-lists)). The lexicon code is the file
 stem: `NWL23.kwg` gives `NWL23`. Codes are case-insensitive, ASCII letters,
 digits, `_` and `-`.

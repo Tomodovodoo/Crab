@@ -8,6 +8,7 @@ pub mod cutoff;
 #[cfg(feature = "joint-leaf")]
 pub mod boundary;
 mod deep;
+pub mod clock;
 pub mod depletion;
 pub mod depletion_tree;
 pub mod finite;
@@ -18,6 +19,7 @@ pub mod analysis;
 pub mod plystats;
 pub mod published;
 pub mod one_tile;
+pub mod pre_endgame;
 #[cfg(feature = "joint-leaf")]
 pub mod midgame;
 #[cfg(feature = "joint-leaf")]
@@ -351,6 +353,9 @@ impl State<'_> {
                 self.play(action, score, rng)
             };
         }
+        if objective == FixedObjective::WinCurve {
+            return Some(self.match_points(klv, &leaves));
+        }
         let margin = self.value(klv, 0, &leaves);
         Some(match objective {
             FixedObjective::Spread => margin,
@@ -363,6 +368,17 @@ impl State<'_> {
             ),
             _ => match_expectation::value(margin, self.bag.len(), self.turn, self.terminal),
         })
+    }
+
+    /// The root seat's match points where a static rollout stops.
+    fn match_points(&self, klv: &Klv, leaves: &[Rack; 2]) -> f64 {
+        if self.terminal || self.bag.is_empty() {
+            return match_expectation::value(self.value(klv, 0, leaves), 0, self.turn, self.terminal);
+        }
+        match_expectation::rollout_end(
+            self.scores[0] - self.scores[1], self.bag.len(), self.turn, leaves,
+            [klv.leave_value(&leaves[0]), klv.leave_value(&leaves[1])],
+        )
     }
 
     /// Spread for `seat` plus what the racks are worth going forward.
@@ -403,11 +419,12 @@ fn evaluate(
     mut visit: impl FnMut(Action, i32, f32),
 ) {
     let term = leave_term(klv, opponent);
-    let equity = |score: i32, leave: &Rack| score as f32 + term(leave);
+    let placed = crate::movegen::tiles_left::by_played(bag);
     let prepared = Prepared::new(kwg, board);
     for lane in 0..30 {
         prepared.walk_lane(lane, *rack, |action, score, leave: Rack| {
-            visit(action, score, equity(score, &leave))
+            let tiles = count(rack) - count(&leave);
+            visit(action, score, score as f32 + placed[tiles] + term(&leave))
         });
     }
     nonplacements(*rack, bag, |action| {
@@ -417,7 +434,7 @@ fn evaluate(
                 *kept -= n;
             }
         }
-        visit(action, 0, equity(0, &leave))
+        visit(action, 0, term(&leave))
     });
 }
 
@@ -437,7 +454,9 @@ fn best(kwg: &Kwg, klv: &Klv, state: &State) -> (Action, i32) {
     (top.action, top.score)
 }
 
-/// Highest score-plus-leave candidates under a public view, with canonical ties.
+/// The highest static-equity candidates under a public view, with canonical
+/// ties. Static equity is score plus leave plus what a placement is worth for
+/// the tiles it plays and leaves in the bag (`movegen::tiles_left`).
 pub fn shortlist(kwg: &Kwg, klv: &Klv, view: &View, n: usize) -> Vec<Candidate> {
     let bag = count(&view.unseen) - view.opponent_rack_size;
     let opponent = (bag == 0).then_some(&view.unseen);
@@ -780,6 +799,8 @@ pub enum FixedObjective {
     Spread,
     MatchExpectation,
     StateExpectation,
+    /// crab-deep-v2's own, `match_expectation::rollout_end`.
+    WinCurve,
 }
 
 pub fn search_fixed_scored(
@@ -1541,6 +1562,153 @@ mod rollout_tests {
                 assert!((3900..4300).contains(&draws_of_s), "{draws_of_s} / 8192");
         }
 
+    }
+
+    /// The static policy against a plain full search that knows nothing of
+    /// bounds: every legal move is listed once and ranked by hand, at every
+    /// bag up to 14 and at one of each fitted band above. Boards and racks
+    /// come from random whole games. The pruned searches must return the same
+    /// moves and the same equity bits.
+    #[test]
+    #[ignore = "requires CRAB_KWG and CRAB_KLV"]
+    fn the_static_policy_counts_the_tiles_left_exactly() {
+        use crate::movegen::{best, tiles_left, words};
+        const BAGS: [usize; 20] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 21, 33, 34, 50, 70, 84];
+        let resource = |key| std::fs::read(std::env::var(key).unwrap()).unwrap();
+        let bytes = resource("CRAB_KWG");
+        let kwg = Kwg::from_bytes(&bytes).unwrap();
+        // Never builds its word map, as in a session's first moments.
+        let cold = Kwg::from_bytes(&bytes).unwrap();
+        let klv = Klv::from_bytes(&resource("CRAB_KLV")).unwrap();
+        let map = kwg.word_map();
+        let worth = |bag: usize, action: Action| match action {
+            Action::Place(slots) => tiles_left::by_played(bag)[slots.iter().filter(|&&s| s != 0).count()],
+            _ => 0.,
+        };
+        let term = leave_term(&klv, None);
+        // Every legal move with its leave value, exchanges included.
+        let list = |prepared: &Prepared<'_>, rack: &Rack| {
+            let mut moves = Vec::new();
+            for lane in 0..30 {
+                prepared.walk_lane(lane, *rack, |action, score, leave: Rack| moves.push((action, score, term(&leave))));
+            }
+            nonplacements(*rack, 7, |action| {
+                let used = action.consumed();
+                let used = if action == Action::Pass { [0; 27] } else { used };
+                moves.push((action, 0, term(&std::array::from_fn(|t| rack[t] - used[t]))));
+            });
+            moves
+        };
+        let rank = |moves: &[(Action, i32, f32)], bag: usize, policy: bool| {
+            let mut all: Vec<_> = moves
+                .iter()
+                .filter(|m| bag >= 7 || !matches!(m.0, Action::Exchange(_)))
+                .map(|&(a, score, leave)| (a, score, score as f32 + if policy { worth(bag, a) } else { 0. } + leave))
+                .collect();
+            all.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+            all.dedup_by_key(|m| m.0);
+            all
+        };
+        let bits = |b: &best::Best| (b.action, b.score, b.equity.to_bits());
+        let games: u64 = std::env::var("CRAB_GAMES").map_or(60, |n| n.parse().unwrap());
+        let (mut moved, mut shared) = ([0usize; BAGS.len()], [0usize; BAGS.len()]);
+        let mut tested = 0;
+        for seed in 0..games {
+            let mut rng = Rng::new(0x7111 + seed);
+            let mut tiles: Vec<u8> = (0..27u8)
+                .flat_map(|t| std::iter::repeat_n(t, usize::from(crate::referee::DISTRIBUTION[usize::from(t)])))
+                .collect();
+            rng.shuffle(&mut tiles);
+            let mut racks = [[0; 27]; 2];
+            for rack in &mut racks {
+                for t in tiles.drain(tiles.len() - 7..) {
+                    rack[usize::from(t)] += 1;
+                }
+            }
+            let mut state = State {
+                kwg: &kwg,
+                board: [0; 225],
+                prepared: Prepared::new(&kwg, &[0; 225]),
+                racks,
+                bag: DrawBag::new(&tiles),
+                scores: [0; 2],
+                turn: 0,
+                scoreless: 0,
+                terminal: false,
+            };
+            while !state.terminal && !state.bag.is_empty() {
+                for rack in [state.racks[state.turn], state.racks[1 - state.turn]] {
+                    let moves = list(&state.prepared, &rack);
+                    let mut unseen = [0u8; 27];
+                    for (b, bag) in BAGS.into_iter().enumerate() {
+                        let want = rank(&moves, bag, true);
+                        let raw = rank(&moves, bag, false);
+                        let first = (want[0].0, want[0].1, want[0].2.to_bits());
+                        assert_eq!(bits(&words::best_klv(&state.prepared, &rack, bag, &klv)), first, "seed {seed} bag {bag}");
+                        assert_eq!(bits(&best::best(&state.prepared, &rack, bag, &term)), first);
+                        assert_eq!(bits(&best::walk(&state.prepared, &rack, bag, &term)), first);
+                        assert_eq!(bits(&best::exhaustive(&state.prepared, &rack, bag, &term)), first);
+                        let k = [2, 4, 8, 64][bag % 4];
+                        let same = |got: Vec<best::Best>, want: &[(Action, i32, f32)]| {
+                            assert_eq!(got.len(), k.min(want.len()));
+                            for (g, w) in got.iter().zip(want) {
+                                assert_eq!(bits(g), (w.0, w.1, w.2.to_bits()), "seed {seed} bag {bag}");
+                            }
+                        };
+                        same(words::top_k(&state.prepared, map, &rack, bag, &term, k), &want);
+                        // Any pool of the right size gives a view of this bag.
+                        unseen[0] = bag as u8 + 7;
+                        let view = View {
+                            board: state.board,
+                            rack,
+                            unseen,
+                            opponent_rack_size: 7,
+                            scores: [0; 2],
+                            scoreless: 0,
+                            last: None,
+                        };
+                        let key = |c: &Candidate| (c.action, c.score, c.prior.to_bits());
+                        let warm = shortlist(&kwg, &klv, &view, k);
+                        assert_eq!(key(&warm[0]), first);
+                        assert_eq!(key(&static_choice(&kwg, &klv, &view).candidates[0]), first);
+                        if seed % 4 == 0 {
+                            let slow = static_field(&cold, &klv, &view, k);
+                            assert!(slow.iter().map(key).eq(warm.iter().map(key)));
+                            assert!(cold.cached_word_map().is_none());
+                        }
+                        moved[b] += usize::from(want[0].0 != raw[0].0);
+                    }
+                    tested += 1;
+                }
+                // One reply cache per world, asked at the bag each root move
+                // leaves, on boards that differ in a few lanes.
+                let rack = state.racks[1 - state.turn];
+                let mut cache = words::CommonReplies::new(&rack, &klv);
+                let field = shortlist(&kwg, &klv, &state.reply_view(), 12);
+                let mut boards = Vec::new();
+                for c in &field {
+                    let mut child = state.clone();
+                    let dirty = match c.action {
+                        Action::Place(slots) => State::place(&kwg, &mut child.board, &mut child.prepared, &slots),
+                        _ => crate::lanes::LaneSet::default(),
+                    };
+                    let moves = list(&child.prepared, &rack);
+                    boards.push((child.prepared, dirty, moves));
+                }
+                for _ in 0..40 {
+                    let (prepared, dirty, moves) = &boards[rng.below(boards.len())];
+                    let b = rng.below(BAGS.len());
+                    let bag = BAGS[b];
+                    let want = rank(moves, bag, true)[0];
+                    assert_eq!(bits(&cache.best(prepared, bag, dirty.0)), (want.0, want.1, want.2.to_bits()), "seed {seed} bag {bag}");
+                    shared[b] += 1;
+                }
+                let (action, score) = best(&kwg, &klv, &state);
+                state.play(action, score, &mut rng);
+            }
+        }
+        eprintln!("{tested} positions at each bag of {BAGS:?}: best move changed {moved:?}, shared replies {shared:?}");
+        assert!(tested > 0 && moved.iter().any(|&n| n > 0));
     }
 
     /// Whole games from shuffled standard bags. Before every ply the

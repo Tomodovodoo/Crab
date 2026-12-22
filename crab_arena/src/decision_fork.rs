@@ -141,9 +141,8 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         played.turns[..ply] == *prefix
             && turn.cgp == src.cgp
             && turn.actor == src.actor
-            && turn.bag_count == src.bag_count
-            && (turn.budget_ms == src.budget_ms || mover_clock_ns.is_some()),
-        "state or clock at the fork diverged"
+            && turn.bag_count == src.bag_count,
+        "state at the fork diverged"
     );
     let seat = played
         .seats

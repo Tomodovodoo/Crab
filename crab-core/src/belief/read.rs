@@ -10,7 +10,8 @@
 //! - `racknet`: the leave law is the proposal itself, q(L).
 //! - `bayesian`: the SNIS target, prior(L) Psi(L), with the physical prior
 //!   and the static choice model's likelihood the live search weighs worlds
-//!   by. After an exchange or a pass the move carries no likelihood and the
+//!   by, mixed up to bag 14 with q(L) in the search's shares
+//!   (`snis::static_share`). After an exchange or a pass the move carries no likelihood and the
 //!   target is the proposal, as SNIS gives such worlds weight one.
 //!
 //! The listed leaves are those drawn, their probabilities normalised over
@@ -275,8 +276,26 @@ pub fn read(
         size = (size * 2).min(1024);
     }
     // The target's log mass of each leave: prior times likelihood when the
-    // move is weighed, else the proposal; -inf for one the move rules out.
-    let target = |e: &Entry| if weighted { e.log_prior + e.log_psi.expect("scored") } else { e.log_q };
+    // move is weighed, mixed with the proposal as the search mixes them,
+    // else the proposal; -inf for one the move rules out. The likelihood's
+    // part is normalised by its mean importance weight over the draws. A
+    // move no drawn leave could have played has none, and rules out them all.
+    let posterior = |e: &Entry| e.log_prior + e.log_psi.expect("scored");
+    let share = snis::static_share(last.bag_after(), proposal != multiset::Choice::Uniform);
+    let log_static = if weighted && share < 1. {
+        log_sum_exp(entries.iter().map(|e| f64::from(e.count).ln() + posterior(e) - e.log_q)) - (done.max(1) as f64).ln()
+    } else {
+        f64::NEG_INFINITY
+    };
+    let target = |e: &Entry| {
+        if !weighted {
+            e.log_q
+        } else if log_static == f64::NEG_INFINITY {
+            posterior(e)
+        } else {
+            log_sum_exp([share.ln() + posterior(e) - log_static, (1. - share).ln() + e.log_q].into_iter())
+        }
+    };
     let listed: Vec<&Entry> = entries.iter().filter(|e| target(e).is_finite()).collect();
     let ruled_out: Vec<Rack> = entries.iter().filter(|e| target(e) == f64::NEG_INFINITY).map(|e| e.leave).collect();
     let log_total = log_sum_exp(listed.iter().map(|e| target(e)));

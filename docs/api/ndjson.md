@@ -44,12 +44,14 @@ silently ignored it.
 When it starts, Crab writes `hello` before it reads anything:
 
 ```json
-{"type":"hello","protocol_version":1,"engine":"crab","version":"0.1.0","champion":"crab-deep-v2","lexicon":"NWL23","engines":["crab-deep-v2","crab-deep-hybrid"],"commands":["isready","set","position","gen","go","play","stop","quit"]}
+{"type":"hello","protocol_version":1,"engine":"crab","version":"0.1.1","champion":"crab-deep-v2","lexicon":"NWL23","engines":["crab-deep-v2","crab-deep-hybrid"],"commands":["isready","set","position","gen","go","play","stop","quit"]}
 ```
 
 `crab json` loads no word lists before `hello`. A lexicon is loaded the first
 time a `position` (through its CGP `-lex`, its GCG `#lexicon`, or else the
-session lexicon) or a `set` names it. If its files cannot be found, that
+session lexicon) or a `set` names it. A published lexicon that is not on this
+computer is fetched then, once, which takes a few seconds and is reported on stderr
+([cli.md](cli.md#word-lists)). If it cannot be had, that
 request gets an `error` with code `data-not-found`, and the session goes on.
 
 The session holds the settings, the current position and at most one running
@@ -64,9 +66,9 @@ are served and any other command gets `busy`.
 been processed. While a search runs it is answered at once. Otherwise it
 first loads the game player the settings need (keyed by `engine`, leave file
 and `threads`), as UCI engines load on `isready`; sent before any
-`position`, it also reads the session's word lists. A host should send
+`position`, it also reads the session's word lists, and fetches them if need be. A host should send
 it after the first `position` of a game, and after changing `engine`, before
-a clocked `play`: a `play` whose `movetime` runs out while the player is
+a clocked `play`: a `play` whose time runs out while the player is
 still loading answers the best static move. With a rack model that uses
 RackNet V2 (the default `bayesian`, or `racknet`), it also waits for those
 weights, which start resolving in the background after `hello` (a `set`
@@ -92,10 +94,10 @@ Every field is optional. The reply is `settings`, the full current settings:
 | `threads` | integer 1–256 |
 | `rack_model` | `bayesian` (the default) or `bayesian:<T>` with T > 0 (3 when it is left out), `racknet`, `uniform`. T is a plain decimal (`3`, `0.5`, `.5`), never `1e2`, `+3` or `3.` |
 | `engine` | `crab-deep-v2` (the default) or `crab-deep-hybrid` |
-| `lexicon` | a lexicon code whose `.kwg` and `.klv2` Crab can find ([cli.md](cli.md#word-lists)) |
+| `lexicon` | a lexicon code whose `.kwg` and `.klv2` Crab can find or fetch ([cli.md](cli.md#word-lists)) |
 
 An invalid value gets `bad-option`, and nothing is changed. `racknet` is in
-every build. A lexicon that cannot be found gets `data-not-found`.
+every build. A lexicon that can be neither found nor fetched gets `data-not-found`.
 
 ### position
 
@@ -154,14 +156,14 @@ This starts an analysis of the current position.
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `movetime` | integer ms ≥ 1 | | Stop after this long |
-| `iterations` | integer ≥ 1 | | Stop once the leader has this many worlds at the current level. Refused at an empty bag |
+| `iterations` | integer ≥ 1 | | Stop once the leader has this many rollouts: level 0 ones unless `max_level` is given. Refused at an empty bag |
 | `stopcondition` | number, 50 ≤ x < 100 | | Stop once the leader is this % certain against every other move (SIU `stopcondition`) |
 | `infinite` | `true` | | Run until `stop` |
 | `top` | integer ≥ 1 | 5 | Lines reported per message |
 | `only` | array of SIU moves | | Analyse only these |
 | `also` | array of SIU moves | | Add these to the engine's candidates and report them whatever `top` says |
 | `seed` | integer ≥ 0 | 1 | Same seed, build and thread count ⇒ same worlds. The result repeats only at fixed work (`iterations`, no `movetime`) |
-| `interval_ms` | integer 50–60000 | 400 | Time between `info` messages |
+| `interval_ms` | integer 50–60000 | 400 | Time between `info` messages; the first worlds are reported as soon as they are in |
 | `max_level` | integer ≥ 0 | | Highest analysis level ([how it deepens](../architecture.md#analysis-without-a-time-limit)) |
 
 `movetime`, `iterations` and `stopcondition` combine: the first one reached
@@ -171,8 +173,8 @@ search, which has no worlds: `iterations` and `stopcondition` there get
 `bad-request` before any output.
 
 Which player analyses follows SIU's [Who analyses](siu.md#who-analyses)
-table, with `max_level` and `stopcondition` also routing to the classical
-analyser, and `infinite` meaning no limit.
+table, with `max_level` also routing to the classical analyser, and
+`infinite` meaning no limit.
 
 A refused `go` (no position, a bad field, an illegal move in `only` or
 `also`) gets one `error` and no `bestmove`. A `go` that starts writes `info`
@@ -183,18 +185,19 @@ messages every `interval_ms`, then exactly one `bestmove` when it ends, on
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `phase` | string | `sim` (bag 8+), `peg-mc` (bag 1–7: sampled worlds played to the end, their endgames played out statically at node cap 0 and searched within the cap above it), `endgame` (bag 0). New values may be added |
-| `level` | integer | The analysis level reached |
-| `plies` | integer | Rollout plies at this level. 0 means rollouts run to the end of the game, which certifies nothing: at node cap 0 their endgames are static play-outs. On `crab-deep-hybrid` lines, the hybrid's playing depth |
-| `node_cap` | integer | The endgame node cap at this level. 0 means no endgame search: every endgame a rollout reaches is played out with static moves |
+| `phase` | string | `sim` (bag 8+), `peg-mc` (bag 1–4: every move against every rack the opponent can hold; bag 5–7, or with `iterations`, `stopcondition` or `max_level`: sampled worlds played to the end), `endgame` (bag 0). New values may be added |
+| `level` | integer | The deepest analysis level the leader has worlds at; at bags 1–4 the passes the solver finished |
+| `search` | string | Whose numbers these are: `crab-deep-hybrid` for the net's search (level 1), else `anytime-analysis`, the classical search, which also opens a hybrid analysis (level 0) |
+| `plies` | integer | Rollout plies at this level. 0 means whole games. On `crab-deep-hybrid` lines, the hybrid's playing depth |
+| `node_cap` | integer | The endgame node cap at this level. 0 means no endgame search |
 | `elapsed_ms` | integer | Since the `go` |
-| `work` | integer | Rollouts or endgame solves, all levels together (cumulative). On `crab-deep-hybrid` lines, the sum of every candidate's rollouts |
+| `work` | integer | Rollouts or endgame solves, all levels together (cumulative). On `crab-deep-hybrid` lines, the opening's rollouts are in it |
 | `nodes` | integer | Endgame positions searched (phase `endgame`), else 0 |
-| `done` | boolean | Every line is exact; more time changes nothing |
+| `done` | boolean | `best` is proved the best of the moves ranked, however the hidden tiles lie; more time changes nothing |
 | `complete_field` | boolean | Every legal move is among the moves ranked (not only a shortlist) |
-| `best_proved` | boolean | `complete_field`, and every move's value is exact, so `best` is proved the best move. Otherwise `best` is only the best of the moves valued so far |
+| `best_proved` | boolean | `complete_field` and `done`: `best` is proved the best move. Otherwise `best` is only the best of the moves valued so far |
 | `rack_approximate` | boolean | The worlds come from pinned rack-model splits, and at least one split's mass was estimated by importance sampling or fell back instead of being summed exactly. False without pins |
-| `stop` | string or null | `null` in `info`. In `bestmove`, why it ended: `movetime`, `iterations`, `threshold`, `stop`, `exact`, `depth` (a search held to `max_level` finished its last level; at an empty bag its `pv` is that level's line, not a proof unless `best_proved`), or `error` (the search failed: the one line is the best static move, unvalued, and no `error` message is written). New values may be added |
+| `stop` | string or null | `null` in `info`. In `bestmove`, why it ended: `movetime`, `iterations`, `threshold`, `stop`, `exact` (proved; at bags 1–4 perhaps only for the read of the opponent's last move, when `best_proved` is false), `depth` (a search held to `max_level` finished its last level; at an empty bag its `pv` is that level's line, not a proof unless `best_proved`), or `error` (the search failed: the one line is the best static move, unvalued, and no `error` message is written). New values may be added |
 | `best` | SIU move | `lines[0].move` |
 | `lines` | array | The best `top` moves, best first, then any `also` moves not among them |
 
@@ -207,35 +210,47 @@ Each line:
 | `gcg` | string | GCG notation (`8D RETAINS`, `-ABC`, `-`) |
 | `score` | integer | Points the move scores |
 | `leave` | string | Tiles kept, `""` for none, `?` for a blank |
-| `static_equity` | number | Score plus leave value |
-| `win` | number 0–1 | Mean match points for the mover (a win 1, a draw ½) |
-| `win_se` | number or null | Standard error of `win` |
-| `gap_se` | number or null | SE of the paired difference in `win` to the leader on common worlds (0 for the leader) |
+| `static_equity` | number | Score plus leave value, plus fitted points for the number of tiles a placement plays at this bag |
+| `win` | number 0–1 | Expected match points for the mover (a win 1, a draw ½): the leader's, less the move's paired gap to it |
+| `win_se` | number or null | Standard error of `win`: sampling noise, what deeper levels may still change and the finite read of the opponent's rack |
+| `gap_se` | number or null | The same for the paired difference in `win` to the leader (0 for the leader) |
 | `spread_gain` | number or null | Expected change in the mover's spread from now to the end of the game, or to the rollout horizon with leave values. This is Macondo's sim equity and SIU's `eq` |
 | `final_spread` | number or null | Expected final spread for the mover: the current spread plus `spread_gain` |
-| `spread_se` | number or null | SE of `spread_gain` |
-| `iterations` | integer | Worlds this move was valued on at the current level |
+| `spread_se` | number or null | Sampling error of `spread_gain`; `null` at bags 1–4 |
+| `iterations` | integer | Worlds this move was valued on, all levels together; at bags 1–4 the opponent's racks priced |
 | `valued` | boolean | False while no world or solve has valued the move: its `win` is then 0.5 and its `spread_gain` its static equity, a placeholder |
 | `depth` | integer | Phase `endgame`: the plies of this move's deepest finished search (0: none finished yet) |
-| `endgames` | integer | Of those worlds, how many reached an empty bag. At node cap 0 these are static play-outs, not searches; above it, each was searched within the cap, and one the cap stopped kept its static value |
-| `proved` | integer | Of those, how many endgame searches finished, so that world's value is exact. Always 0 at node cap 0. Neither count makes `win` or the ranking exact: only `best_proved` says the ranking is |
-| `exact` | boolean | Phase `endgame`: the value is an exact solve |
+| `endgames` | integer | Of those worlds, how many had their endgame searched under a node cap. One the cap stopped was played out with static moves. At bags 1–4 the racks priced |
+| `proved` | integer | Of those, how many had their win, draw or loss proved. At bags 1–4 the proved part of the result, in racks. Neither count makes `win` or the ranking exact: only `best_proved` says the ranking is |
+| `exact` | boolean | The value is exact: an endgame solved, or at bags 1–4 every way the hidden tiles can lie |
 | `pv` | array of SIU moves | Phase `endgame`: the solved line after this move, else `[]` |
 | `plies` | array of objects | Sampled bag: for each ply after this move (1 is the opponent's reply) that a rollout reached, up to ply 8, `{ply, iters, score, sd, bingo}`: how many rollouts reached it, the mean score made there, its sample standard deviation, and the share of bingos in %. The same figures as SIU's `ply<k>` keys ([siu.md](siu.md#output)). `[]` at an empty bag and on `crab-deep-hybrid` lines |
 
-The five `null`-able fields are `null` only on valued lines from
-`crab-deep-hybrid` at bag 8 and above: the hybrid's search measures win only,
-not spread or its standard errors. Every other line carries numbers,
-including the hybrid's unvalued lines (`valued` false), which carry the
-static fallback.
+The five `null`-able fields are `null` when a search did not measure them. No
+search leaves them out today. Unvalued lines (`valued` false) carry the static
+fallback.
 
 ### play
 
 `{"cmd":"play","movetime":5000,"seed":1}` plays the engine's own turn, as in a
-game, with the `engine` setting. The defaults are 5000 ms and seed 1. It runs
-in the background like `go`: `stop` ends it early, and it ends with exactly
-one `turn`. Its `movetime` runs from the moment the line arrives. Its
-`engine` is the player that chose the move:
+game, with the `engine` setting. It runs in the background like `go`: `stop`
+ends it early, with the best move its search had found, and it ends with
+exactly one `turn`.
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `movetime` | integer ms ≥ 1 | 5000 without `time` | The most this move may take |
+| `time` | integer ms | | What is left on the player's clock now, before this move's increment. Zero or less is a flag that is down: Crab answers at once |
+| `inc` | integer ms ≥ 0 | 0 | What the clock gains after each of the player's moves. Needs `time` |
+| `basetime` | integer ms ≥ 0 | | The clock the game started on. Optional, and needs `time`. Crab divides the time that is left; the starting clock only sizes what it holds back |
+| `seed` | integer ≥ 0 | 1 | As in `go` |
+
+`{"cmd":"play","time":300000,"inc":2000}` leaves it to Crab how long the move
+is worth, never past what is left. With `movetime` beside `time`, `movetime`
+is a cap. A time above 10^12 is read as 10^12 (31 years). Every time runs from
+the moment the line arrives, loading included.
+
+The `engine` of the `turn` is the player that chose the move:
 `crab-deep-v2`, `crab-deep-hybrid`, `anytime-analysis` when the CGP names
 known opponent tiles (the game players assume a hidden rack, so Crab's
 analyser plays that turn instead), or `static-fallback` when the answer is
@@ -250,8 +265,15 @@ Its `trace` starts with `x-crab-partial`
 ([siu.md](siu.md#partial-answers)):
 
 ```json
-{"type":"turn","protocol_version":1,"engine":"crab-deep-v2","move":"8D.RETAINS","gcg":"8D RETAINS","score":66,"fallback":false,"trace":"..."}
+{"type":"turn","protocol_version":1,"engine":"crab-deep-v2","move":"8D.RETAINS","gcg":"8D RETAINS","score":66,"fallback":false,"trace":"...","clock":{"grant_ms":4980,"limit_ms":5000,"elapsed_ms":4981,"loading_ms":0,"waiting_ms":0,"stop":"time"}}
 ```
+
+`clock` says what the turn did with its time, in ms from the arrival of the
+`play`: `grant_ms`, how long Crab meant the search to run; `limit_ms`, when
+the answer was due; `elapsed_ms`, when it answered; `loading_ms`, how long
+until the word lists and the player were loaded; `waiting_ms`, how long then
+until an earlier, stopped search had ended; and `stop`, why it ended. The
+values of `stop` are those of SIU's [clock report](siu.md#clock-report).
 
 A turn sent while an earlier, stopped search is still finishing waits for it
 within its own clock. If that search is still running at the deadline, the
@@ -321,7 +343,7 @@ Codes:
 | `busy` | A command other than `isready`, `stop` or `quit` while a search runs |
 | `unsupported-variant` | A board, distribution, bingo bonus, exchange limit, variant or player count Crab does not play |
 | `unsupported-rack-model` | Reserved for a rack model a build lacks. Every build has `racknet`, so Crab does not write it now |
-| `data-not-found` | No `.kwg` and `.klv2` for the lexicon |
+| `data-not-found` | The lexicon is not on this computer and could not be fetched |
 | `data-invalid` | A word list or leave file is corrupt |
 | `data-read-failed` | A word list or leave file cannot be read |
 | `weights-unavailable` | The hybrid's network weights cannot be found, fetched or verified |

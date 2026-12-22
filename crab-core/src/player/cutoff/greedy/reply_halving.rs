@@ -5,7 +5,7 @@ use super::{
 use crate::{
     klv::Klv,
     movegen::Kwg,
-    player::{Candidate, Choice, View, cutoff::PipelineTiming},
+    player::{Candidate, Choice, Tally, View, cutoff::{PipelineTiming, prior}, published},
 };
 use std::{sync::atomic::Ordering::Relaxed, time::Instant};
 
@@ -121,23 +121,48 @@ fn halve(
     Ok(())
 }
 
-/// Survivors first, then by samples when timed, then by mean. The guard
-/// plays no part here: a protected arm must beat the other finalist on mean.
-fn rank_final(active: Vec<bool>, field: Vec<Candidate>, timed: bool) -> Vec<Candidate> {
-    let mut ranked: Vec<_> = active.into_iter().zip(field).collect();
-    ranked.sort_by(|a, b| {
-        b.0.cmp(&a.0)
+/// Survivors first, then by samples when timed, then by `worth`, the arms'
+/// means once two finalists have met. The guard plays no part here: a
+/// protected arm must beat the other finalist on mean.
+fn rank_final(active: Vec<bool>, field: Vec<Candidate>, timed: bool, worth: &[f64]) -> Vec<Candidate> {
+    let mut ranked: Vec<_> = active.into_iter().zip(field).zip(worth).collect();
+    ranked.sort_by(|((a_on, a), a_worth), ((b_on, b), b_worth)| {
+        b_on.cmp(a_on)
             .then_with(|| {
                 if timed {
-                    b.1.samples.cmp(&a.1.samples)
+                    b.samples.cmp(&a.samples)
                 } else {
                     std::cmp::Ordering::Equal
                 }
             })
-            .then_with(|| b.1.mean.total_cmp(&a.1.mean))
+            .then_with(|| b_worth.total_cmp(a_worth))
     });
-    ranked.into_iter().map(|(_, c)| c).collect()
+    ranked.into_iter().map(|((_, c), _)| c).collect()
 }
+
+/// What the hybrid knows of each arm before its last two have met: static
+/// equity, moved by the D6 worlds, moved again by the net's.
+fn early(
+    statics: &prior::Statics,
+    native: &[f64],
+    d6: &[crate::belief::snis::Weighted],
+    book: &crate::belief::snis::WorldBook,
+    native_worlds: usize,
+    field: &[Candidate],
+) -> Vec<f64> {
+    let trust = prior::trust(book);
+    let weighted = !d6.is_empty() && !book.unit();
+    field.iter().enumerate().map(|(i, c)| {
+        let six = if weighted { d6[i].mean } else { native[i] / native_worlds.max(1) as f64 };
+        let six = statics.estimate(i, six, trust * native_worlds as f64);
+        prior::anchored(six, c.mean, trust * c.samples as f64)
+    }).collect()
+}
+
+/// Waves of the last two, 64 worlds each, after which the hybrid may stop on
+/// [`prior::STAKE`]. In a 60-second game they reach a median 740 worlds at bags
+/// 31+ and 1,536 at 15 to 30, so this acts on longer turns alone.
+const SETTLING_WAVES: u64 = 64;
 
 pub enum ReplyBudget {
     /// Hybrid D6 screen and D4 control. A replay specifies a fixed number
@@ -164,7 +189,7 @@ impl From<u64> for ReplyBudget {
 /// can start before the rest of the ply has been generated. No packet crosses
 /// a ply boundary and the first packet of each ply always uses slot zero.
 #[derive(Default)]
-struct Packets {
+pub(super) struct Packets {
     sent: usize,
     collected: usize,
     lengths: [usize; 2],
@@ -173,7 +198,7 @@ struct Packets {
 }
 
 impl Packets {
-    fn score<T>(
+    pub(super) fn score<T>(
         &mut self,
         part: reply::Part,
         pipe: &mut InFlight<'_, T>,
@@ -269,7 +294,7 @@ impl Packets {
 /// beside reply generation, at the same (normal) priority: the two share the
 /// processors, and the wave joins the control job before it ends.
 /// The scorer stays on the calling thread, even with one Rayon worker.
-fn price_during_scoring<T, P: Send>(
+pub(super) fn price_during_scoring<T, P: Send>(
     pool: &rayon::ThreadPool,
     evaluate: impl FnOnce(&mut dyn FnMut()) -> Result<Option<T>, String>,
     prices: impl FnOnce() -> Option<P> + Send,
@@ -391,6 +416,9 @@ pub fn search_reply_halving<T: Send, S: Scorer<T>>(
     slots.depth_rounds.clear();
     use super::control;
     let mut native = Vec::new();
+    // D6 worlds behind each live arm's sum in `native`.
+    let mut native_worlds = 0;
+    let mut statics = prior::Statics::new(view, &field);
     if controlled {
         if guard.is_some()
             || !matches!(settings.plies, reply::ReplyPlies::Every)
@@ -442,23 +470,33 @@ pub fn search_reply_halving<T: Send, S: Scorer<T>>(
         if waves.is_some() && slots.control.screen != control::ControlStats::SCREEN {
             return Err("incomplete hybrid replay screen".into());
         }
-        if slots.control.screen > 0 {
-            let mut ids: Vec<_> = (0..field.len()).collect();
-            if weigher.is_some() && !book.unit() {
-                // Rank the screen by weighted D6; the shared normaliser drops out.
-                ids.sort_by(|&a, &b| d6[b].sum().total_cmp(&d6[a].sum()));
-            } else {
-                ids.sort_by(|&a, &b| native[b].total_cmp(&native[a]));
-            }
-            ids.truncate(32);
-            field = ids.iter().map(|&i| field[i].clone()).collect();
-            native = ids.iter().map(|&i| native[i]).collect();
-            if weigher.is_some() {
-                d6 = ids.iter().map(|&i| d6[i].clone()).collect();
-            }
+        native_worlds = slots.control.screen;
+        let mut ids: Vec<_> = (0..field.len()).collect();
+        if native_worlds < control::ControlStats::SCREEN {
+            // A screen the clock cut short adds to what static equity says.
+            let worth = early(&statics, &native, &d6, &book, native_worlds, &field);
+            ids.sort_by(|&a, &b| worth[b].total_cmp(&worth[a]));
+        } else if weigher.is_some() && !book.unit() {
+            // Rank the screen by weighted D6; the shared normaliser drops out.
+            ids.sort_by(|&a, &b| d6[b].sum().total_cmp(&d6[a].sum()));
+        } else {
+            ids.sort_by(|&a, &b| native[b].total_cmp(&native[a]));
+        }
+        ids.truncate(32);
+        field = ids.iter().map(|&i| field[i].clone()).collect();
+        native = ids.iter().map(|&i| native[i]).collect();
+        statics = statics.select(&ids);
+        if weigher.is_some() {
+            d6 = ids.iter().map(|&i| d6[i].clone()).collect();
         }
         slots.control.screen_us = start.elapsed().as_micros();
         slots.control.width = field.len();
+        if native_worlds > 0 {
+            published::post(view, published::Leader {
+                action: field[0].action, score: field[0].score, source: "screen", rounds: native_worlds as u64,
+                samples: native_worlds as u64, mean: native[0] / native_worlds as f64, proven: false,
+            });
+        }
     }
     let schedule = settings
         .schedule
@@ -515,12 +553,32 @@ pub fn search_reply_halving<T: Send, S: Scorer<T>>(
     let mut rounds = 0;
     let mut spent = 0;
     let timed = cap == u64::MAX && world_limit.is_none() && stages.is_none();
+    let clocked = controlled && waves.is_none();
+    let search_start = Instant::now();
+    // The gap between the last two, one observation a wave.
+    let mut pair = Tally::default();
     if stages.is_some() && (!settings.late(bag) || field.len() > reply::LATE_FINALISTS) {
         return Err("late stages require a screened low-bag field".into());
     }
     'stages: loop {
         if Instant::now() >= until {
             break;
+        }
+        // Every cut needs a wave. With fewer waves left than cuts, the first
+        // cuts fall on what is known already.
+        if clocked && slots.control.waves > 0 {
+            let wave = slots.control.waves_us as f64 * 1e-6 / f64::from(slots.control.waves);
+            let left = until.saturating_duration_since(Instant::now()).as_secs_f64() / wave;
+            if arms.len() > 2 && left < f64::from(arms.len().next_power_of_two().ilog2()) {
+                let worth = early(&statics, &native, &d6, &book, native_worlds, &field);
+                arms.sort_by(|&a, &b| worth[b].total_cmp(&worth[a]));
+                while arms.len() > 2 && left < f64::from(arms.len().next_power_of_two().ilog2()) {
+                    for i in arms.drain(arms.len().div_ceil(2)..) {
+                        active[i] = false;
+                    }
+                }
+                arms.sort_unstable();
+            }
         }
         let late_scout = timed && settings.late(bag) && arms.len() > 2;
         let late_stage =
@@ -714,11 +772,15 @@ pub fn search_reply_halving<T: Send, S: Scorer<T>>(
                 for (j, p) in prices.iter().enumerate() {
                     let (world, arm) = (ids.start + (j / arms.len()) as u32, arms[j % arms.len()]);
                     ctl[arm].add(&book, world, p[0]);
-                    d6[arm].add(&book, world, p[1]);
+                    // A pair is priced by D4 alone.
+                    if arms.len() > 2 {
+                        d6[arm].add(&book, world, p[1]);
+                    }
                 }
             }
             if let Some(ref values) = adjust {
                 slots.control.native_branches += all_deals.len() * arms.len();
+                native_worlds += if arms.len() > 2 { all_deals.len() } else { 0 };
                 for (&i, p) in arms.iter().zip(values) {
                     native[i] += p[1];
                 }
@@ -726,10 +788,12 @@ pub fn search_reply_halving<T: Send, S: Scorer<T>>(
             if rows.len() != arms.len() * deals.len() {
                 return Err("incomplete common reply worlds".into());
             }
+            let mut gap = 0.;
             for (j, (row, &i)) in rows.into_iter().zip(arms.iter().cycle()).enumerate() {
                 let arm = &mut field[i];
                 let v = row.root_mp(&mover_mp);
                 let p = v + adjust.as_ref().map_or(0., |a| a[j % arms.len()][0]);
+                gap += if j % arms.len() == 0 { p } else { -p };
                 arm.samples += 1;
                 arm.mean += (p - arm.mean) / (arm.samples - shallow_samples) as f64;
                 if let Some(ids) = &ids {
@@ -767,9 +831,37 @@ pub fn search_reply_halving<T: Send, S: Scorer<T>>(
             };
             completed += wave;
             rounds += wave;
+            if controlled {
+                slots.control.waves += 1;
+                slots.control.waves_us = search_start.elapsed().as_micros();
+            }
+            if controlled && arms.len() == 2 {
+                pair.observe(gap / wave as f64);
+            }
             // The leader so far, for a caller answering by a deadline
             // (player::published). Read only.
-            crate::player::published::post_best(view, "reply-halving", rounds, &field, arms.iter().copied());
+            if controlled && arms.len() > 2 {
+                if published::wanted() {
+                    let worth = early(&statics, &native, &d6, &book, native_worlds, &field);
+                    let i = prior::best(arms.iter().copied(), |i| worth[i]).expect("live arms");
+                    let c = &field[i];
+                    published::post(view, published::Leader {
+                        action: c.action, score: c.score, source: "reply-halving", rounds, samples: c.samples, mean: c.mean, proven: false,
+                    });
+                }
+            } else {
+                published::post_best(view, "reply-halving", rounds, &field, arms.iter().copied());
+            }
+            if crate::player::published::answered() {
+                break 'stages;
+            }
+            // Looks at 4,096 worlds of the last two and at each doubling.
+            if clocked && pair.n >= SETTLING_WAVES && pair.n.is_power_of_two() {
+                let gap = (field[arms[0]].mean - field[arms[1]].mean).abs();
+                if prior::at_stake(gap, pair.standard_error() / prior::trust(&book).sqrt()) < prior::STAKE {
+                    break 'stages;
+                }
+            }
         }
         if replay_worlds.is_some_and(|n| completed != n) {
             return Err("incomplete hybrid replay cut".into());
@@ -820,7 +912,15 @@ pub fn search_reply_halving<T: Send, S: Scorer<T>>(
         return Err("staged search did not finish its deep comparison".into());
     }
     slots.snis = weigher.as_ref().map(|w| snis::Report::of(&book, w));
-    field = rank_final(active, field, timed);
+    if controlled && slots.control.waves == 0 {
+        slots.control.waves_us = search_start.elapsed().as_micros();
+    }
+    let worth = if controlled && pair.n == 0 {
+        early(&statics, &native, &d6, &book, native_worlds, &field)
+    } else {
+        field.iter().map(|c| c.mean).collect()
+    };
+    field = rank_final(active, field, timed, &worth);
     Ok(Choice {
         action: field[0].action,
         score: field[0].score,
@@ -910,7 +1010,8 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!((arms, protected), (vec![2, 3], 1));
-                assert_eq!(rank_final(active.to_vec(), field, true)[0].mean, 0.7);
+                let worth: Vec<_> = field.iter().map(|c| c.mean).collect();
+                assert_eq!(rank_final(active.to_vec(), field, true, &worth)[0].mean, 0.7);
         }
 
         // Merged case: guard_never_forces_the_leader_to_win_the_final_two
@@ -921,7 +1022,8 @@ mod tests {
                 assert_eq!(arms, vec![0, 1]);
                 assert_eq!(cuts.protected, 1);
                 // The final pair is ranked on mean alone, so the other finalist wins.
-                let ranked = rank_final(active, field.clone(), false);
+                let worth: Vec<_> = field.iter().map(|c| c.mean).collect();
+                let ranked = rank_final(active, field.clone(), false, &worth);
                 assert_eq!(ranked[0].mean, 0.60);
                 assert_eq!(ranked[1].mean, 0.20);
                 // A pair is never cut, so there is nothing to protect at the final two.

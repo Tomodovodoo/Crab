@@ -1,16 +1,16 @@
 //! `go peg` (docs/api/siu.md, Peg): the pre-endgame search Crab plays, with
 //! every move's result on every ordering of the unseen tiles it valued.
 //!
-//! Bag 1 is the full-field last-draw search on v2 leaves that
-//! `crab-deep-v2`'s bag-one guard runs. Bags 2 to 7 are crab-deep-v2's
-//! screen (its six-ply search, on half the time and at most two seconds)
-//! and then its PEG comparison of the six finalists over ordered draws.
-//! Neither is changed: the search hands back the values it already reads.
+//! Bags 1 to 4 are `player::pre_endgame`, the solver every turn there uses.
+//! Bags 5 to 7 are crab-deep-v2's screen (its six-ply search, on half the
+//! time and at most two seconds) and then its PEG comparison of the six
+//! finalists over ordered draws. Neither is changed: the search hands back
+//! the values it already reads.
 use super::position::{LETTERS, Position, siu_move};
 use crab_core::{
     belief::RackBelief,
     movegen::Action,
-    player::{Candidate, Choice, View, depletion, last_draw},
+    player::{Candidate, Choice, View, depletion, pre_endgame},
 };
 use std::{
     collections::HashMap,
@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The most a bag 2 to 7 screen runs.
+/// The most a bag 5 to 7 screen runs.
 pub const SCREEN_MAX: Duration = Duration::from_secs(2);
 /// A search with no movetime runs until it is done or stopped.
 const UNTIL_STOPPED: Duration = Duration::from_secs(24 * 3600);
@@ -171,33 +171,16 @@ pub fn run(kwg: &crab_core::movegen::Kwg, klv: &crab_core::klv::Klv, view: &View
     let end = s.start + s.movetime.map_or(UNTIL_STOPPED, Duration::from_millis);
     let unseen: usize = view.unseen.iter().map(|&n| usize::from(n)).sum();
     let population = ordered_count(unseen as u64, bag as u64);
-    // `only`'s moves, in static order; at bag 1, with `also`'s (bags 2 to 7
-    // add those after the screen).
-    let only: Option<Vec<Candidate>> = (!s.only.is_empty()).then(|| {
-        crab_core::player::shortlist(kwg, klv, view, usize::MAX)
-            .into_iter()
-            .filter(|c| s.only.iter().chain(if bag == 1 { &s.also[..] } else { &[] }).any(|&(a, _)| a == c.action))
-            .collect()
-    });
-    let mut peg = if bag == 1 {
-        let table = table_for(kwg.sha256());
-        // As crab-deep-v2's bag-one turn: the workers' last solves and the
-        // answer come after the search's own deadline (up to 50 ms kept back).
-        let left = end.saturating_duration_since(Instant::now());
-        let until = end - Duration::from_millis(50).min(left / 4);
-        let d = last_draw::peg(&table, kwg, klv, view, until, s.threads, only, Some(cancel));
-        let finished = !d.deadline_reached && !cancel.load(AtomicOrdering::Relaxed);
-        let mut lines: Vec<Line> = d.arms.iter().map(|arm| {
-            let drawn = merged(arm.draws.iter().filter_map(|v| v.outcome.map(|o| Drawn {
-                tiles: vec![v.tile], any_order: false, count: u64::from(v.copies), outcome: o as u8, proved: v.proved,
-            })));
-            let cut = drawn.is_empty().then_some(if finished { "bound" } else { "time" });
-            Line { action: arm.row.0, cut, drawn, unkept: [[0; 2]; 3], draws: places(arm.row.0).min(1) }
-        }).collect();
-        order(&mut lines, d.row.0);
-        Peg { lines, status: if finished { "done" } else { "movetime" }, depth: usize::from(finished), endgames: d.searches as u64,
-              elapsed: Duration::ZERO, population, uncounted: 0 }
+    let mut peg = if pre_endgame::BAGS.contains(&bag) {
+        solved(kwg, klv, view, bag, s, end, cancel, progress, population)
     } else {
+        // `only`'s moves, in static order; `also`'s come after the screen.
+        let only = (!s.only.is_empty()).then(|| {
+            crab_core::player::shortlist(kwg, klv, view, usize::MAX)
+                .into_iter()
+                .filter(|c| s.only.iter().any(|&(a, _)| a == c.action))
+                .collect()
+        });
         many(kwg, klv, view, bag, s, end, only, cancel, progress, population)
     };
     if cancel.load(AtomicOrdering::Relaxed) {
@@ -207,42 +190,74 @@ pub fn run(kwg: &crab_core::movegen::Kwg, klv: &crab_core::klv::Klv, view: &View
     peg
 }
 
-/// Old tables being freed: at most one.
-static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// The bag-one v2 table for this word graph, kept for the process as
-/// crab-deep-v2 keeps its game's: freeing one a search filled took 1.5 s past
-/// the deadline. Its entries and parked move lists hold for every root of
-/// one word graph and none of another, so a new graph gets a new table and
-/// the old one is freed on a thread of its own, one at a time: a free still
-/// running is waited for before the next starts (only a second switch of
-/// word graph within its 1.5 s can wait), so at most one old table is ever
-/// held. Entries are cleared each search so that old ones do not
-/// crowd the new one. One `go peg` runs at a time.
-fn table_for(kwg: [u8; 32]) -> std::sync::Arc<crab_core::player::endgame::v2::Table> {
-    use crab_core::player::endgame::v2::Table;
-    type Slot = Option<([u8; 32], std::sync::Arc<Table>)>;
-    static SLOT: std::sync::Mutex<Slot> = std::sync::Mutex::new(None);
-    static FREEING: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
-    let mut slot = SLOT.lock().unwrap_or_else(|p| p.into_inner());
-    match &*slot {
-        Some((key, table)) if *key == kwg => table.clear(),
-        _ => {
-            if let Some((_, old)) = slot.take() {
-                let mut freeing = FREEING.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(h) = freeing.take() {
-                    let _ = h.join();
-                }
-                PENDING.fetch_add(1, AtomicOrdering::SeqCst);
-                *freeing = Some(std::thread::spawn(move || {
-                    drop(old);
-                    PENDING.fetch_sub(1, AtomicOrdering::SeqCst);
-                }));
-            }
-            *slot = Some((kwg, std::sync::Arc::new(Table::new(1 << 18))));
-        }
+/// Bags 1 to 4: the pre-endgame solver over every legal move, or `only`'s and
+/// `also`'s. The player's rack model weighs the opponent's racks in the choice
+/// of move; the orderings are counted as physical draws.
+#[allow(clippy::too_many_arguments)]
+fn solved(kwg: &crab_core::movegen::Kwg, klv: &crab_core::klv::Klv, view: &View, bag: usize, s: &Settings, end: Instant,
+          cancel: &Arc<AtomicBool>, progress: Progress<'_>, population: u64) -> Peg {
+    let now = Instant::now();
+    let left = end.saturating_duration_since(now);
+    let racks = crab_core::belief::late::RackWeights::of(kwg, klv, view, s.model, None, now + left / 10, s.threads);
+    let settings = pre_endgame::Settings {
+        threads: s.threads,
+        // The workers' last steps come after the search's own deadline.
+        deadline: s.movetime.map(|_| (end - Duration::from_millis(20).min(left / 8)).into()),
+        passes: s.passes,
+        stop: Some(&**cancel),
+        racks: Some(&racks),
+        only: if s.only.is_empty() { Vec::new() } else { s.only.iter().chain(&s.also).map(|&(a, _)| a).collect() },
+        draws: true,
+    };
+    let r = pre_endgame::solve(kwg, klv, view, &settings, |r| progress(r.passes, &priced(r, bag, "time")));
+    let ended = r.finished || s.passes.is_some_and(|n| r.passes >= n);
+    Peg {
+        lines: priced(&r, bag, if ended { "bound" } else { "time" }),
+        status: if ended { "done" } else { "movetime" },
+        depth: r.passes,
+        endgames: r.solves,
+        elapsed: Duration::ZERO,
+        population,
+        uncounted: 0,
     }
-    slot.as_ref().unwrap().1.clone()
+}
+
+/// The solver's moves with their orderings, the move to play first. `unseen`:
+/// why a move without any was not valued.
+fn priced(r: &pre_endgame::Report, bag: usize, unseen: &'static str) -> Vec<Line> {
+    let mut lines: Vec<Line> = r.lines.iter().map(|l| {
+        let drawn = merged(l.draws.iter().flat_map(|d| {
+            // The mover's own draw has no order. It is written out in each
+            // unless it is the whole bag.
+            let sets = if d.ours >= bag { vec![d.tiles.clone()] } else { each_order(&d.tiles, d.ours) };
+            let n = sets.len() as u64;
+            sets.into_iter().map(move |tiles| Drawn {
+                tiles, any_order: d.ours >= bag, count: d.count / n, outcome: d.outcome, proved: d.proved,
+            })
+        }));
+        Line { action: l.action, cut: drawn.is_empty().then_some(unseen), drawn, unkept: [[0; 2]; 3], draws: places(l.action).min(bag) }
+    }).collect();
+    if let Some(a) = lines.first().map(|l| l.action) {
+        order(&mut lines, a);
+    }
+    lines
+}
+
+/// `tiles` with its first `ours` in each of their different orders.
+fn each_order(tiles: &[u8], ours: usize) -> Vec<Vec<u8>> {
+    if ours < 2 {
+        return vec![tiles.to_vec()];
+    }
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for i in 0..ours {
+        if tiles[..i].contains(&tiles[i]) {
+            continue;
+        }
+        let mut rest = tiles.to_vec();
+        let first = rest.remove(i);
+        out.extend(each_order(&rest, ours - 1).into_iter().map(|mut t| { t.insert(0, first); t }));
+    }
+    out
 }
 
 /// The chosen move first, then the valued moves by points per ordering
@@ -407,7 +422,7 @@ pub fn pegtile_lines(line: &Line, pos: &Position) -> String {
 }
 
 /// Wins, draws and losses by tile drawn, in tile order.
-fn pegtiles(line: &Line) -> Vec<(u8, [u64; 3])> {
+pub fn pegtiles(line: &Line) -> Vec<(u8, [u64; 3])> {
     let mut by: Vec<(u8, [u64; 3])> = Vec::new();
     for d in &line.drawn {
         let drawn = if d.any_order { &d.tiles[..] } else { &d.tiles[..line.draws.min(d.tiles.len())] };
@@ -444,19 +459,10 @@ mod tests {
     }
 
     #[test]
-    fn the_bag_one_table_is_kept_for_one_word_graph_only() {
-        // Parked move lists must not cross word graphs.
-        let a = table_for([1; 32]);
-        assert!(std::sync::Arc::ptr_eq(&a, &table_for([1; 32])));
-        let b = table_for([2; 32]);
-        assert!(!std::sync::Arc::ptr_eq(&a, &b));
-        assert!(!std::sync::Arc::ptr_eq(&a, &table_for([1; 32])));
-        drop((a, b));
-        // Frees were not bounded; at most one is pending.
-        for k in 0..24u8 {
-            drop(table_for([k + 3; 32]));
-            assert!(PENDING.load(AtomicOrdering::SeqCst) <= 1);
-        }
+    fn a_draw_of_several_is_written_in_each_order() {
+        assert_eq!(each_order(&[1, 2, 9], 2), vec![vec![1, 2, 9], vec![2, 1, 9]]);
+        assert_eq!(each_order(&[3, 3, 9], 2), vec![vec![3, 3, 9]]);
+        assert_eq!(each_order(&[3, 9], 1), vec![vec![3, 9]]);
     }
 
     #[test]
