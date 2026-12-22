@@ -199,6 +199,7 @@ jobs:
           git init -q "$RUNNER_TEMP/macondo"
           git -C "$RUNNER_TEMP/macondo" fetch -q --depth 1 https://github.com/domino14/macondo "$MACONDO_COMMIT"
           git -C "$RUNNER_TEMP/macondo" checkout -q FETCH_HEAD
+      - run: python -m pip install jsonschema==4.26.0
       - name: Protocol fuzzer
         working-directory: tools/conformance
         run: python fuzz.py --iterations 1500 --seed "${{ github.run_number }}"
