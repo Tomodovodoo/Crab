@@ -1,0 +1,59 @@
+name: Crab core
+
+on:
+  pull_request:
+    paths:
+      - "crab-core/**"
+      - "crab_arena/**"
+      - "crab_inference/**"
+      - "crab_train/**"
+      - "**/Cargo.toml"
+      - "**/Cargo.lock"
+      - "**/build.rs"
+      - "tools/fixtures/kept-leave/placement.json"
+      - ".github/workflows/core.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: core-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUST_TOOLCHAIN: "1.98.1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-core
+          workspaces: |
+            crab-core -> target
+            crab_arena -> target
+            crab_inference -> target
+            crab_train -> target
+          key: ${{ env.RUST_TOOLCHAIN }}
+      - run: cargo test --locked --manifest-path crab-core/Cargo.toml
+      # One cheap check per feature set, so that a change cannot break one
+      # unnoticed. spatial is the CUDA build of the release (it also covers
+      # searched-reply and searched-forks).
+      - run: cargo check --locked --manifest-path crab-core/Cargo.toml --features joint-leaf
+      - run: cargo check --locked --manifest-path crab_inference/Cargo.toml
+      - run: cargo check --locked --manifest-path crab_train/Cargo.toml
+      - run: cargo check --locked --manifest-path crab_arena/Cargo.toml
+      - run: cargo check --locked --manifest-path crab_arena/Cargo.toml --features trajectory --bins
+      - run: cargo check --locked --manifest-path crab_arena/Cargo.toml --features spatial --bin spatial-fit --bin crab-arena
+      - run: cargo test --locked --manifest-path crab_arena/Cargo.toml --features searched-forks --lib searched_root::loss

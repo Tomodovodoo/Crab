@@ -1,0 +1,7 @@
+target/
+/dist/
+/weights/
+# Word lists and leave tables are NASPA / Collins copyright: never commit them.
+*.kwg
+*.klv2
+*.wmp

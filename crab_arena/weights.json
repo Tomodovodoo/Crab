@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "release": "weights-v1",
+  "base_url": "https://github.com/Tomodovodoo/Crab/releases/download/weights-v1",
+  "files": {
+    "crab-net": {
+      "file": "crab-net-v1.bin",
+      "bytes": 17834696,
+      "sha256": "dae89e43fc681dc8d3ba432cfbc9162b418a8d8b1b93c46c2f7564f9fc433f8b",
+      "format": "CRABSP01",
+      "description": "CrabNet v1: the spatial value network, read by the neural hybrid at rollout leaves"
+    },
+    "racknet": {
+      "file": "crab-racknet-v2.bin",
+      "bytes": 876252,
+      "sha256": "fba37bfe8056e08ac72d7585652eaf1cb10cf57a79ce2cd48862d706468480d0",
+      "format": "CRABRN02",
+      "description": "RackNet V2 autoregressive opponent kept-tile model (NWL23, KLV2-bound), read by --rack-model racknet"
+    }
+  }
+}

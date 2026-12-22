@@ -1,0 +1,17 @@
+#player1 alice Alice Example
+#player2 bob Bob Example
+#lexicon LEXICON
+#title Conformance fixture: every event kind before the end of the game
+>alice: AEINRST 8D RETAINS +66 66
+#note A bingo through the centre square.
+>bob: AEIOQUU -QUU +0 0
+>alice: ADEELNO - +0 66
+>bob: ?AEIORT H7 bIT +2 2
+#note A blank played as B, through the I of RETAINS.
+>alice: ADEELNO 8D RETAINSEL +10 76
+>alice: ADEELNO -- -10 66
+#note RETAINSEL was challenged off.
+>bob: AEIORUV 9J OE +4 6
+>bob: AIRUV (challenge) +5 11
+#note OE was challenged and stood: a five-point bonus.
+>alice: ADEELNO -ADEEL +0 66

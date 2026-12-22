@@ -1,0 +1,620 @@
+{
+  "args": [
+    "run",
+    "crab_arena/fixtures/search42.json",
+    "data/lexica/gaddag/NWL23.kwg",
+    "42",
+    "10000",
+    "macondo",
+    "engines/macondo.exe",
+    "magpie",
+    "engines/magpie.exe",
+    "engines/data",
+    "full"
+  ],
+  "players": [
+    "macondo",
+    "magpie"
+  ],
+  "builds_sha256": [
+    "7f12ce2d9b19084c2b30d3318e72e89183493b7c7bf6ac973b25ea8ff972f72e",
+    "cc625b6539900abe8925214fee42823a2f2edeaff89c22c05e6b896732380524"
+  ],
+  "kwg_sha256": "950492fe8d4c75ad5e595c756d10c5ec671a711fe5b21a5dd05eef63b21d688f",
+  "seed": 42,
+  "clock_ns": 10000000000,
+  "games": [
+    {
+      "seats": [
+        0,
+        1
+      ],
+      "turns": [
+        {
+          "actor": 0,
+          "cgp": "15/15/15/15/15/15/15/15/15/15/15/15/15/15/15 ADETTT?/ 0/0 0",
+          "racks": [
+            "ADETTT?",
+            "EEEFINU"
+          ],
+          "bag_count": 86,
+          "elapsed_ns": 539935000,
+          "budget_ms": 535,
+          "row": "8F TATTlED                       68       69.64±0.63      69.98±1.72      1974"
+        },
+        {
+          "actor": 1,
+          "cgp": "15/15/15/15/15/15/15/5TATTlED3/15/15/15/15/15/15/15 EEEFINU/ 0/68 0",
+          "racks": [
+            "DGNQRTU",
+            "EEEFINU"
+          ],
+          "bag_count": 79,
+          "elapsed_ns": 471727600,
+          "budget_ms": 576,
+          "row": "7G FEU      EEIN 25    24.07 24.00 24.35 2405 31.40 12.97 34.61 20.54"
+        },
+        {
+          "actor": 0,
+          "cgp": "15/15/15/15/15/15/6FEU6/5TATTlED3/15/15/15/15/15/15/15 DGNQRTU/ 68/25 0",
+          "racks": [
+            "DGNQRTU",
+            "AEEINOR"
+          ],
+          "bag_count": 76,
+          "elapsed_ns": 550710400,
+          "budget_ms": 545,
+          "row": "K7 G(E)RUND        QT            16       66.14±0.70      14.43±1.65      1464"
+        },
+        {
+          "actor": 1,
+          "cgp": "15/15/15/15/15/15/6FEU1G4/5TATTlED3/10R4/10U4/10N4/10D4/15/15/15 AEEINOR/ 25/84 0",
+          "racks": [
+            "AINOQRT",
+            "AEEINOR"
+          ],
+          "bag_count": 71,
+          "elapsed_ns": 703008900,
+          "budget_ms": 595,
+          "row": "L11 OE       AEINR 12    25.14 20.66 22.78 2544 30.66 4.72  40.24 33.02"
+        },
+        {
+          "actor": 0,
+          "cgp": "15/15/15/15/15/15/6FEU1G4/5TATTlED3/10R4/10U4/10NO3/10DE3/15/15/15 AINOQRT/ 84/37 0",
+          "racks": [
+            "AINOQRT",
+            "AEEIJNR"
+          ],
+          "bag_count": 69,
+          "elapsed_ns": 164489800,
+          "budget_ms": 556,
+          "row": "G7 (FA)QIR         ANOT          27       76.29±1.90      33.36±5.31      143"
+        },
+        {
+          "actor": 1,
+          "cgp": "15/15/15/15/15/15/6FEU1G4/5TATTlED3/6Q3R4/6I3U4/6R3NO3/10DE3/15/15/15 AEEIJNR/ 37/111 0",
+          "racks": [
+            "ANOOSTU",
+            "AEEIJNR"
+          ],
+          "bag_count": 66,
+          "elapsed_ns": 663140400,
+          "budget_ms": 551,
+          "row": "11C INJE(R)A ER    26    22.39 31.10 31.07 3201 41.24 11.68 45.04 25.43"
+        },
+        {
+          "actor": 0,
+          "cgp": "15/15/15/15/15/15/6FEU1G4/5TATTlED3/6Q3R4/6I3U4/2INJERA2NO3/10DE3/15/15/15 ANOOSTU/ 111/63 0",
+          "racks": [
+            "ANOOSTU",
+            "AENRTVY"
+          ],
+          "bag_count": 61,
+          "elapsed_ns": 226565300,
+          "budget_ms": 596,
+          "row": "12C TOONS           AU            45       78.37±1.21      34.44±3.34      350"
+        },
+        {
+          "actor": 1,
+          "cgp": "15/15/15/15/15/15/6FEU1G4/5TATTlED3/6Q3R4/6I3U4/2INJERA2NO3/2TOONS3DE3/15/15/15 AENRTVY/ 63/156 0",
+          "racks": [
+            "AEIKORU",
+            "AENRTVY"
+          ],
+          "bag_count": 56,
+          "elapsed_ns": 473149200,
+          "budget_ms": 556,
+          "row": "10F Y(I)N   AERTV 30    16.72 36.64 38.18 1305 31.41 4.14  38.38 15.86"
+        },
+        {
+          "actor": 0,
+          "cgp": "15/15/15/15/15/15/6FEU1G4/5TATTlED3/6Q3R4/5YIN2U4/2INJERA2NO3/2TOONS3DE3/15/15/15 AEIKORU/ 156/93 0",
+          "racks": [
+            "AEIKORU",
+            "AEHIRTV"
+          ],
+          "bag_count": 54,
+          "elapsed_ns": 150256600,
+          "budget_ms": 638,
+          "row": "M9 AUREI           KO            19       79.44±1.99      18.95±5.36      135"
+        },
+        {
+          "actor": 1,
+          "cgp": "15/15/15/15/15/15/6FEU1G4/5TATTlED3/6Q3R1A2/5YIN2U1U2/2INJERA2NOR2/2TOONS3DEE2/12I2/15/15 AEHIRTV/ 93/175 0",
+          "racks": [
+            "AEIKOSU",
+            "AEHIRTV"
+          ],
+          "bag_count": 49,
+          "elapsed_ns": 656643000,
+          "budget_ms": 576,
+          "row": "N10 HIT  AERV  36    19.57 38.44 41.17 3888 27.84 1.85  30.36 6.58"
+        },
+        {
+          "actor": 0,
+          "cgp": "15/15/15/15/15/15/6FEU1G4/5TATTlED3/6Q3R1A2/5YIN2U1UH1/2INJERA2NORI1/2TOONS3DEET1/12I2/15/15 AEIKOSU/ 175/129 0",
+          "racks": [
+            "AEIKOSU",
+            "AADENRV"
+          ],
+          "bag_count": 46,
+          "elapsed_ns": 135596600,
+          "budget_ms": 627,
+          "row": "O11 ASKOI           EU            42       81.85±1.99      38.63±5.66      128"
+        },
+        {
+          "actor": 1,
+          "cgp": "15/15/15/15/15/15/6FEU1G4/5TATTlED3/6Q3R1A2/5YIN2U1UH1/2INJERA2NORIA/2TOONS3DEETS/12I1K/14O/14I AADENRV/ 129/217 0",
+          "racks": [
+            "EGILLOU",
+            "AADENRV"
+          ],
+          "bag_count": 41,
+          "elapsed_ns": 548639300,
+          "budget_ms": 586,
+          "row": "C10 V(IT)A  ADENR 14    11.27 21.02 28.60 2408 35.17 7.56  40.88 18.31"
+        },
+        {
+          "actor": 0,
+          "cgp": "15/15/15/15/15/15/6FEU1G4/5TATTlED3/6Q3R1A2/2V2YIN2U1UH1/2INJERA2NORIA/2TOONS3DEETS/2A9I1K/14O/14I EGILLOU/ 217/143 0",
+          "racks": [
+            "EGILLOU",
+            "ADEFMNR"
+          ],
+          "bag_count": 39,
+          "elapsed_ns": 690099500,
+          "budget_ms": 686,
+          "row": "14A GULL            EIO           18       82.80±0.76      10.43±1.92      1589"
+        },
+        {
+          "actor": 1,
+          "cgp": "15/15/15/15/15/15/6FEU1G4/5TATTlED3/6Q3R1A2/2V2YIN2U1UH1/2INJERA2NORIA/2TOONS3DEETS/2A9I1K/GULL10O/14I ADEFMNR/ 143/235 0",
+          "racks": [
+            "EEIMOOP",
+            "ADEFMNR"
+          ],
+          "bag_count": 35,
+          "elapsed_ns": 672072600,
+          "budget_ms": 607,
+          "row": "A11 FAD(G)E MNR    33    9.84 26.40 32.12 3642 31.94 6.92  28.06 4.45"
+        },
+        {
+          "actor": 0,
+          "cgp": "15/15/15/15/15/15/6FEU1G4/5TATTlED3/6Q3R1A2/2V2YIN2U1UH1/F1INJERA2NORIA/A1TOONS3DEETS/D1A9I1K/GULL10O/E13I EEIMOOP/ 235/176 0",
+          "racks": [
+            "EEIMOOP",
+            "CILMNRZ"
+          ],
+          "bag_count": 31,
+          "elapsed_ns": 714015300,
+          "budget_ms": 707,
+          "row": "6H MOP             EEIO          21       78.65±1.13      10.49±2.36      870"
+        },
+        {
+          "actor": 1,
+          "cgp": "15/15/15/15/15/7MOP5/6FEU1G4/5TATTlED3/6Q3R1A2/2V2YIN2U1UH1/F1INJERA2NORIA/A1TOONS3DEETS/D1A9I1K/GULL10O/E13I CILMNRZ/ 176/256 0",
+          "racks": [
+            "EEGIIOY",
+            "CILMNRZ"
+          ],
+          "bag_count": 28,
+          "elapsed_ns": 537144100,
+          "budget_ms": 544,
+          "row": "J2 CRIM(P)   LNZ    17    8.19 13.65 18.29 525 46.94 20.95 42.50 5.71"
+        },
+        {
+          "actor": 0,
+          "cgp": "15/9C5/9R5/9I5/9M5/7MOP5/6FEU1G4/5TATTlED3/6Q3R1A2/2V2YIN2U1UH1/F1INJERA2NORIA/A1TOONS3DEETS/D1A9I1K/GULL10O/E13I EEGIIOY/ 256/193 0",
+          "racks": [
+            "EEGIIOY",
+            "HILNTWZ"
+          ],
+          "bag_count": 24,
+          "elapsed_ns": 617110600,
+          "budget_ms": 731,
+          "row": "L4 GEOI(D)         EIY           17       82.12±1.07      10.57±2.28      1325"
+        },
+        {
+          "actor": 1,
+          "cgp": "15/9C5/9R5/9I1G3/9M1E3/7MOP1O3/6FEU1GI3/5TATTlED3/6Q3R1A2/2V2YIN2U1UH1/F1INJERA2NORIA/A1TOONS3DEETS/D1A9I1K/GULL10O/E13I HILNTWZ/ 193/273 0",
+          "racks": [
+            "CEEEIRY",
+            "HILNTWZ"
+          ],
+          "bag_count": 20,
+          "elapsed_ns": 538217300,
+          "budget_ms": 565,
+          "row": "2J (C)HINTZ    LW    40    10.75 27.83 35.86 500 46.81 12.80 38.71 8.80"
+        },
+        {
+          "actor": 0,
+          "cgp": "15/9CHINTZ/9R5/9I1G3/9M1E3/7MOP1O3/6FEU1GI3/5TATTlED3/6Q3R1A2/2V2YIN2U1UH1/F1INJERA2NORIA/A1TOONS3DEETS/D1A9I1K/GULL10O/E13I CEEEIRY/ 273/233 0",
+          "racks": [
+            "CEEEIRY",
+            "AELLSWX"
+          ],
+          "bag_count": 15,
+          "elapsed_ns": 787026600,
+          "budget_ms": 776,
+          "row": "E11 (JO)EY          CEEIR         23       75.68±1.45      17.94±2.43      1384"
+        },
+        {
+          "actor": 1,
+          "cgp": "15/9CHINTZ/9R5/9I1G3/9M1E3/7MOP1O3/6FEU1GI3/5TATTlED3/6Q3R1A2/2V2YIN2U1UH1/F1INJERA2NORIA/A1TOONS3DEETS/D1A1E7I1K/GULLY9O/E13I AELLSWX/ 233/296 0",
+          "racks": [
+            "ACEEIRW",
+            "AELLSWX"
+          ],
+          "bag_count": 13,
+          "elapsed_ns": 837791400,
+          "budget_ms": 592,
+          "row": "J8 (l)AX  ELLSW 52    28.00 51.37 56.87 4137 49.19 23.57 51.90 21.68"
+        },
+        {
+          "actor": 0,
+          "cgp": "15/9CHINTZ/9R5/9I1G3/9M1E3/7MOP1O3/6FEU1GI3/5TATTlED3/6Q2AR1A2/2V2YIN1XU1UH1/F1INJERA2NORIA/A1TOONS3DEETS/D1A1E7I1K/GULLY9O/E13I ACEEIRW/ 296/285 0",
+          "racks": [
+            "ACEEIRW",
+            "EELLPSW"
+          ],
+          "bag_count": 11,
+          "elapsed_ns": 276819300,
+          "budget_ms": 678,
+          "row": "O1 C(Z)AR          EEIW          48       69.08±3.84      35.46±5.03      378"
+        },
+        {
+          "actor": 1,
+          "cgp": "14C/9CHINTZ/9R4A/9I1G2R/9M1E3/7MOP1O3/6FEU1GI3/5TATTlED3/6Q2AR1A2/2V2YIN1XU1UH1/F1INJERA2NORIA/A1TOONS3DEETS/D1A1E7I1K/GULLY9O/E13I EELLPSW/ 285/344 0",
+          "racks": [
+            "BBEEIOW",
+            "EELLPSW"
+          ],
+          "bag_count": 8,
+          "elapsed_ns": 478918000,
+          "budget_ms": 584,
+          "row": "1F PLEWS  EL    42    29.89 41.43 44.46 597 46.57 24.62 47.79 33.17"
+        },
+        {
+          "actor": 0,
+          "cgp": "5PLEWS4C/9CHINTZ/9R4A/9I1G2R/9M1E3/7MOP1O3/6FEU1GI3/5TATTlED3/6Q2AR1A2/2V2YIN1XU1UH1/F1INJERA2NORIA/A1TOONS3DEETS/D1A1E7I1K/GULLY9O/E13I BBEEIOW/ 344/327 0",
+          "racks": [
+            "BBEEIOW",
+            "DELNORS"
+          ],
+          "bag_count": 3,
+          "elapsed_ns": 373552100,
+          "budget_ms": 772,
+          "row": "3D WEBBIE(R)       O             18       40.84±4.59      -38.30±3.70     716"
+        },
+        {
+          "actor": 1,
+          "cgp": "5PLEWS4C/9CHINTZ/3WEBBIER4A/9I1G2R/9M1E3/7MOP1O3/6FEU1GI3/5TATTlED3/6Q2AR1A2/2V2YIN1XU1UH1/F1INJERA2NORIA/A1TOONS3DEETS/D1A1E7I1K/GULLY9O/E13I DELNORS/ 327/362 0",
+          "racks": [
+            "AOV?",
+            "DELNORS"
+          ],
+          "bag_count": 0,
+          "elapsed_ns": 723129000,
+          "budget_ms": 641,
+          "row": "15E SOLDER N    36    0.00 10.00  36.35 505   24.00 0.00  0.00 0.00"
+        },
+        {
+          "actor": 0,
+          "cgp": "5PLEWS4C/9CHINTZ/3WEBBIER4A/9I1G2R/9M1E3/7MOP1O3/6FEU1GI3/5TATTlED3/6Q2AR1A2/2V2YIN1XU1UH1/F1INJERA2NORIA/A1TOONS3DEETS/D1A1E7I1K/GULLY9O/E3SOLDER4I AOV?/ 362/363 0",
+          "racks": [
+            "AOV?",
+            "N"
+          ],
+          "bag_count": 0,
+          "elapsed_ns": 15037400,
+          "budget_ms": 894,
+          "row": "4B AVO             ?             22       100.00±0.00     22.00±0.00      128"
+        },
+        {
+          "actor": 1,
+          "cgp": "5PLEWS4C/9CHINTZ/3WEBBIER4A/1AVO5I1G2R/9M1E3/7MOP1O3/6FEU1GI3/5TATTlED3/6Q2AR1A2/2V2YIN1XU1UH1/F1INJERA2NORIA/A1TOONS3DEETS/D1A1E7I1K/GULLY9O/E3SOLDER4I N/ 363/384 0",
+          "racks": [
+            "?",
+            "N"
+          ],
+          "bag_count": 0,
+          "elapsed_ns": 75362600,
+          "budget_ms": 505,
+          "row": "D3 (WO)N    6     0.00 6.00   6.00     500 0.00  0.00  0.00 0.00"
+        }
+      ],
+      "score": [
+        384,
+        369
+      ],
+      "expired_actor": null,
+      "wall_ns": 12620738700
+    },
+    {
+      "seats": [
+        1,
+        0
+      ],
+      "turns": [
+        {
+          "actor": 1,
+          "cgp": "15/15/15/15/15/15/15/15/15/15/15/15/15/15/15 ADETTT?/ 0/0 0",
+          "racks": [
+            "ADETTT?",
+            "EEEFINU"
+          ],
+          "bag_count": 86,
+          "elapsed_ns": 544288800,
+          "budget_ms": 535,
+          "row": "8F TATTlED    68    68.65 69.71 67.30 3024 38.49 21.30 36.32 15.28"
+        },
+        {
+          "actor": 0,
+          "cgp": "15/15/15/15/15/15/15/5TATTlED3/15/15/15/15/15/15/15 EEEFINU/ 0/68 0",
+          "racks": [
+            "DGNQRTU",
+            "EEEFINU"
+          ],
+          "bag_count": 79,
+          "elapsed_ns": 296757000,
+          "budget_ms": 576,
+          "row": "7G FEU             EEIN          25       24.79±0.85      25.58±2.51      884"
+        },
+        {
+          "actor": 1,
+          "cgp": "15/15/15/15/15/15/6FEU6/5TATTlED3/15/15/15/15/15/15/15 DGNQRTU/ 68/25 0",
+          "racks": [
+            "DGNQRTU",
+            "AEEINOR"
+          ],
+          "bag_count": 76,
+          "elapsed_ns": 552437600,
+          "budget_ms": 545,
+          "row": "K7 G(E)RUND  QT    16    64.59 14.09 9.85  2124 33.81 13.56 35.74 2.26"
+        },
+        {
+          "actor": 0,
+          "cgp": "15/15/15/15/15/15/6FEU1G4/5TATTlED3/10R4/10U4/10N4/10D4/15/15/15 AEEINOR/ 25/84 0",
+          "racks": [
+            "AINOQRT",
+            "AEEINOR"
+          ],
+          "bag_count": 71,
+          "elapsed_ns": 608914500,
+          "budget_ms": 606,
+          "row": "9G NAE             EIOR          19       24.43±1.22      20.56±3.34      456"
+        },
+        {
+          "actor": 1,
+          "cgp": "15/15/15/15/15/15/6FEU1G4/5TATTlED3/6NAE1R4/10U4/10N4/10D4/15/15/15 AINOQRT/ 84/44 0",
+          "racks": [
+            "AINOQRT",
+            "EEIJORU"
+          ],
+          "bag_count": 68,
+          "elapsed_ns": 247524000,
+          "budget_ms": 556,
+          "row": "12H QIN(D)AR OT    52    78.82 52.51 51.54 506 32.76 4.35  38.24 13.04"
+        },
+        {
+          "actor": 0,
+          "cgp": "15/15/15/15/15/15/6FEU1G4/5TATTlED3/6NAE1R4/10U4/10N4/7QINDAR2/15/15/15 EEIJORU/ 44/136 0",
+          "racks": [
+            "NOOSTTV",
+            "EEIJORU"
+          ],
+          "bag_count": 63,
+          "elapsed_ns": 160341300,
+          "budget_ms": 620,
+          "row": "10F JO              EEIRU         32       14.77±1.32      28.53±4.79      160"
+        },
+        {
+          "actor": 1,
+          "cgp": "15/15/15/15/15/15/6FEU1G4/5TATTlED3/6NAE1R4/5JO3U4/10N4/7QINDAR2/15/15/15 NOOSTTV/ 136/76 0",
+          "racks": [
+            "NOOSTTV",
+            "AEEIRUY"
+          ],
+          "bag_count": 61,
+          "elapsed_ns": 662388300,
+          "budget_ms": 590,
+          "row": "11D TOON  STV  25    78.02 27.08 25.25 3480 41.80 11.49 42.68 10.06"
+        },
+        {
+          "actor": 0,
+          "cgp": "15/15/15/15/15/15/6FEU1G4/5TATTlED3/6NAE1R4/5JO3U4/3TOON3N4/7QINDAR2/15/15/15 AEEIRUY/ 76/161 0",
+          "racks": [
+            "EKORSTV",
+            "AEEIRUY"
+          ],
+          "bag_count": 57,
+          "elapsed_ns": 217978600,
+          "budget_ms": 609,
+          "row": "H12 (Q)UEY          AEIR          48       21.83±1.45      45.95±3.65      450"
+        },
+        {
+          "actor": 1,
+          "cgp": "15/15/15/15/15/15/6FEU1G4/5TATTlED3/6NAE1R4/5JO3U4/3TOON3N4/7QINDAR2/7U7/7E7/7Y7 EKORSTV/ 161/124 0",
+          "racks": [
+            "EKORSTV",
+            "AEHIIIR"
+          ],
+          "bag_count": 54,
+          "elapsed_ns": 604724200,
+          "budget_ms": 599,
+          "row": "12B TROKE  SV    38    76.83 43.41 39.80 2160 44.48 22.92 44.64 9.17"
+        },
+        {
+          "actor": 0,
+          "cgp": "15/15/15/15/15/15/6FEU1G4/5TATTlED3/6NAE1R4/5JO3U4/3TOON3N4/1TROKE1QINDAR2/7U7/7E7/7Y7 AEHIIIR/ 124/199 0",
+          "racks": [
+            "AEISSUV",
+            "AEHIIIR"
+          ],
+          "bag_count": 49,
+          "elapsed_ns": 166169700,
+          "budget_ms": 653,
+          "row": "M9 HAI(R)IER       I             28       16.19±2.64      23.50±7.43      128"
+        },
+        {
+          "actor": 1,
+          "cgp": "15/15/15/15/15/15/6FEU1G4/5TATTlED3/6NAE1R1H2/5JO3U1A2/3TOON3N1I2/1TROKE1QINDAR2/7U4I2/7E4E2/7Y4R2 AEISSUV/ 199/152 0",
+          "racks": [
+            "AEISSUV",
+            "ADGILLN"
+          ],
+          "bag_count": 43,
+          "elapsed_ns": 381186000,
+          "budget_ms": 615,
+          "row": "A9 SUASIVE       94    95.63 95.39 94.00 504 38.48 4.76  41.89 7.94"
+        },
+        {
+          "actor": 0,
+          "cgp": "15/15/15/15/15/15/6FEU1G4/5TATTlED3/S5NAE1R1H2/U4JO3U1A2/A2TOON3N1I2/STROKE1QINDAR2/I6U4I2/V6E4E2/E6Y4R2 ADGILLN/ 152/293 0",
+          "racks": [
+            "EFIMMOP",
+            "ADGILLN"
+          ],
+          "bag_count": 36,
+          "elapsed_ns": 172797100,
+          "budget_ms": 801,
+          "row": "15D DALL(Y)ING                    65       7.51±1.73       67.43±6.41      133"
+        },
+        {
+          "actor": 1,
+          "cgp": "15/15/15/15/15/15/6FEU1G4/5TATTlED3/S5NAE1R1H2/U4JO3U1A2/A2TOON3N1I2/STROKE1QINDAR2/I6U4I2/V6E4E2/E2DALLYING1R2 EFIMMOP/ 293/217 0",
+          "racks": [
+            "EFIMMOP",
+            "CIILOYZ"
+          ],
+          "bag_count": 29,
+          "elapsed_ns": 630183100,
+          "budget_ms": 656,
+          "row": "B8 FOP    EIMM  26    90.22 26.39 25.89 1596 45.55 16.92 45.38 5.26"
+        },
+        {
+          "actor": 0,
+          "cgp": "15/15/15/15/15/15/6FEU1G4/1F3TATTlED3/SO4NAE1R1H2/UP3JO3U1A2/A2TOON3N1I2/STROKE1QINDAR2/I6U4I2/V6E4E2/E2DALLYING1R2 CIILOYZ/ 217/319 0",
+          "racks": [
+            "EGIIMMT",
+            "CIILOYZ"
+          ],
+          "bag_count": 26,
+          "elapsed_ns": 905725400,
+          "budget_ms": 897,
+          "row": "N7 CLOY            IIZ           35       5.80±0.30       26.91±1.40      2660"
+        },
+        {
+          "actor": 1,
+          "cgp": "15/15/15/15/15/15/6FEU1G2C1/1F3TATTlED1L1/SO4NAE1R1HO1/UP3JO3U1AY1/A2TOON3N1I2/STROKE1QINDAR2/I6U4I2/V6E4E2/E2DALLYING1R2 EGIIMMT/ 319/252 0",
+          "racks": [
+            "EGIIMMT",
+            "EHIIRWZ"
+          ],
+          "bag_count": 22,
+          "elapsed_ns": 828989000,
+          "budget_ms": 683,
+          "row": "C3 GIMMIE  T    29    90.39 26.69 29.20 6900 42.37 10.80 40.11 11.38"
+        },
+        {
+          "actor": 0,
+          "cgp": "15/15/2G12/2I12/2M12/2M12/2I3FEU1G2C1/1FE2TATTlED1L1/SO4NAE1R1HO1/UP3JO3U1AY1/A2TOON3N1I2/STROKE1QINDAR2/I6U4I2/V6E4E2/E2DALLYING1R2 EHIIRWZ/ 252/348 0",
+          "racks": [
+            "CEELSTX",
+            "EHIIRWZ"
+          ],
+          "bag_count": 16,
+          "elapsed_ns": 935126000,
+          "budget_ms": 933,
+          "row": "4A WH(I)Z          EIIR          46       6.04±0.39       34.13±1.57      1920"
+        },
+        {
+          "actor": 1,
+          "cgp": "15/15/2G12/WHIZ11/2M12/2M12/2I3FEU1G2C1/1FE2TATTlED1L1/SO4NAE1R1HO1/UP3JO3U1AY1/A2TOON3N1I2/STROKE1QINDAR2/I6U4I2/V6E4E2/E2DALLYING1R2 CEELSTX/ 348/298 0",
+          "racks": [
+            "CEELSTX",
+            "AAEIIRW"
+          ],
+          "bag_count": 13,
+          "elapsed_ns": 257739300,
+          "budget_ms": 693,
+          "row": "O10 EXCELS T      60    96.38 60.05 60.20 501 30.22 5.99  32.11 11.98"
+        },
+        {
+          "actor": 0,
+          "cgp": "15/15/2G12/WHIZ11/2M12/2M12/2I3FEU1G2C1/1FE2TATTlED1L1/SO4NAE1R1HO1/UP3JO3U1AYE/A2TOON3N1I1X/STROKE1QINDAR1C/I6U4I1E/V6E4E1L/E2DALLYING1R1S AAEIIRW/ 298/408 0",
+          "racks": [
+            "BBEOPRT",
+            "AAEIIRW"
+          ],
+          "bag_count": 7,
+          "elapsed_ns": 982463100,
+          "budget_ms": 980,
+          "row": "5C (M)ARIA         EIW           25       2.43±0.95       16.90±2.51      1468"
+        },
+        {
+          "actor": 1,
+          "cgp": "15/15/2G12/WHIZ11/2MARIA8/2M12/2I3FEU1G2C1/1FE2TATTlED1L1/SO4NAE1R1HO1/UP3JO3U1AYE/A2TOON3N1I1X/STROKE1QINDAR1C/I6U4I1E/V6E4E1L/E2DALLYING1R1S BBEOPRT/ 408/323 0",
+          "racks": [
+            "BBEOPRT",
+            "DEINOSW"
+          ],
+          "bag_count": 3,
+          "elapsed_ns": 847272100,
+          "budget_ms": 793,
+          "row": "F4 B(I)B     EOPRT 13    99.72 -2.86  25.17 1750 29.39 3.43  34.39 11.66"
+        },
+        {
+          "actor": 0,
+          "cgp": "15/15/2G12/WHIZ1B9/2MARIA8/2M2B9/2I3FEU1G2C1/1FE2TATTlED1L1/SO4NAE1R1HO1/UP3JO3U1AYE/A2TOON3N1I1X/STROKE1QINDAR1C/I6U4I1E/V6E4E1L/E2DALLYING1R1S DEINOSW/ 323/421 0",
+          "racks": [
+            "AEOPRT?",
+            "DEINOSW"
+          ],
+          "bag_count": 1,
+          "elapsed_ns": 836621800,
+          "budget_ms": 832,
+          "row": "8B (FE)W           DEINOS        13       0.00±0.00       -7.41±3.35      1740"
+        },
+        {
+          "actor": 1,
+          "cgp": "15/15/2G12/WHIZ1B9/2MARIA8/2M2B9/2I3FEU1G2C1/1FEW1TATTlED1L1/SO4NAE1R1HO1/UP3JO3U1AYE/A2TOON3N1I1X/STROKE1QINDAR1C/I6U4I1E/V6E4E1L/E2DALLYING1R1S AEOPRT?/ 421/336 0",
+          "racks": [
+            "AEOPRT?",
+            "DEINOSV"
+          ],
+          "bag_count": 0,
+          "elapsed_ns": 278729200,
+          "budget_ms": 833,
+          "row": "L1 TEtRAPO(D)       75    100.00 97.00 75.00 500 0.00  0.00  0.00  0.00"
+        }
+      ],
+      "score": [
+        507,
+        325
+      ],
+      "expired_actor": null,
+      "wall_ns": 11118765800
+    }
+  ]
+}

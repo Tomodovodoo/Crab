@@ -1,0 +1,235 @@
+# The `crab` command line
+
+```
+crab [MODE] [OPTIONS]
+crab --version | version
+crab --help | -h | help
+```
+
+One executable holds every mode. It is the `crab-arena` binary. Called
+`crab`, or given a mode as its first argument, it runs the modes below; any
+other first argument runs Crab's research commands, which are not part of
+this interface. An unknown first argument such as `crab no-such-mode` is
+therefore not a usage error of this interface: the research commands answer
+it with their own usage on stderr (`Error: ...`) and exit status 1.
+
+## Modes
+
+| Mode | Protocol | Reference |
+| --- | --- | --- |
+| `siu` | SIU 0.3 on stdin and stdout | [siu.md](siu.md) |
+| `json` | NDJSON protocol version 1 | [ndjson.md](ndjson.md) |
+| `repl` | The interactive shell, for people. Its output is not a stable interface | [`crab repl` in the CLI guide](../cli.md#crab-repl) |
+| `analyze` | One analysis, then exit | below |
+| `bot` | Crab's match-runner line protocol (`MODE MS BAG CGP`), for `crab_arena`'s own runners. Its output is not a stable interface, but a history past the end of the game is refused with `game-over` and never played | `crab_arena/src/cli/bot.rs` |
+
+With no mode, or with `repl`, `crab` opens the REPL when stdin is a
+terminal. Otherwise (`crab repl` included) it reads the first line and
+decides: a line starting `{` selects `json`, an SIU
+command (`siu`, `isready`, `setoption`, `position`, `go`, `siunewgame`,
+`quit`) selects `siu`, and `MODE MS BAG CGP` selects `bot`. Anything else
+selects the REPL. A host should name the mode. Macondo starts its engine with
+no arguments, which is why sniffing exists.
+
+## Options
+
+They apply to every mode, and may come in any order after the mode.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--data DIR[;DIR...]` | | Word list folders, searched first ([Word lists](#word-lists)) |
+| `--lexicon LEX` | `NWL23` | The lexicon for positions that do not name one |
+| `--threads N` | half the logical processors, at most 32 | 1–256 |
+| `--rack-model MODEL` | `bayesian` (temperature 3) | [Rack models](#rack-models) |
+| `--engine v2\|hybrid` | `v2` | The player: `crab-deep-v2` (CPU), or `crab-deep-hybrid` (a CUDA build and its weights). The full names are accepted too |
+| `--weights FILE` | | The hybrid's weights from this file instead of the store ([Weights](#weights)), as `CRAB_SPATIAL_LEAF_MODEL` names them. A file that is not there or not readable exits 4 at startup, in every mode and with either engine |
+
+`crab analyze` also takes:
+
+| Option | Meaning |
+| --- | --- |
+| `--cgp CGP` | The position |
+| `--gcg FILE` and `--turn N` | A game, and the turn to analyse ([formats.md](formats.md#gcg)) |
+| `--movetime MS` | Search time (default 10000 when neither this nor `--worlds` is given) |
+| `--worlds N` | Stop once the leader has N worlds at the current level |
+| `--multipv N` | Lines to analyse closely (default 5) |
+| `--show N` | Lines to print (default `--multipv`) |
+| `--moves M,M,...` | Analyse only these moves, in SIU or GCG notation |
+| `--width N` | Candidates taken from the static ranking (default 64; at an empty bag every legal move) |
+| `--seed N` | World seed (default 1) |
+| `--interval MS` | Report interval (default 1000) |
+| `--max-level N` | Highest analysis level |
+| `--json` | Write NDJSON `info` and `bestmove` messages ([ndjson.md](ndjson.md)) instead of a table |
+| `--opp-kept TILES`, `--opp-drawn TILES`, `--opp-known TILES` | Pin tiles of the opponent's rack ([Opponent tiles](#opponent-tiles)). A bad tile string exits 2 before any data loads; pins that do not fit the position exit 1 with `bad-position opponent-pins: …` |
+
+An option crab does not know, a missing value, or an invalid value ends crab
+with exit status 2 before it reads any input.
+
+## Exit codes
+
+| Status | Meaning |
+| --- | --- |
+| 0 | Success. `quit` and the end of input both end a session with 0 |
+| 1 | A runtime error outside a protocol session |
+| 2 | Usage: an unknown option of a mode, a missing or invalid option value |
+| 3 | Word lists not found, unreadable or invalid, at startup of `analyze` (for the lexicon the position names, or `--lexicon` when it names none) or `bot` (`--lexicon`, before its first row) |
+| 4 | A weights file named explicitly (`CRAB_SPATIAL_LEAF_MODEL`) is missing. Crab's research match commands also exit 4 when the hybrid's weights are unavailable, unless given `--allow-cpu-fallback` |
+
+On any status other than 0, crab writes `crab: error: <code> <detail>` to
+stderr. The code is the one the protocols use (`data-not-found`,
+`weights-unavailable`, ...); for data-not-found, the folders searched follow
+on later lines. Inside an SIU or NDJSON session, errors are protocol
+messages and never end the process. `crab siu` and `crab json` load word
+lists lazily, at the first position or setting that names a lexicon, so a
+missing lexicon is a protocol error there (`info string error
+data-not-found`, or an NDJSON `error`), not exit status 3. The REPL also
+loads lazily and reports a missing lexicon as a message, exiting 0. Options
+are checked before anything is loaded, so a usage error is always status 2.
+
+## Environment
+
+| Variable | Meaning |
+| --- | --- |
+| `CRAB_DATA` | Word list folders, `;`-separated, searched after `--data` |
+| `CRAB_KWG`, `CRAB_KLV` | A `.kwg` and `.klv2` named directly, used as a pair when both file stems are the lexicon asked for ([Word lists](#word-lists)) |
+| `CRAB_WEIGHTS_DIR` | Where the hybrid's verified weights are looked for and saved to, in place of the user cache ([Weights](#weights)) |
+| `CRAB_WEIGHTS_URL` | Download base URL for the weights (default: the release named in `crab_arena/weights.json`) |
+| `CRAB_OFFLINE` | Any value except empty or `0`: never download weights |
+| `CRAB_SPATIAL_LEAF_MODEL` | A checkpoint file for the hybrid, used instead of the verified release weights. Provenance names it by its SHA-256 prefix (`model=<sha8>`) |
+| `APPDATA`, `LOCALAPPDATA`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `HOME`, `USERPROFILE` | Where the config file, caches and Macondo/MAGPIE data are looked for, as each system keeps them |
+
+Other `CRAB_*` variables in the source belong to research commands and tests.
+They do not affect the modes on this page.
+
+## Word lists
+
+Crab ships no word lists. For lexicon `LEX` it needs `LEX.kwg` and
+`LEX.klv2`, and takes the first folder holding both, in this order:
+
+1. `--data`. SIU's `DataPath` replaces it for the session, and setting it
+   drops the loaded data and the position;
+2. `$CRAB_KWG` with `$CRAB_KLV`, when both files' stems are the lexicon
+   (`NWL23.kwg` and `NWL23.klv2` for `NWL23`); otherwise both are ignored;
+3. `$CRAB_DATA`;
+4. `data = "DIR"` in the config file: `%APPDATA%\crab\config.toml` on
+   Windows, `~/Library/Application Support/crab/config.toml` on macOS,
+   `$XDG_CONFIG_HOME/crab/config.toml` (or `~/.config/...`) on Linux;
+5. `data/` beside the executable, then `./data`;
+6. Macondo 1.0's `data-path` from its `config.yaml`, then Macondo's default
+   data folder (`%LOCALAPPDATA%\Macondo\data`,
+   `~/Library/Application Support/Macondo/data`, `~/.local/share/macondo/data`);
+7. MAGPIE's data folder: `%LOCALAPPDATA%\MAGPIE\data` on Windows,
+   `~/.magpie/data` elsewhere;
+8. for each `magpie` or `macondo` executable on `PATH`, `data/` beside it,
+   then `data/` in its parent folder.
+
+Within a folder: `lexica/gaddag/LEX.kwg` or `lexica/LEX.kwg`, and
+`lexica/LEX.klv2`, `lexica/gaddag/LEX.klv2` or `strategy/LEX/leaves.klv2`.
+
+## Rack models
+
+How sampled worlds deal the opponent's unknown tiles. Every mode runs
+`bayesian` unless told otherwise; `uniform` stays available.
+
+| Model | Meaning |
+| --- | --- |
+| `uniform` | Uniformly from the unseen tiles |
+| `bayesian[:T]` | The default. RackNet's proposal of what the opponent kept after their last move, reweighed while the search runs by how likely that move was from each rack (a softmax over their candidate moves at temperature T, 3 by default). The proposal is RackNet V2 where its weights match the word lists (manifest key `racknet`), else V1. Both need the NWL23 files that Macondo or MAGPIE install. With other files the reweighing starts from uniform draws of the unseen tiles. A fallback is reported once on stderr. T is a plain positive decimal (`3`, `0.5`, `.5`) |
+| `racknet` | The learned rack model, with uniform deals mixed in 5% of the time. RackNet V2 is a download, V1 is built in, and both need the NWL23 files that Macondo or MAGPIE install. With other files every deal is uniform |
+
+Known opponent tiles (a CGP's opponent rack field, and the pins below) are
+dealt in every world, whatever the model.
+
+Any other spelling (`1e2`, `+3`, `3.`, `bayesian:`) is refused: `--rack-model`
+exits 2, SIU's `X-Crab-RackModel` and NDJSON's `rack_model` get `bad-option`,
+and the setting stays as it was.
+
+## Opponent tiles
+
+Three pins say what is known of the opponent's rack, with one meaning on
+every interface. The opponent kept k tiles through their last move and drew
+d after it: after parting with p tiles (a play or an exchange; 0 for a pass)
+they drew d = min(p, max(0, r + p − 7)), r their rack size now, and kept
+k = r − d. A pass draws nothing, and a refill that empties the bag (six
+tiles played from a bag of three) leaves one kept and three drawn.
+
+| Pin | The tiles are | CLI (`analyze`) | REPL | NDJSON `position` | SIU |
+| --- | --- | --- | --- | --- | --- |
+| kept | among the k kept | `--opp-kept TILES` | `opp kept TILES` | `"opp_rack":{"kept":"..."}` | `setoption name X-Crab-Opp-Kept value TILES` |
+| drawn | among the d drawn | `--opp-drawn TILES` | `opp drawn TILES` | `"opp_rack":{"drawn":"..."}` | `setoption name X-Crab-Opp-Drawn value TILES` |
+| known | on the rack, kept or drawn | `--opp-known TILES` | `opp known TILES` | `"opp_rack":{"known":"..."}` | `setoption name X-Crab-Opp-Known value TILES` |
+
+- **Tiles.** Each pin is up to seven physical tiles, `A`–`Z` in any case
+  and `?`, `.` or `_` for a blank. Pins are echoed and shown canonically:
+  upper case, in alphabetical order, blanks as `?` last (`za_` is `AZ?`).
+  A CGP's opponent rack field counts as known tiles besides the known pin.
+- **Lifetime.** Pins belong to one position: any new position (SIU and
+  NDJSON `position`, the REPL's `cgp`, `load`, `goto`, `next` and `prev`)
+  starts with none. The REPL's `commit` plays a move on and moves the
+  pinned tiles into the new mover's known rack. SIU's `position … moves`
+  starts from the CGP it is given, so the position it reaches has no pins
+  until they are set again. The REPL's
+  `opp kept|drawn|known` with no tiles unpins that one, `opp clear` unpins
+  all, and `opp` shows them; SIU unpins with an empty value or `<empty>`.
+- **Searches.** Every rack model deals the pins exactly: `uniform` as it
+  deals a CGP's known tiles, `racknet` and `bayesian` from their posterior
+  given the pins, with their 5% uniform share dealing the pinned tiles plus
+  a uniform draw of the rest. A position with known opponent tiles and
+  tiles in the bag is analysed and played by the classical analyser
+  (`x-crab-player=anytime-analysis`). With the bag empty the pins are
+  checked but change nothing, since the opponent holds every unseen tile.
+- **No last move.** Without one (a bare CGP), kept and drawn are bounded
+  only by the rack size and count as known.
+- **Display.** One string on every interface: SIU's `info string
+  x-crab-opp-rack <display>`, NDJSON's `opp_rack_summary`, the REPL's
+  `Opp rack: <display>`. SIU writes it, after `info string
+  x-crab-known-opponent-tiles conditioned: …`, on `go sim` and `go auto`
+  while the bag holds tiles. `go gen` writes neither line, `go infer`
+  refuses the position (`cannot-infer opponent-tiles-known`) before any,
+  and `go endgame` runs only with the bag empty, where nothing is shown.
+  The display reads:
+  - `5 kept [Q + 4?], 2 drawn [Z + 1?]`, then `, known [E]` when tiles are
+    known either way. A side with nothing pinned shows `[n?]`, one with
+    every tile pinned just the tiles;
+  - `7 tiles [Z + 6?] (no last move: kept and drawn tiles count as known)`;
+  - nothing when nothing is known or the bag is empty (the REPL says
+    `Opp rack: nothing pinned`).
+- **Refusals.** Pins that do not fit are refused with `bad-position
+  opponent-pins: <why>` and change nothing; changing the mover's rack so
+  that a pinned tile is no longer unseen is refused the same way:
+  - `the pinned tiles JKQXZZ? are not all unseen (unseen: <tiles>)`;
+  - `6 kept tiles pinned (AAAAAA), but the opponent kept at most 5 through their last move`;
+  - `3 drawn tiles pinned (AAA), but the opponent drew at most 2 after their last move`,
+    and after a pass `1 drawn tiles pinned (A), but the opponent drew at most 0 after their last move`;
+  - `8 tiles pinned (AAAAABBC), but the opponent holds 7`.
+  A pin of more than seven tiles is `bad-position rack-too-big: <n> tiles in
+  <TILES>`, and a bad letter a `bad-position` from the rack reader (on the
+  command line, both exit 2). SIU refuses a pin before any position with
+  `no-position`.
+
+## Weights
+
+The default rack model downloads RackNet V2 (`crab-racknet-v2.bin`) on first
+use, and `crab-deep-hybrid` downloads CrabNet (`crab-net-v1.bin`). Both are
+listed in `crab_arena/weights.json` with their size and SHA-256. Without
+RackNet V2, Crab uses the built-in V1. The rest of this section is about
+CrabNet; RackNet V2 is looked for in the same places.
+Crab looks for it in `weights/` beside the executable and in one store:
+`CRAB_WEIGHTS_DIR` when it is set (searched first), otherwise the user cache
+(`%LOCALAPPDATA%\crab\weights`, `~/Library/Caches/crab/weights`,
+`$XDG_CACHE_HOME/crab/weights`). If neither has it, crab downloads it over
+HTTPS on first use into that store and checks its hash. Provenance names a
+checkpoint by the first eight hex digits of its SHA-256 (`model=<sha8>`). With
+`CRAB_OFFLINE` set it does not download. When the weights cannot be had
+(not found offline, a failed download, a bad checksum) or no CUDA device is
+present, the modes on this page play `crab-deep-v2` on the CPU instead. For
+missing weights they print `crab: crab-deep-hybrid's weights are not
+available (<why>); playing crab-deep-v2 on the CPU instead` once on stderr.
+The exit status stays 0. In SIU a game turn's provenance carries
+`x-crab-player=crab-deep-v2 x-crab-fallback=weights-unavailable` or
+`x-crab-fallback=no-cuda`. A GPU that fails during a session leaves the rest of
+it to `crab-deep-v2` too, tagged `x-crab-fallback=gpu-failed`
+([../cli.md](../cli.md#fallback-behaviour)). An analysis is crab-deep-v2's classical analyser
+and reports `x-crab-player=anytime-analysis` without a fallback tag, except
+an analysis that started while the player was still building, which carries
+the tag at its end ([siu.md](siu.md#output)).

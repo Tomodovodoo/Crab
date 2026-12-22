@@ -1,0 +1,768 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Tomodovodoo/Crab/docs/api/schema/ndjson-v1/output.schema.json",
+  "title": "Crab NDJSON v1 output",
+  "description": "One line written by `crab json`. Clients must ignore unknown fields and unknown types; this schema lists every type of v1. See docs/api/ndjson.md.",
+  "type": "object",
+  "required": [
+    "type",
+    "protocol_version"
+  ],
+  "properties": {
+    "type": {
+      "enum": [
+        "hello",
+        "readyok",
+        "settings",
+        "position",
+        "gen",
+        "info",
+        "bestmove",
+        "turn",
+        "error"
+      ]
+    },
+    "protocol_version": {
+      "const": 1
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "hello"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/hello"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "readyok"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/readyok"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "settings"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/settings"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "position"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/position"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "gen"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/gen"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "info"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/info"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "bestmove"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/bestmove"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "turn"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/turn"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "error"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/error"
+      }
+    }
+  ],
+  "$defs": {
+    "id": {
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "move": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^\\S+$"
+    },
+    "line": {
+      "type": "object",
+      "properties": {
+        "rank": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "move": {
+          "$ref": "#/$defs/move"
+        },
+        "gcg": {
+          "type": "string",
+          "minLength": 1
+        },
+        "score": {
+          "type": "integer"
+        },
+        "leave": {
+          "type": "string",
+          "pattern": "^[A-Z?]*$"
+        },
+        "static_equity": {
+          "type": "number"
+        },
+        "win": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "win_se": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "null only on valued crab-deep-hybrid lines at bag 8+"
+        },
+        "gap_se": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "null only on valued crab-deep-hybrid lines at bag 8+"
+        },
+        "spread_gain": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "null only on valued crab-deep-hybrid lines at bag 8+"
+        },
+        "final_spread": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "null only on valued crab-deep-hybrid lines at bag 8+"
+        },
+        "spread_se": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "null only on valued crab-deep-hybrid lines at bag 8+"
+        },
+        "iterations": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "endgames": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "proved": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "exact": {
+          "type": "boolean"
+        },
+        "pv": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/move"
+          }
+        },
+        "valued": {
+          "type": "boolean",
+          "description": "false: no world or solve has valued the move yet; win and spread_gain are placeholders"
+        },
+        "depth": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "endgame: plies of the deepest finished search"
+        },
+        "plies": {
+          "type": "array",
+          "description": "sampled bag: what the rollouts did at each ply after the move, from ply 1 (the opponent's reply) to the last ply any rollout reached (at most 8); empty at an empty bag and from the hybrid",
+          "items": {
+            "type": "object",
+            "properties": {
+              "ply": {"type": "integer", "minimum": 1},
+              "iters": {"type": "integer", "minimum": 1, "description": "rollouts that reached this ply"},
+              "score": {"type": "number", "description": "mean score of the move made at this ply"},
+              "sd": {"type": "number", "minimum": 0, "description": "its sample standard deviation"},
+              "bingo": {"type": "number", "minimum": 0, "maximum": 100, "description": "share of bingos, in %"}
+            },
+            "required": ["ply", "iters", "score", "sd", "bingo"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "rank",
+        "move",
+        "gcg",
+        "score",
+        "leave",
+        "static_equity",
+        "win",
+        "win_se",
+        "gap_se",
+        "spread_gain",
+        "final_spread",
+        "spread_se",
+        "iterations",
+        "endgames",
+        "proved",
+        "exact",
+        "pv",
+        "valued",
+        "depth",
+        "plies"
+      ],
+      "additionalProperties": true
+    },
+    "hello": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "hello"
+        },
+        "protocol_version": {
+          "const": 1
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "engine": {
+          "const": "crab"
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "champion": {
+          "type": "string"
+        },
+        "lexicon": {
+          "type": "string"
+        },
+        "engines": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "commands": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "type",
+        "protocol_version",
+        "engine",
+        "version",
+        "champion",
+        "lexicon",
+        "engines",
+        "commands"
+      ],
+      "additionalProperties": true
+    },
+    "readyok": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "readyok"
+        },
+        "protocol_version": {
+          "const": 1
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        }
+      },
+      "required": [
+        "type",
+        "protocol_version"
+      ],
+      "additionalProperties": true
+    },
+    "settings": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "settings"
+        },
+        "protocol_version": {
+          "const": 1
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "threads": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        },
+        "rack_model": {
+          "type": "string"
+        },
+        "engine": {
+          "type": "string"
+        },
+        "lexicon": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "protocol_version",
+        "threads",
+        "rack_model",
+        "engine",
+        "lexicon"
+      ],
+      "additionalProperties": true
+    },
+    "position": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "position"
+        },
+        "protocol_version": {
+          "const": 1
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "cgp": {
+          "type": "string",
+          "minLength": 1
+        },
+        "lexicon": {
+          "type": "string"
+        },
+        "bag": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "rack": {
+          "type": "string",
+          "pattern": "^[A-Z?]*$"
+        },
+        "scores": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "turns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "turn": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "ignored": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "CGP operations dropped, e.g. lm"
+        },
+        "opp_rack": {
+          "type": "object",
+          "description": "The pins as set on this position, present only when some are (a CGP's opponent tiles not included)",
+          "properties": {
+            "kept": {"type": "string", "pattern": "^[A-Z?]*$"},
+            "drawn": {"type": "string", "pattern": "^[A-Z?]*$"},
+            "known": {"type": "string", "pattern": "^[A-Z?]*$"}
+          },
+          "required": ["kept", "drawn", "known"],
+          "additionalProperties": false
+        },
+        "opp_rack_summary": {
+          "type": "string",
+          "description": "What is known of the opponent's rack, as every interface writes it (cli.md, Opponent tiles); present only when something is known and the bag holds tiles"
+        }
+      },
+      "required": [
+        "type",
+        "protocol_version",
+        "cgp",
+        "lexicon",
+        "bag",
+        "rack",
+        "scores"
+      ],
+      "additionalProperties": true
+    },
+    "gen": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "gen"
+        },
+        "protocol_version": {
+          "const": 1
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "moves": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "move": {
+                "$ref": "#/$defs/move"
+              },
+              "gcg": {
+                "type": "string"
+              },
+              "score": {
+                "type": "integer"
+              },
+              "static_equity": {
+                "type": "number"
+              },
+              "leave": {
+                "type": "string",
+                "pattern": "^[A-Z?]*$"
+              }
+            },
+            "required": [
+              "move",
+              "gcg",
+              "score",
+              "static_equity",
+              "leave"
+            ],
+            "additionalProperties": true
+          }
+        }
+      },
+      "required": [
+        "type",
+        "protocol_version",
+        "moves"
+      ],
+      "additionalProperties": true
+    },
+    "info": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "info"
+        },
+        "protocol_version": {
+          "const": 1
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "phase": {
+          "type": "string",
+          "description": "sim, peg-mc or endgame; new values may be added"
+        },
+        "level": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "plies": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "node_cap": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "elapsed_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "work": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "nodes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "done": {
+          "type": "boolean"
+        },
+        "best": {
+          "$ref": "#/$defs/move"
+        },
+        "lines": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/line"
+          },
+          "minItems": 1
+        },
+        "stop": {
+          "type": "null"
+        },
+        "complete_field": {
+          "type": "boolean"
+        },
+        "best_proved": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "protocol_version",
+        "phase",
+        "level",
+        "plies",
+        "node_cap",
+        "elapsed_ms",
+        "work",
+        "nodes",
+        "done",
+        "stop",
+        "best",
+        "lines",
+        "complete_field",
+        "best_proved"
+      ],
+      "additionalProperties": true
+    },
+    "bestmove": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "bestmove"
+        },
+        "protocol_version": {
+          "const": 1
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "phase": {
+          "type": "string",
+          "description": "sim, peg-mc or endgame; new values may be added"
+        },
+        "level": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "plies": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "node_cap": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "elapsed_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "work": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "nodes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "done": {
+          "type": "boolean"
+        },
+        "best": {
+          "$ref": "#/$defs/move"
+        },
+        "lines": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/line"
+          },
+          "minItems": 1
+        },
+        "stop": {
+          "type": "string",
+          "description": "movetime, iterations, threshold, stop, exact, depth or error; new values may be added"
+        },
+        "complete_field": {
+          "type": "boolean"
+        },
+        "best_proved": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "protocol_version",
+        "phase",
+        "level",
+        "plies",
+        "node_cap",
+        "elapsed_ms",
+        "work",
+        "nodes",
+        "done",
+        "stop",
+        "best",
+        "lines",
+        "complete_field",
+        "best_proved"
+      ],
+      "additionalProperties": true
+    },
+    "turn": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "turn"
+        },
+        "protocol_version": {
+          "const": 1
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "engine": {
+          "type": "string",
+          "description": "crab-deep-v2, crab-deep-hybrid, anytime-analysis or static-fallback; new values may be added"
+        },
+        "move": {
+          "$ref": "#/$defs/move"
+        },
+        "gcg": {
+          "type": "string"
+        },
+        "score": {
+          "type": "integer"
+        },
+        "fallback": {
+          "type": "boolean"
+        },
+        "trace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "protocol_version",
+        "engine",
+        "move",
+        "gcg",
+        "score",
+        "fallback",
+        "trace"
+      ],
+      "additionalProperties": true
+    },
+    "error": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "error"
+        },
+        "protocol_version": {
+          "const": 1
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "code": {
+          "type": "string",
+          "description": "Stable codes of v1: bad-json, bad-request, unknown-command, unsupported-protocol-version, no-position, bad-position, bad-move, bad-option, busy, unsupported-variant, unsupported-rack-model, data-not-found, data-invalid, data-read-failed, weights-unavailable, turn-failed, internal, game-over. New codes may be added.",
+          "pattern": "^[a-z][a-z0-9-]*$"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "protocol_version",
+        "code",
+        "message"
+      ],
+      "additionalProperties": true
+    }
+  }
+}

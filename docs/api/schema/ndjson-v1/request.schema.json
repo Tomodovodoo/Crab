@@ -1,0 +1,485 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Tomodovodoo/Crab/docs/api/schema/ndjson-v1/request.schema.json",
+  "title": "Crab NDJSON v1 request",
+  "description": "One line sent to `crab json`. See docs/api/ndjson.md.",
+  "type": "object",
+  "required": [
+    "cmd"
+  ],
+  "properties": {
+    "cmd": {
+      "enum": [
+        "isready",
+        "set",
+        "position",
+        "gen",
+        "go",
+        "play",
+        "stop",
+        "quit"
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "cmd": {
+            "const": "isready"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/isready"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "cmd": {
+            "const": "set"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/set"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "cmd": {
+            "const": "position"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/position"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "cmd": {
+            "const": "gen"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/gen"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "cmd": {
+            "const": "go"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/go"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "cmd": {
+            "const": "play"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/play"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "cmd": {
+            "const": "stop"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/stop"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "cmd": {
+            "const": "quit"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/quit"
+      }
+    }
+  ],
+  "$defs": {
+    "id": {
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 18446744073709551615
+        }
+      ],
+      "description": "Echoed on every reply to this request. An integer id is written without a decimal point or exponent and lies in -2^63..2^64-1; outside that, or as 1.0, crab cannot read it and answers bad-request without an id."
+    },
+    "move": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^\\S+$"
+    },
+    "isready": {
+      "type": "object",
+      "properties": {
+        "cmd": {
+          "const": "isready"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "protocol_version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "cmd"
+      ],
+      "additionalProperties": false
+    },
+    "stop": {
+      "type": "object",
+      "properties": {
+        "cmd": {
+          "const": "stop"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "protocol_version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "cmd"
+      ],
+      "additionalProperties": false
+    },
+    "quit": {
+      "type": "object",
+      "properties": {
+        "cmd": {
+          "const": "quit"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "protocol_version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "cmd"
+      ],
+      "additionalProperties": false
+    },
+    "set": {
+      "type": "object",
+      "properties": {
+        "cmd": {
+          "const": "set"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "protocol_version": {
+          "const": 1
+        },
+        "threads": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        },
+        "rack_model": {
+          "type": "string",
+          "pattern": "^(uniform|racknet|bayesian(:(?![0.]*$)[0-9]*\\.?[0-9]+)?)$"
+        },
+        "engine": {
+          "enum": [
+            "crab-deep-v2",
+            "crab-deep-hybrid"
+          ]
+        },
+        "lexicon": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$"
+        }
+      },
+      "required": [
+        "cmd"
+      ],
+      "additionalProperties": false
+    },
+    "position": {
+      "type": "object",
+      "properties": {
+        "cmd": {
+          "const": "position"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "protocol_version": {
+          "const": 1
+        },
+        "cgp": {
+          "type": "string",
+          "minLength": 1
+        },
+        "gcg": {
+          "type": "string",
+          "minLength": 1
+        },
+        "gcg_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "turn": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "opp_rack": {
+          "type": "object",
+          "description": "Pins on the opponent's rack for this position (cli.md, Opponent tiles): tiles kept through their last move, drawn after it, or held either way. Each up to seven tiles, A-Z in any case and ?, . or _ for a blank",
+          "properties": {
+            "kept": {"type": "string", "pattern": "^[A-Za-z?._]{0,7}$"},
+            "drawn": {"type": "string", "pattern": "^[A-Za-z?._]{0,7}$"},
+            "known": {"type": "string", "pattern": "^[A-Za-z?._]{0,7}$"}
+          },
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "cmd"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "cgp"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "gcg"
+                ]
+              },
+              {
+                "required": [
+                  "gcg_path"
+                ]
+              },
+              {
+                "required": [
+                  "turn"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "required": [
+            "gcg"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "cgp"
+                ]
+              },
+              {
+                "required": [
+                  "gcg_path"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "required": [
+            "gcg_path"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "cgp"
+                ]
+              },
+              {
+                "required": [
+                  "gcg"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "gen": {
+      "type": "object",
+      "properties": {
+        "cmd": {
+          "const": "gen"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "protocol_version": {
+          "const": 1
+        },
+        "top": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        }
+      },
+      "required": [
+        "cmd"
+      ],
+      "additionalProperties": false
+    },
+    "go": {
+      "type": "object",
+      "properties": {
+        "cmd": {
+          "const": "go"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "protocol_version": {
+          "const": 1
+        },
+        "movetime": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "iterations": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "stopcondition": {
+          "type": "number",
+          "minimum": 50,
+          "exclusiveMaximum": 100
+        },
+        "infinite": {
+          "const": true
+        },
+        "top": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "only": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/move"
+          },
+          "minItems": 1
+        },
+        "also": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/move"
+          },
+          "minItems": 1
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "interval_ms": {
+          "type": "integer",
+          "minimum": 50,
+          "maximum": 60000
+        },
+        "max_level": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      },
+      "required": [
+        "cmd"
+      ],
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "infinite"
+        ],
+        "anyOf": [
+          {
+            "required": [
+              "movetime"
+            ]
+          },
+          {
+            "required": [
+              "iterations"
+            ]
+          },
+          {
+            "required": [
+              "stopcondition"
+            ]
+          }
+        ]
+      }
+    },
+    "play": {
+      "type": "object",
+      "properties": {
+        "cmd": {
+          "const": "play"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "protocol_version": {
+          "const": 1
+        },
+        "movetime": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      },
+      "required": [
+        "cmd"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

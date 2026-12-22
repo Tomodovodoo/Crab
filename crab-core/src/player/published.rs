@@ -1,0 +1,393 @@
+//! The leader a running search publishes as it goes, for a caller that must
+//! answer by a deadline whether or not the search has returned.
+//!
+//! A caller installs a [`Board`] for one root position on the thread that
+//! runs the search ([`with`]), and freezes it at the deadline
+//! ([`Board::freeze`]). Searches post their current best move for that root:
+//! - the native cutoff race, after each wave, its pipelined forms (the
+//!   hybrid's bags 8 to 14 among them) after each stage or packet;
+//! - the hybrid's reply halving, after each wave;
+//! - PEG refinement, after each batch of deals and each deepening pass;
+//! - the bag-one search, after its ranking, each solve batch and a
+//!   certificate;
+//! - the empty-bag solver, after each completed iteration and each proof.
+//!
+//! A post for any other position (a reply searched inside the turn, a pass
+//! reply on the same board) is ignored: the root is the whole position. A
+//! proven move is not replaced by a heuristic one, and a frozen board takes
+//! nothing. Posting reads the search's state and never changes it: the same
+//! worlds, the same order and the same result, with or without a board. With
+//! none installed it costs one thread-local read per post site.
+use super::View;
+use crate::movegen::Action;
+use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
+
+/// A search's best move for the root so far: the move, its score, which
+/// search posted it, how far it had got (`rounds`: worlds valued, or the
+/// solver's completed depth), the move's own samples and value, and whether
+/// the result is proven (a certificate or an exact solve).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Leader {
+    pub action: Action,
+    pub score: i32,
+    pub source: &'static str,
+    pub rounds: u64,
+    pub samples: u64,
+    pub mean: f64,
+    pub proven: bool,
+}
+
+/// A position as a search sees it: who holds what, the scores and the
+/// scoreless count. A pass reply on the same board is another key.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Key {
+    board: [u8; 225],
+    rack: crate::Rack,
+    unseen: crate::Rack,
+    scores: [i32; 2],
+    scoreless: u8,
+    opponent_rack_size: usize,
+}
+
+impl Key {
+    fn of(v: &View) -> Self {
+        Self { board: v.board, rack: v.rack, unseen: v.unseen, scores: v.scores, scoreless: v.scoreless, opponent_rack_size: v.opponent_rack_size }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Posted {
+    latest: Option<Leader>,
+    frozen: bool,
+}
+
+/// Where searches post their leader for one root; read from any thread.
+#[derive(Debug)]
+pub struct Board {
+    root: Key,
+    posted: Mutex<Posted>,
+    /// At its latest wave boundary, a search of this root found that no rack
+    /// its belief drew could have played the last move
+    /// (`belief::snis::IMPOSSIBLE_LAST_MOVE`).
+    impossible: std::sync::atomic::AtomicBool,
+}
+
+impl Board {
+    /// A board for the moves of `root`'s player in `root`'s position.
+    pub fn for_root(root: &View) -> Self {
+        Self { root: Key::of(root), posted: Mutex::default(), impossible: Default::default() }
+    }
+
+    /// Whether a search of this root found its last move impossible, so an
+    /// answer from this board says so too.
+    pub fn impossible(&self) -> bool {
+        self.impossible.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Posted> {
+        self.posted.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The leader last posted, if any.
+    pub fn latest(&self) -> Option<Leader> {
+        self.lock().latest
+    }
+
+    /// Take no more posts, and return the leader as it stands: what a
+    /// deadline answers with. Posts that come later are dropped.
+    pub fn freeze(&self) -> Option<Leader> {
+        let mut p = self.lock();
+        p.frozen = true;
+        p.latest
+    }
+
+    fn take(&self, leader: Leader) {
+        let mut p = self.lock();
+        if !p.frozen && !(p.latest.is_some_and(|l| l.proven) && !leader.proven) {
+            p.latest = Some(leader);
+        }
+    }
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<Arc<Board>>> = const { RefCell::new(None) };
+    /// The positions of the searches running on this thread, innermost last,
+    /// while a board is installed: for posts from code that has no view.
+    static ROOTS: RefCell<Vec<Key>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Run `f` with `board` receiving the leaders of the searches it runs on this
+/// thread. The board in place before is restored after, even on a panic.
+pub fn with<R>(board: &Arc<Board>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Arc<Board>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            CURRENT.with(|c| *c.borrow_mut() = before);
+        }
+    }
+    let _restore = Restore(CURRENT.with(|c| c.borrow_mut().replace(board.clone())));
+    f()
+}
+
+/// Whether a board is installed on this thread, so a search should post.
+pub fn wanted() -> bool {
+    CURRENT.with(|c| c.borrow().is_some())
+}
+
+fn post_key(key: Key, leader: Leader) {
+    CURRENT.with(|c| {
+        if let Some(board) = &*c.borrow()
+            && board.root == key
+        {
+            board.take(leader);
+        }
+    });
+}
+
+/// Post `leader`, a move for `view`'s player, to this thread's board, if one
+/// is installed and `view` is its root.
+pub fn post(view: &View, leader: Leader) {
+    if wanted() {
+        post_key(Key::of(view), leader);
+    }
+}
+
+/// While this lives, [`post_best_here`] on this thread posts for `view`: a
+/// search enters its root so its inner loops can post. Nothing when no
+/// board is installed.
+pub(crate) struct Rooted(bool);
+
+impl Rooted {
+    pub(crate) fn enter(view: &View) -> Self {
+        let on = wanted();
+        if on {
+            ROOTS.with(|r| r.borrow_mut().push(Key::of(view)));
+        }
+        Self(on)
+    }
+}
+
+impl Drop for Rooted {
+    fn drop(&mut self) {
+        if self.0 {
+            ROOTS.with(|r| r.borrow_mut().pop());
+        }
+    }
+}
+
+/// The best of `arms` (indices into `field`, those with samples) by mean.
+fn best_of(source: &'static str, rounds: u64, field: &[super::Candidate], arms: impl IntoIterator<Item = usize>) -> Option<Leader> {
+    let i = arms.into_iter().filter(|&i| field[i].samples > 0).max_by(|&i, &j| field[i].mean.total_cmp(&field[j].mean))?;
+    let c = &field[i];
+    Some(Leader { action: c.action, score: c.score, source, rounds, samples: c.samples, mean: c.mean, proven: false })
+}
+
+/// Post the best of `arms` for `view`.
+pub(crate) fn post_best(view: &View, source: &'static str, rounds: u64, field: &[super::Candidate], arms: impl IntoIterator<Item = usize>) {
+    if wanted() && let Some(l) = best_of(source, rounds, field, arms) {
+        post_key(Key::of(view), l);
+    }
+}
+
+/// Mark this thread's board, if its root is the innermost entered one
+/// ([`Rooted`]): whether the search, at its latest wave boundary, finds its
+/// last move impossible.
+pub(crate) fn note_impossible_here(impossible: bool) {
+    if !wanted() {
+        return;
+    }
+    let Some(key) = ROOTS.with(|r| r.borrow().last().copied()) else { return };
+    CURRENT.with(|c| {
+        if let Some(board) = &*c.borrow()
+            && board.root == key
+        {
+            board.impossible.store(impossible, std::sync::atomic::Ordering::Release);
+        }
+    });
+}
+
+/// Post the best of `arms` for the innermost entered root ([`Rooted`]).
+pub(crate) fn post_best_here(source: &'static str, rounds: u64, field: &[super::Candidate], arms: impl IntoIterator<Item = usize>) {
+    if !wanted() {
+        return;
+    }
+    if let Some(key) = ROOTS.with(|r| r.borrow().last().copied())
+        && let Some(l) = best_of(source, rounds, field, arms)
+    {
+        post_key(key, l);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(first: u8) -> View {
+        let mut board = [0u8; 225];
+        board[112] = first;
+        View { board, rack: [0; 27], unseen: [0; 27], opponent_rack_size: 7, scores: [0; 2], scoreless: 0, last: None }
+    }
+
+    #[test]
+    fn a_board_takes_posts_for_its_root_inside_with_only() {
+        let (root, reply) = (view(1), view(2));
+        // A pass reply: the same board and racks, one more scoreless turn.
+        let pass = View { scoreless: 1, ..view(1) };
+        let leader = Leader { action: Action::Pass, score: 0, source: "test", rounds: 3, samples: 3, mean: 0.5, proven: false };
+        post(&root, leader);
+        assert!(!wanted());
+        let board = Arc::new(Board::for_root(&root));
+        with(&board, || {
+            assert!(wanted());
+            post(&reply, Leader { rounds: 9, ..leader });
+            post(&pass, Leader { rounds: 9, ..leader });
+            assert_eq!(board.latest(), None, "another position's post is not the root's");
+            post(&root, leader);
+            {
+                let _inner = Rooted::enter(&reply);
+                post_best_here("here", 1, &[crate::player::Candidate { action: Action::Pass, score: 0, prior: 0., samples: 1, mean: 0.9 }], [0]);
+            }
+            assert_eq!(board.latest(), Some(leader), "an inner search's root is its own");
+        });
+        assert_eq!(board.latest(), Some(leader));
+        assert!(!wanted());
+        let r = std::panic::catch_unwind(|| with(&board, || panic!("search failed")));
+        assert!(r.is_err() && !wanted(), "restored after a panic");
+    }
+
+    #[test]
+    fn a_proven_move_stands_and_a_frozen_board_takes_nothing() {
+        let root = view(1);
+        let heuristic = Leader { action: Action::Pass, score: 0, source: "test", rounds: 1, samples: 1, mean: 0.1, proven: false };
+        let proven = Leader { rounds: 2, proven: true, ..heuristic };
+        let board = Arc::new(Board::for_root(&root));
+        with(&board, || {
+            post(&root, heuristic);
+            post(&root, proven);
+            post(&root, Leader { rounds: 3, ..heuristic });
+            assert_eq!(board.latest(), Some(proven), "a heuristic move does not replace a proven one");
+            post(&root, Leader { rounds: 4, ..proven });
+            assert_eq!(board.freeze().map(|l| l.rounds), Some(4));
+            post(&root, Leader { rounds: 5, ..proven });
+        });
+        assert_eq!(board.latest().map(|l| l.rounds), Some(4), "nothing after the freeze");
+    }
+
+    /// NWL23 from CRAB_KWG and CRAB_KLV, its word map built.
+    #[cfg(feature = "joint-leaf")]
+    fn nwl23() -> (crate::movegen::Kwg, crate::klv::Klv) {
+        let read = |key| std::fs::read(std::env::var(key).expect(key)).unwrap();
+        let lex = crate::movegen::Kwg::from_bytes(&read("CRAB_KWG")).unwrap();
+        lex.word_map();
+        (lex, crate::klv::Klv::from_bytes(&read("CRAB_KLV")).unwrap())
+    }
+
+    /// The first root of a static-play game from `seed` whose bag is in `bags`.
+    #[cfg(feature = "joint-leaf")]
+    fn root_at(lex: &crate::movegen::Kwg, klv: &crate::klv::Klv, seed: u64, bags: std::ops::RangeInclusive<usize>) -> Option<View> {
+        use crate::{Seat, referee::Referee};
+        let mut game = Referee::new(seed);
+        for _ in 0..100 {
+            let obs = game.observation(Seat::First);
+            let seat = if obs.public.turn == 0 { Seat::First } else { Seat::Second };
+            let view = View::of(&game.observation(seat));
+            if bags.contains(&(crate::player::count(&view.unseen) - view.opponent_rack_size)) {
+                return Some(view);
+            }
+            let best = crate::player::static_choice(lex, klv, &view).action;
+            game.play(best.try_into().ok()?, |w| lex.contains_word(w)).ok()?;
+        }
+        None
+    }
+
+    #[cfg(feature = "joint-leaf")]
+    fn legal(lex: &crate::movegen::Kwg, view: &View, action: Action) -> bool {
+        let bag = crate::player::count(&view.unseen) - view.opponent_rack_size;
+        crate::movegen::generate(lex, &view.board, &[view.rack], bag).iter().any(|m| m.action == action)
+    }
+
+    /// Each engine posts a legal leader for the root, and plays the same with
+    /// or without a board: the native race (midgame, fixed worlds), PEG
+    /// refinement (bags 2 to 7, fixed batches), the bag-one search and the
+    /// empty-bag solver (fixed nodes). The hybrid's halving and pipeline are
+    /// tested beside the simulated device (cutoff::greedy).
+    #[test]
+    #[cfg(feature = "joint-leaf")]
+    #[ignore = "requires CRAB_KWG and CRAB_KLV English NWL23"]
+    fn every_native_engine_posts_its_leader_and_plays_the_same() {
+        use crate::player::{cutoff, depletion, endgame::v2};
+        use std::time::{Duration, Instant};
+        let (lex, klv) = nwl23();
+        let workers = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let far = || Instant::now() + Duration::from_secs(600);
+        let watched = |view: &View, run: &dyn Fn() -> String| {
+            let board = Arc::new(Board::for_root(view));
+            let posted = with(&board, || run());
+            (posted, board.latest())
+        };
+        let mut seen = [0; 4];
+        let mut unlined_proofs = 0;
+        for seed in 0..6u64 {
+            let mid = root_at(&lex, &klv, 7100 + seed, 30..=80).expect("a midgame root");
+            let race = || {
+                let (c, _) = cutoff::search_deep_traced_with_deals(&lex, &klv, &mid, seed, far(), 48, &workers, None, None);
+                format!("{:?}", c.candidates.iter().map(|c| (c.action, c.samples, c.mean.to_bits())).collect::<Vec<_>>())
+            };
+            let (posted, leader) = watched(&mid, &race);
+            assert_eq!(posted, race(), "the race with a board is the race without one");
+            let l = leader.expect("the race posts");
+            assert!(l.source == "race" && l.rounds > 0 && legal(&lex, &mid, l.action), "{l:?}");
+            seen[0] += 1;
+            if let Some(late) = root_at(&lex, &klv, 7200 + seed, 2..=7) {
+                let peg = || {
+                    let (base, _) = cutoff::search_deep_traced_with_deals(&lex, &klv, &late, seed, far(), 32, &workers, None, None);
+                    let d = depletion::refine_fixed(&lex, &klv, &late, base, seed, far(), 2, std::num::NonZeroUsize::new(4).unwrap());
+                    format!("{:?} {} {} {} {:?}", d.action, d.selected_rank, d.total_pairs, d.worlds, d.bounds)
+                };
+                let (posted, leader) = watched(&late, &peg);
+                assert_eq!(posted, peg(), "PEG with a board is PEG without one");
+                let l = leader.expect("PEG posts");
+                assert!(matches!(l.source, "peg" | "race") && legal(&lex, &late, l.action), "{l:?}");
+                seen[1] += usize::from(l.source == "peg");
+            }
+            if let Some(one) = root_at(&lex, &klv, 7400 + seed, 1..=1) {
+                let search = || {
+                    let d = crate::player::one_tile::search(&lex, &klv, &one, far(), Some(20_000));
+                    format!("{:?} {:?} {:?} {}", d.action, d.match_points, d.expected_spread, d.searched_leaves)
+                };
+                let (posted, leader) = watched(&one, &search);
+                assert_eq!(posted, search(), "the bag-one search with a board is the search without one");
+                let l = leader.expect("the bag-one search posts");
+                assert!(l.source == "one-tile" && l.action != Action::Pass && legal(&lex, &one, l.action), "{l:?}");
+                seen[3] += 1;
+            }
+            if let Some(end) = root_at(&lex, &klv, 7300 + seed, 0..=0) {
+                let solve = || {
+                    let s = v2::solve_wdl(&lex, &end, far(), 200_000);
+                    format!("{:?} {:?} {} {}", s.best, s.wdl, s.depth, s.nodes)
+                };
+                let (posted, leader) = watched(&end, &solve);
+                assert_eq!(posted, solve(), "the solver with a board is the solver without one");
+                let l = leader.expect("the solver posts");
+                assert!(l.source == "endgame" && legal(&lex, &end, l.action), "{l:?}");
+                seen[2] += 1;
+                // A certified spread whose line is not extracted leaves an
+                // older best move: the post is the probe's move, not proven.
+                let unlined = || v2::spread_without_line(&lex, &end, far(), 200_000);
+                let board = Arc::new(Board::for_root(&end));
+                let s = with(&board, unlined);
+                let l = board.latest().expect("the spread solver posts");
+                assert!(legal(&lex, &end, l.action), "{l:?}");
+                if s.spread.is_some() && !s.pv_complete {
+                    assert!(!l.proven, "an unextracted certificate posts nothing proven: {l:?}");
+                    unlined_proofs += 1;
+                }
+            }
+        }
+        eprintln!("posted: race {} peg {} endgame {} one-tile {}; unextracted proofs {unlined_proofs}", seen[0], seen[1], seen[2], seen[3]);
+        assert!(unlined_proofs > 0, "no spread certificate went unextracted");
+        assert!(seen.iter().all(|&n| n > 0), "every engine was exercised: {seen:?}");
+    }
+}

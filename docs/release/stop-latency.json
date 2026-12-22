@@ -1,0 +1,24 @@
+{
+  "crab": "crab 0.1.0 (champion crab-deep-v2)",
+  "threads": 6,
+  "trials": 10,
+  "after_ms": 3000,
+  "cgp": "15/15/15/15/15/15/6FEU1G4/5TATTlED3/6Q3R4/6I3U4/6R3NO3/10DE3/15/15/15 AEEIJNR/ 37/111 0 -lex NWL23",
+  "stop_to_bestmove_ms": [
+    4.21,
+    3.22,
+    2.82,
+    2.73,
+    3.57,
+    2.78,
+    2.67,
+    2.89,
+    2.96,
+    3.2
+  ],
+  "median_ms": 2.925,
+  "max_ms": 4.21,
+  "bestmoves": [
+    "11C.INJE(R)A"
+  ]
+}

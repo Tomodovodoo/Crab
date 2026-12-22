@@ -1,0 +1,15 @@
+#player1 alice Alice Example
+#player2 bob Bob Example
+#lexicon LEXICON
+#title Bot fixture: features.gcg with alice passing instead of the withdrawn RETAINSEL, so Macondo's bot replays every event
+>alice: AEINRST 8D RETAINS +66 66
+#note A bingo through the centre square.
+>bob: AEIOQUU -QUU +0 0
+>alice: ADEELNO - +0 66
+>bob: ?AEIORT H7 bIT +2 2
+#note A blank played as B, through the I of RETAINS.
+>alice: ADEELNO - +0 66
+>bob: AEIORUV 9J OE +4 6
+>bob: AIRUV (challenge) +5 11
+#note OE was challenged and stood: a five-point bonus.
+>alice: ADEELNO -ADEEL +0 66

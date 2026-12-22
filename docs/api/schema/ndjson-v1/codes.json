@@ -1,0 +1,44 @@
+{
+  "protocol_version": 1,
+  "error_codes": [
+    "bad-json",
+    "bad-request",
+    "unknown-command",
+    "unsupported-protocol-version",
+    "no-position",
+    "bad-position",
+    "bad-move",
+    "bad-option",
+    "busy",
+    "unsupported-variant",
+    "unsupported-rack-model",
+    "data-not-found",
+    "data-invalid",
+    "data-read-failed",
+    "weights-unavailable",
+    "turn-failed",
+    "internal",
+    "game-over"
+  ],
+  "commands": [
+    "isready",
+    "set",
+    "position",
+    "gen",
+    "go",
+    "play",
+    "stop",
+    "quit"
+  ],
+  "message_types": [
+    "hello",
+    "readyok",
+    "settings",
+    "position",
+    "gen",
+    "info",
+    "bestmove",
+    "turn",
+    "error"
+  ]
+}

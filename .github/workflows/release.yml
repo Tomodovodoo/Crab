@@ -1,0 +1,297 @@
+name: Release
+
+# Builds crab for every platform, zips each with its docs and writes SHA256SUMS,
+# following Macondo's release layout (crab-v<version>-<platform>.zip).
+#
+# - Run by hand (Actions > Release > Run workflow): builds and uploads the zips as
+#   workflow artifacts only. Nothing is published.
+# - A pushed tag v<version>: also makes a DRAFT GitHub release holding the zips
+#   and SHA256SUMS. A person reviews and publishes it.
+#
+# Word lists (NWL23, CSW24 .kwg/.klv2) are never packed: they are NASPA and
+# Collins copyright. Network weights are separate release assets listed in
+# crab_arena/weights.json and fetched on first neural use.
+
+on:
+  workflow_dispatch:
+    inputs:
+      cuda:
+        description: "Also build the CUDA variants (Linux x86_64, Windows x86_64)"
+        type: boolean
+        default: true
+      only:
+        description: "Build only this platform (e.g. osx-arm64); empty builds all"
+        type: string
+        default: ""
+  push:
+    tags:
+      - "v*.*.*"
+  pull_request:
+    paths:
+      # The docs every zip carries (package.py DOCS), for check-docs.
+      - "README.md"
+      - "CHANGELOG.md"
+      - "docs/**"
+      - "tools/release/**"
+      - "tools/pipeline_config.py"
+      - "crab_arena/weights.json"
+      - "**/Cargo.toml"
+      - "**/Cargo.lock"
+      - "**/build.rs"
+      - "tools/fixtures/kept-leave/placement.json"
+      # Any workflow, for check-pins.
+      - ".github/workflows/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUST_TOOLCHAIN: "1.98.1"
+  # Cargo features of the CUDA variant. CUDA is loaded at run time
+  # (cudarc dynamic loading), so no CUDA toolkit is needed to build it.
+  CUDA_FEATURES: "spatial"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Release tool tests
+        run: python -m unittest discover -s tools/release -p "test_*.py" -v
+      - name: Pipeline data resolution tests
+        run: |
+          python - <<'PY'
+          import sys
+          import unittest
+          suite = unittest.defaultTestLoader.discover("tools", pattern="test_pipeline_config.py")
+          if suite.countTestCases() == 0:
+              sys.exit("no tools/test_pipeline_config.py tests discovered")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          sys.exit(0 if result.wasSuccessful() else 1)
+          PY
+      - name: No word lists, weights or large binaries in git
+        run: python tools/release/package.py check-tree
+      - name: Every action is pinned to a full commit SHA, and no checkout keeps credentials
+        run: python tools/release/package.py check-pins
+      - name: The zipped README and docs link only to files inside the zip
+        run: python tools/release/package.py check-docs
+      # Inputs and ref names reach scripts only through env, never through
+      # ${{ }} inside run, so no value can become shell source.
+      - name: The platform selector names one platform
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          ONLY: ${{ inputs.only }}
+          CUDA: ${{ inputs.cuda }}
+        run: python tools/release/package.py check-only --cuda "$CUDA" -- "$ONLY"
+      - name: Tag matches crab_arena/Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: python tools/release/package.py check-tag "$GITHUB_REF_NAME"
+      - name: Weights are uploaded as listed in crab_arena/weights.json
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python tools/release/package.py check-weights --repo "$GITHUB_REPOSITORY"
+
+  build:
+    needs: check
+    if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Portable x86_64 (any 64-bit x86 CPU) and x86-64-v3 (AVX2, FMA, BMI2:
+          # Intel Haswell 2013+, AMD Excavator 2015+, Zen). v3 measured +4.5%
+          # overall and +8.2% move generation on a Ryzen 5900X.
+          #
+          # The C runtime is static everywhere it can be: no Visual C++
+          # redistributable on Windows, and no glibc version floor on Linux.
+          # Two exceptions: the Linux CUDA build stays dynamic because static
+          # glibc cannot dlopen libcuda, NVRTC or cuDNN, and macOS has no
+          # static C runtime.
+          - platform: linux-x86_64
+            runs-on: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            exe: crab-arena
+            rustflags: "-C target-feature=+crt-static"
+          - platform: linux-x86_64-v3
+            runs-on: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            exe: crab-arena
+            rustflags: "-C target-cpu=x86-64-v3 -C target-feature=+crt-static"
+          # Cross-compiled on x86_64, so no Arm-hosted runner is needed.
+          # Tests and the smoke check run under qemu.
+          - platform: linux-aarch64
+            runs-on: ubuntu-22.04
+            target: aarch64-unknown-linux-gnu
+            exe: crab-arena
+            rustflags: "-C target-feature=+crt-static"
+            cross: true
+          - platform: windows-x86_64
+            runs-on: windows-2022
+            target: x86_64-pc-windows-msvc
+            exe: crab-arena.exe
+            rustflags: "-C target-feature=+crt-static"
+          - platform: windows-x86_64-v3
+            runs-on: windows-2022
+            target: x86_64-pc-windows-msvc
+            exe: crab-arena.exe
+            rustflags: "-C target-cpu=x86-64-v3 -C target-feature=+crt-static"
+          - platform: osx-arm64
+            # macos-latest is arm64. The macos-14 label stopped being accepted
+            # ("configuration 'macos-14-arm64-us-xl' is not supported").
+            runs-on: macos-latest
+            target: aarch64-apple-darwin
+            exe: crab-arena
+          - platform: linux-x86_64-cuda
+            runs-on: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            exe: crab-arena
+            cuda: true
+          - platform: windows-x86_64-cuda
+            runs-on: windows-2022
+            target: x86_64-pc-windows-msvc
+            exe: crab-arena.exe
+            rustflags: "-C target-feature=+crt-static"
+            cuda: true
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    steps:
+      - name: Skip variants not asked for
+        id: gate
+        env:
+          ONLY: ${{ inputs.only }}
+          WANT_CUDA: ${{ inputs.cuda }}
+          IS_CUDA: ${{ matrix.cuda }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          if [ "$IS_CUDA" = "true" ] && [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$WANT_CUDA" != "true" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "$ONLY" ] && [ "$ONLY" != "$PLATFORM" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: steps.gate.outputs.skip != 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        if: steps.gate.outputs.skip != 'true'
+        with:
+          python-version: "3.12"
+      - name: Rust ${{ env.RUST_TOOLCHAIN }}
+        if: steps.gate.outputs.skip != 'true'
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "${{ matrix.target }}"
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+      - name: Cross linker and qemu for ${{ matrix.target }}
+        if: steps.gate.outputs.skip != 'true' && matrix.cross
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+          runner="qemu-aarch64 -L /usr/aarch64-linux-gnu"
+          {
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc"
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER=$runner"
+            echo "CRAB_SMOKE_RUNNER=$runner"
+          } >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.gate.outputs.skip != 'true'
+        with:
+          prefix-key: v1-release
+          workspaces: |
+            crab_arena -> target
+          key: ${{ matrix.platform }}-${{ matrix.target }}-${{ env.RUST_TOOLCHAIN }}
+      - name: Build
+        if: steps.gate.outputs.skip != 'true'
+        run: |
+          features=()
+          if [ "${{ matrix.cuda }}" = "true" ]; then features=(--features "$CUDA_FEATURES"); fi
+          cargo build --release --locked --manifest-path crab_arena/Cargo.toml --target "${{ matrix.target }}" --bin crab-arena "${features[@]}"
+      - name: Weights fetch and verification tests
+        if: steps.gate.outputs.skip != 'true'
+        run: cargo test --release --locked --manifest-path crab_arena/Cargo.toml --target "${{ matrix.target }}" --lib "weights::"
+      - name: Package
+        if: steps.gate.outputs.skip != 'true'
+        run: >
+          python tools/release/package.py zip
+          --binary "crab_arena/target/${{ matrix.target }}/release/${{ matrix.exe }}"
+          --platform "${{ matrix.platform }}"
+          --target "${{ matrix.target }}"
+          --rustflags "${{ matrix.rustflags }}"
+          --features "${{ matrix.cuda && env.CUDA_FEATURES || '' }}"
+          --out dist
+      - name: CUDA libraries the -cuda build would load
+        if: steps.gate.outputs.skip != 'true' && matrix.cuda
+        # Hosted runners have no GPU or CUDA runtime, so expect "missing" here;
+        # the step records what a user's machine must provide.
+        run: python tools/release/package.py cuda-libs --beside "crab_arena/target/${{ matrix.target }}/release"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.gate.outputs.skip != 'true'
+        with:
+          name: crab-${{ matrix.platform }}
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  sums:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: crab-*
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS
+        run: python3 tools/release/package.py sums dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  draft-release:
+    # Only a pushed tag drafts a release; a manual run on a tag builds artifacts only.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: sums
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release
+          path: dist
+      - name: Draft release (a person publishes it)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: >
+          gh release create "$TAG" dist/*
+          --repo "$GITHUB_REPOSITORY"
+          --draft
+          --verify-tag
+          --title "Crab $TAG"
+          --notes "Binaries for Linux (x86_64, aarch64), Windows x86_64 and macOS arm64, with SHA256SUMS. Word lists are not included; see the README."

@@ -1,0 +1,252 @@
+[package]
+name = "crab-arena"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+default-run = "crab-arena"
+
+[features]
+search-profile = ["spatial", "crab-core/search-profile", "crab_inference/search-profile"]
+stage2 = ["gen0-training"]
+gen0-training = ["spatial"]
+searched-forks = ["training-data", "crab-core/joint-leaf"]
+searched-reply = ["searched-forks", "crab_inference/searched-reply"]
+trajectory = ["searched-axial"]
+searched-axial = ["searched-forks", "crab_inference/lane"]
+spatial = ["searched-reply", "crab_inference/spatial"]
+joint-cutoff = ["training-data", "joint-data", "crab_inference/joint-cutoff"]
+integrated=["crab_inference/lane","crab-core/joint-leaf"]
+training-data = ["serde_json/float_roundtrip", "serde_json/raw_value"]
+joint-data = ["dep:memmap2", "crab-core/joint-leaf"]
+
+[[bin]]
+name = "neutral-referee"
+path = "src/bin/neutral-referee.rs"
+
+[[bin]]
+name = "selfplay-wave"
+path = "src/bin/selfplay-wave.rs"
+required-features = ["stage2"]
+
+[[bin]]
+name = "searched-fit"
+path = "src/bin/searched-fit.rs"
+required-features = ["stage2"]
+
+[[bin]]
+name = "selfplay-fit"
+path = "src/bin/selfplay-fit.rs"
+required-features = ["stage2"]
+
+[[bin]]
+name = "gen0-gate"
+path = "src/bin/gen0-gate.rs"
+required-features = ["training-data"]
+
+[[bin]]
+name = "gen0-fit"
+path = "src/bin/gen0-fit.rs"
+required-features = ["gen0-training"]
+
+[[bin]]
+name = "gen0-produce"
+path = "src/bin/gen0-produce.rs"
+required-features = ["training-data"]
+
+[[bin]]
+name = "joint-finalist-price"
+path = "src/bin/joint-finalist-price.rs"
+required-features = ["joint-cutoff","searched-forks"]
+
+[[bin]]
+name = "joint-cutoff-fit"
+path = "src/bin/joint-cutoff-fit.rs"
+required-features = ["joint-cutoff"]
+
+[[bin]]
+name = "joint-cutoff-grade"
+path = "src/bin/joint-cutoff-grade.rs"
+required-features = ["joint-cutoff","searched-forks"]
+
+[[bin]]
+name = "joint-cutoff-price"
+path = "src/bin/joint-cutoff-price.rs"
+required-features = ["joint-cutoff"]
+
+[[bin]]
+name = "cutoff-refills"
+path = "src/bin/cutoff-refills.rs"
+required-features = ["training-data", "joint-data"]
+
+[[bin]]
+name = "six-ply-joint-shard"
+path = "src/bin/six-ply-joint-shard.rs"
+required-features = ["searched-forks","joint-data"]
+
+[[bin]]
+name = "cutoff-batches"
+path = "src/bin/cutoff-batches.rs"
+required-features = ["searched-reply"]
+
+[[bin]]
+name = "dual-factual"
+path = "src/bin/dual-factual.rs"
+required-features = ["training-data"]
+
+[[bin]]
+name = "verify-native-fit"
+path = "src/bin/verify-native-fit.rs"
+required-features = ["training-data"]
+
+[[bin]]
+name = "pair-targets"
+path = "src/bin/pair-targets.rs"
+required-features = ["training-data"]
+
+[[bin]]
+name = "square-sibling-read"
+path = "src/bin/square-sibling-read.rs"
+required-features = ["searched-axial"]
+
+[[bin]]
+name = "square-sibling-judge"
+path = "src/bin/square-sibling-judge.rs"
+required-features = ["searched-axial"]
+
+[[bin]]
+name = "square-stream-match"
+path = "src/bin/square-stream-match.rs"
+required-features = ["training-data"]
+
+[dependencies]
+memmap2 = { version = "0.9.12", optional = true }
+rayon="1"
+crab-core = {path = "../crab-core", features = ["joint-leaf"]}
+crab_inference = {path = "../crab_inference"}
+serde = {version = "1", features = ["derive"]}
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+anyhow = "1"
+rand = "0.8"
+bincode = "1.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_System_Threading", "Win32_Storage_FileSystem"] }
+
+[[bin]]
+name = "searched-reply"
+path = "src/bin/searched-reply.rs"
+required-features = ["searched-reply"]
+
+[[bin]]
+name = "searched-forks"
+path = "src/bin/searched-forks.rs"
+required-features = ["searched-forks"]
+
+[[bin]]
+name = "searched-root-fit"
+path = "src/bin/searched-root-fit.rs"
+required-features = ["searched-axial"]
+
+[[bin]]
+name = "admission-fit"
+path = "src/bin/admission-fit.rs"
+required-features = ["searched-reply"]
+
+[[bin]]
+name = "spatial-fit"
+path = "src/bin/spatial-fit.rs"
+required-features = ["spatial"]
+
+[[bin]]
+name = "afterfield"
+path = "src/bin/afterfield.rs"
+required-features = ["searched-axial"]
+
+[[bin]]
+name = "terminal-controls"
+path = "src/bin/terminal-controls.rs"
+required-features = ["searched-forks"]
+
+[[bin]]
+name = "reply-apprentice"
+path = "src/bin/reply-apprentice.rs"
+required-features = ["spatial", "searched-axial"]
+
+[[bin]]
+name = "greedy-leaf"
+path = "src/bin/greedy-leaf.rs"
+required-features = ["training-data"]
+
+[[bin]]
+name = "greedy-leaf-feed"
+path = "src/bin/greedy-leaf-feed.rs"
+required-features = ["training-data"]
+
+[[bin]]
+name = "greedy-leaf-net"
+path = "src/bin/greedy-leaf-net.rs"
+required-features = ["searched-axial"]
+
+[[bin]]
+name = "stage2-produce"
+path = "src/bin/stage2-produce.rs"
+required-features = ["stage2"]
+
+[[bin]]
+name = "target-census"
+path = "src/bin/target-census.rs"
+required-features = ["gen0-training"]
+
+[[bin]]
+name = "target-augment"
+path = "src/bin/target-augment.rs"
+required-features = ["stage2"]
+
+[[bin]]
+name = "target-gradients"
+path = "src/bin/target-gradients.rs"
+required-features = ["stage2"]
+
+[[bin]]
+name = "target-reprice"
+path = "src/bin/target-reprice.rs"
+required-features = ["stage2"]
+
+[[bin]]
+name = "late-prune-grade"
+path = "src/bin/late-prune-grade.rs"
+required-features = ["training-data"]
+
+[[bin]]
+name = "target-forks"
+path = "src/bin/target-forks.rs"
+required-features = ["stage2"]
+
+[[bin]]
+name = "target-rows-eval"
+path = "src/bin/target-rows-eval.rs"
+required-features = ["stage2"]
+
+[[bin]]
+name = "selfplay-root-forecasts"
+path = "src/bin/selfplay-root-forecasts.rs"
+required-features = ["stage2"]
+
+[[bin]]
+name = "selfplay-window-census"
+path = "src/bin/selfplay-window-census.rs"
+required-features = ["training-data"]
+[[bin]]
+name = "searched-produce"
+path = "src/bin/searched-produce.rs"
+required-features = ["stage2"]
+
+[[example]]
+name = "reply_rank_sanity"
+required-features = ["gen0-training"]
+
+[[example]]
+name = "held_out_depth"
+required-features = ["stage2"]

@@ -1,0 +1,12 @@
+#character-encoding UTF-8
+#lexicon LEXICON
+#player1 alice Alice Example
+#player2 bob Bob Example
+>alice: AEINRST 8D RETAINS +66 66
+>bob: AEIOQUU -QUU +0 0
+>alice: ADEELNO - +0 66
+>bob: ?AEIORT H7 b.T +2 2
+>alice: ADEELNO - +0 66
+>bob: AEIORUV 9J OE +4 6
+>bob: AIRUV (challenge) +5 11
+>alice: ADEELNO -5 +0 66
