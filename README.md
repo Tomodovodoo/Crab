@@ -15,8 +15,7 @@ RTX 3070 Ti for ~3 weeks of experimentation, though most gains were exhausted af
 ## Use Crab from other programs
 
 Programs can start Crab and talk to it over the engine protocol SIU 0.3 or in JSON lines, and
-there is a Python client. [Macondo](https://github.com/domino14/macondo), for example, can use
-Crab as a drop-in engine in its shell, desktop app, and bot server.
+there is a Python client.
 
 ### 1. Download
 
@@ -32,7 +31,19 @@ Windows SmartScreen or macOS Gatekeeper blocks the unsigned binary on first run,
 
 Need older PCs, Linux Arm, or an NVIDIA GPU build? See [Other downloads](#other-downloads).
 
-### 2. Slot into Macondo 1.0
+### 2. Connect to your Scrabble software
+
+| Software | Drop-in engine? | Easiest way to use Crab |
+| --- | --- | --- |
+| **[Macondo 1.0](https://github.com/domino14/macondo)** (desktop app & shell) | **Yes** (SIU 0.3) | Point `zig-engine` at `crab` (below) and restart Macondo |
+| **Any SIU 0.3 front end** | **Yes** (SIU 0.3) | Point it at `crab` (or `crab siu`); exposes `X-Crab-Engine` (`crab-deep-v2` / `crab-deep-hybrid`) in SIU engine options |
+| **[Woogles.io](https://woogles.io)** | Live site: no (WASM/server)<br>Self-hosted `liwords`: **Yes** | Review any Woogles game by URL: `crab review https://woogles.io/game/ID`<br>Self-hosted: set `MACONDO_ZIG_ENGINE` on Macondo's bot server |
+| **[Quackle](https://github.com/quackle/quackle)** | No (built-in C++ engine) | Export `.gcg` from Quackle → `crab review game.gcg` |
+| **[MAGPIE](https://github.com/jvc56/MAGPIE)** | No (engine, not a host) | Shares `.kwg`/`.klv2` word lists, CGP/GCG, and MAGPIE-style console commands |
+| **[cross-tables.com](https://www.cross-tables.com)** | No (web archive) | Download `.gcg` → `crab review game.gcg` |
+| **Scripts & custom tools** | **Yes** (JSON / Python) | `crab json`, or [`tools/crabclient/crab_client.py`](tools/crabclient/crab_client.py) (Python 3.9+, zero deps) |
+
+### Slot into Macondo 1.0
 
 Point Macondo's `zig-engine` setting at the unzipped Crab binary and restart Macondo:
 
@@ -44,22 +55,13 @@ setconfig zig-engine 'C:\path\to\crab.exe'
 setconfig zig-engine /path/to/crab
 ```
 
-You can also set `MACONDO_ZIG_ENGINE` to the same path (without quotes). Macondo's desktop app
-then shows `Crab` in its engine panel and shares its own word lists with Crab. To switch back:
+Or set `MACONDO_ZIG_ENGINE` to the same path (without quotes). Macondo's desktop app then shows
+`Crab` in its engine panel and shares its own word lists with Crab. To switch back:
 `setconfig zig-engine ""`.
 
-### Other protocols & Python
-
-- **SIU 0.3:** start `crab siu` (or `crab` with no arguments).
-- **JSON lines:** start `crab json`.
-- **Python client:** [`tools/crabclient/crab_client.py`](tools/crabclient/crab_client.py) (Python
-  3.9+, standard library only).
-- **Formats:** reads GCG game files (Woogles, Macondo, Quackle, cross-tables.com) and CGP
-  positions, and shares `.kwg` / `.klv2` word lists with Macondo and MAGPIE.
-
 [docs/integrations.md](docs/integrations.md) has the full integration guide: Macondo set-up, the
-GPU engine wrapper, self-hosted Woogles (`liwords`) bots, MAGPIE interoperability, and a Python
-quickstart.
+GPU engine wrapper, self-hosted Woogles (`liwords`) bots, MAGPIE interoperability, and the Python
+client quickstart.
 
 ## GPU engine (optional)
 
@@ -71,7 +73,7 @@ Crab has two engines: the default CPU engine (`crab-deep-v2`) runs everywhere, a
 3. Start with `crab --engine hybrid` — or in Macondo, point `zig-engine` at a one-line wrapper
    running `crab siu --engine hybrid` ([instructions](docs/integrations.md#use-the-gpu-engine-in-macondo)).
 
-Run `crab doctor` if something is missing; without a usable GPU, Crab falls back to the CPU engine.
+Run `crab doctor` if anything is missing; without a usable GPU, Crab falls back to the CPU engine.
 
 ## Word lists
 
