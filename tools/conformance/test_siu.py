@@ -156,10 +156,12 @@ class Handshake(unittest.TestCase):
         s.e.send("isready")
         got = s.e.read_until(lambda l: l == "readyok")
         self.assertEqual(len([l for l in got if l.startswith("info string error bad-option")]), 6, got)
-        s.position(MIDGAME)
-        got = s.go("gen top 1")
-        prov = next(l for l in got if l.startswith("info string provenance "))
-        self.assertIn("x-crab-rackmodel=bayesian:0.5", prov.split())
+        # Provenance names what dealt the tiles: the read needs a last move.
+        for position, model in [(PINNED, "bayesian:0.5"), (MIDGAME, "uniform")]:
+            s.position(position)
+            got = s.go("gen top 1")
+            prov = next(l for l in got if l.startswith("info string provenance "))
+            self.assertIn(f"x-crab-rackmodel={model}", prov.split())
         s.close()
 
     def test_unknown_option_is_bad_option(self):
@@ -281,6 +283,11 @@ class Searches(unittest.TestCase):
         if pairs["x-crab-ranking"] == "proved":
             self.assertEqual(pairs["x-crab-field"], "all")
             self.assertEqual(pairs["exact"], "1")
+        # Macondo looks at every word, not every second one, and keeps what
+        # follows the last `exact`: a reason of that name must come before it.
+        words = [l for l in got if l.startswith("info endgame ")][-1].split(" line ")[0].split()
+        after = [b for a, b in zip(words, words[1:]) if a == "exact"]
+        self.assertEqual(after[-1], pairs["exact"], words)
 
     def test_no_worlds_at_an_empty_bag(self):
         self.s.position(ENDGAME)
@@ -673,7 +680,7 @@ class Searches(unittest.TestCase):
 
     def test_racknet_is_in_every_build(self):
         self.s.e.send("setoption name X-Crab-RackModel value racknet")
-        self.s.position(MIDGAME)
+        self.s.position(PINNED)
         got = self.s.go("sim iterations 20 top 1", timeout=30)
         self.assertTrue(is_bestmove(got[-1]), got[-3:])
         prov = next(l for l in got if l.startswith("info string provenance "))

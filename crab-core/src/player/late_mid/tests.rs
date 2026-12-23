@@ -2,7 +2,7 @@
 //! line per position. `CRAB_LATE_VIEWS` names the positions, `CRAB_LEXICA` the
 //! folder of the lexicon.
 use super::*;
-use super::field::loss;
+use super::field::{answer, loss};
 use crate::player::{DrawBag, State, best, pre_endgame::state::Tiles};
 use serde_json::{Value as Json, json};
 use std::sync::atomic::AtomicUsize;
@@ -38,6 +38,106 @@ pub(super) fn dawdle(task: usize) {
     if task == 5 && DAWDLE.load(Relaxed) {
         std::thread::sleep(Duration::from_secs(3));
     }
+}
+
+/// A turn whose clock runs out on a settled question overrules what was held as
+/// one that ended by itself does. On an open question it does not.
+#[test]
+fn a_clock_that_runs_out_on_a_settled_question_overrules_too() {
+    let _alone = alone();
+    let (kwg, view) = small();
+    let klv = crate::leaves::fallback();
+    let before = published::Leader { action: Action::Pass, score: 0, source: "analysis", rounds: 3, samples: 1 << 40, mean: 0.5, proven: false };
+    let first = solve(&kwg, &klv, &view, &Settings { threads: 2, passes: Some(3), ..Default::default() }, |_| ());
+    let (mut open, mut settled) = (0, 0);
+    for rival in 1..first.lines.len() {
+        for pass in 1..12 {
+            let only = vec![first.lines[0].action, first.lines[rival].action];
+            let board = std::sync::Arc::new(published::Board::for_root(&view));
+            *CUT.lock().unwrap() = Some((pass, 16));
+            let (r, held) = published::with(&board, || {
+                published::post(&view, before);
+                published::hold(|l| l.samples);
+                let deadline = Some(Deadline::from(Instant::now() + Duration::from_secs(60)));
+                let r = solve(&kwg, &klv, &view, &Settings { threads: 2, only, deadline, ..Default::default() }, |_| ());
+                (r, published::held())
+            });
+            *CUT.lock().unwrap() = None;
+            if r.finished {
+                break;
+            }
+            // The leader's gap is 0, whatever is played.
+            let lead = r.lines.iter().find(|l| l.gap == 0.).expect("a leader");
+            let caught_up = field::caught_up(&lead.cells, &field::most(r.lines.iter().map(|l| l.cells)));
+            if r.doubt > TUNING.settled {
+                open += 1;
+                assert_eq!(held, Some(before), "{} open", r.doubt);
+            } else if caught_up {
+                settled += 1;
+                assert!(held.is_none() && board.latest().unwrap().action == r.best().action, "{} open, {held:?}", r.doubt);
+            }
+        }
+    }
+    assert!(open > 0 && settled > 0, "{open} turns cut on an open question, {settled} on a settled one");
+}
+
+/// The pass, and how many sixteenths of its tasks, after which a search ends
+/// as if its clock had cut it there: the same end on any machine.
+static CUT: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+pub(super) fn cut(pass: usize, mut work: Vec<Task>, over: &mut bool) -> Vec<Task> {
+    if let Some((at, part)) = *CUT.lock().unwrap_or_else(|p| p.into_inner())
+        && at == pass
+    {
+        work.truncate(work.len() * part / 16);
+        *over = true;
+    }
+    work
+}
+
+/// CAT in the middle, A, C, S and V to play and five tiles in the bag.
+fn small() -> (Kwg, View) {
+    let kwg = Kwg::from_bytes(&crate::movegen::build::kwg_bytes(["CAT", "CATS", "SAC", "SACS", "TA", "AT", "AA"]).unwrap()).unwrap();
+    kwg.word_map();
+    let mut view = View { board: [0; 225], rack: [0; 27], unseen: [0; 27], opponent_rack_size: 7, scores: [0; 2], scoreless: 0, last: None };
+    [3, 1, 20].iter().enumerate().for_each(|(i, &t)| view.board[7 * 15 + 6 + i] = t);
+    [(0, 1), (2, 1), (18, 1), (21, 1)].iter().for_each(|&(t, n)| view.rack[t] = n);
+    [(0, 2), (4, 2), (13, 2), (18, 2), (19, 2), (21, 2)].iter().for_each(|&(t, n)| view.unseen[t] = n);
+    (kwg, view)
+}
+
+/// A turn that ends because its question is settled is played, whatever an
+/// analysis of more worlds had found before it. One that is cut short is not.
+#[test]
+fn a_settled_turn_overrules_what_was_held() {
+    let _alone = alone();
+    let (kwg, view) = small();
+    let klv = crate::leaves::fallback();
+    let before = published::Leader { action: Action::Pass, score: 0, source: "analysis", rounds: 3, samples: 1 << 40, mean: 0.5, proven: false };
+    let run = |settings: Settings| {
+        let board = std::sync::Arc::new(published::Board::for_root(&view));
+        published::with(&board, || {
+            published::post(&view, before);
+            published::hold(|l| l.samples);
+            let r = solve(&kwg, &klv, &view, &settings, |_| ());
+            (r, published::held(), board.latest().unwrap())
+        })
+    };
+    let (cut, held, _) = run(Settings { threads: 2, passes: Some(1), ..Default::default() });
+    assert!(!cut.finished && held == Some(before));
+    // One move has no rival, so its first pass settles it.
+    let only = vec![cut.best().action];
+    let (r, held, latest) = run(Settings { threads: 2, only, deadline: Some(Deadline::from(Instant::now() + Duration::from_secs(20))), ..Default::default() });
+    assert!(r.finished, "{:?}", r.passes);
+    let best = r.best();
+    assert!(held.is_none() && latest.source == "late-mid" && latest.action == best.action, "{latest:?}");
+    assert_eq!(latest.samples, best.cells.iter().sum::<usize>() as u64);
+}
+
+#[test]
+fn a_panic_stops_a_thread_in_its_task() {
+    let _alone = alone();
+    let (kwg, view) = small();
+    crate::player::crew::linger::stops(|| _ = solve(&kwg, &crate::leaves::fallback(), &view, &Settings { threads: 3, ..Default::default() }, |_| ()));
 }
 
 /// Racks and splits without a lexicon.
@@ -83,9 +183,87 @@ fn chances_and_losses_are_in_order() {
     assert!((loss(0., 1.) - 0.3989).abs() < 1e-3 && loss(3., 1.) < 1e-3 && loss(0.1, 0.) == 0.);
     assert!((loss(-2., 1e-4) - 2.).abs() < 1e-6, "a move sure to be better by two");
     // An early lead of three errors is not settled yet.
-    assert!(doubt(0.19, 0.065 * 0.065) > TUNING.settled && doubt(0.6, 0.065 * 0.065) < TUNING.settled);
+    assert!(!certain(doubt(0.19, 0.065 * 0.065)) && certain(doubt(0.6, 0.065 * 0.065)));
+    // A clear lead is no end, on a clock either.
+    assert!(done(1, 0., true, false) && !done(1, TUNING.settled, true, false) && !done(1, 0., true, true) && !done(0, 0., true, false));
+    // Nor is a leader that has not caught up.
+    assert!(!done(1, 0., false, false));
+    // The clock ran out on a settled question, or on an open one.
+    assert!(settles(false, true, TUNING.settled, true) && !settles(false, true, 2. * TUNING.settled, true) && settles(true, true, 2. * TUNING.settled, true));
+    // Work was all there was, or the leader still had to catch up.
+    assert!(!settles(false, false, 0., true) && !settles(false, true, 0., false) && !settles(true, true, 0., false));
     // More racks leave less open.
     assert!((1..50).all(|n| left_open(0.0025, 0.02, n + 1) < left_open(0.0025, 0.02, n)));
+}
+
+/// A move that lies `gap` behind, give or take `error`, after these racks at
+/// the levels of a turn.
+fn claim(gap: f64, error: f64, cells: [usize; TURN]) -> Claim {
+    Claim { gap, error, cells: std::array::from_fn(|l| cells.get(l).copied().unwrap_or(0)) }
+}
+
+/// A new leader (0) is played once it was tried on half the racks of the move
+/// before it (1). Until then that one is, unless it lies too far behind.
+#[test]
+fn a_new_leader_is_played_once_it_has_caught_up() {
+    let of = |racks: [usize; TURN], behind: f64, third: Claim| answer(&[claim(0., 0., racks), claim(behind, 0.01, [900, 90, 8, 4]), third], 0, 1);
+    let third = claim(0.022, 0.01, [600, 60, 6, 4]);
+    // Level by level: racks at one do not stand in for those at another.
+    for racks in [[900, 90, 8, 0], [900, 90, 3, 4], [900, 44, 8, 4], [449, 90, 8, 4], [1_200, 40, 12, 8]] {
+        assert_eq!(of(racks, 0.02, third), 1, "{racks:?}");
+        assert_eq!(of(racks, 0.03, third), 1, "{racks:?}");
+        // Over three errors behind: the best that has caught up, if one is near.
+        assert_eq!(of(racks, 0.031, third), 2, "{racks:?}");
+        assert_eq!(of(racks, 0.031, claim(0.022, 0.01, [600, 60, 6, 0])), 0, "{racks:?}");
+        assert_eq!(of(racks, 0.031, claim(0.04, 0.01, [900, 90, 8, 4])), 0, "{racks:?}");
+    }
+    // One look behind, and half. The move before it no longer counts.
+    for racks in [[900, 90, 8, 4], [600, 60, 6, 4], [450, 45, 4, 2]] {
+        assert_eq!(of(racks, 0.001, third), 0, "{racks:?}");
+    }
+    // Nothing was tried yet.
+    assert_eq!(answer(&[claim(0., 0., [0; TURN]), claim(0., 0.1, [0; TURN])], 0, 1), 0);
+}
+
+/// While the answer waits for the leader to catch up, another move takes its
+/// place for points only if it is as good, no better, and was asked as much.
+#[test]
+fn points_bring_no_new_leader_back() {
+    use super::points::as_good;
+    let give = crate::player::even::GIVE;
+    // The answer leads: as before, whoever is close.
+    assert!(as_good(give, true, false) && as_good(0., true, true) && !as_good(2. * give, true, true));
+    // It does not: the new leader, a move that looks better, and one level with it.
+    assert!(!as_good(-0.0378, false, false) && !as_good(-0.0373, false, true) && as_good(-give / 2., false, true));
+    assert!(!as_good(0., false, false) && as_good(give, false, true) && !as_good(2. * give, false, true));
+}
+
+/// A leader that has to catch up has work before anything else, also where no
+/// rival is worth another question. Then the plan is empty.
+#[test]
+fn the_plan_lets_a_leader_catch_up_first() {
+    let standing = |gap: f64, cells: [usize; 2]| Standing { gap, noise: [0.2; DEPTH], cells: std::array::from_fn(|l| cells.get(l).copied().unwrap_or(0)), cost: [1.; DEPTH] };
+    let work = |moves: &[Standing]| Plan { moves, lead: 0, apart: [1e-4; DEPTH], first: [8, 6, 4, 4, 4, 4, 4, 4, 4, 4], top: 1, opening: false }.spend(500.).0;
+    let moves = [standing(0., [600, 0]), standing(0.9, [900, 40])];
+    let cells = work(&moves);
+    assert_eq!((cells[0][..2].to_vec(), cells[1]), (vec![900, 40], moves[1].cells));
+    let moves = [standing(0., [900, 40]), standing(0.9, [900, 40])];
+    assert!(work(&moves).iter().zip(&moves).all(|(c, m)| *c == m.cells));
+}
+
+/// The first five moves of position 27 as they stood when the clock cut the
+/// turn at 13 seconds. The leader, J7 with the Q, won 21% of 200 worlds. The
+/// one before it, N15 with the Q, won 48%: it is fourth here.
+#[test]
+fn position_27_plays_the_leader_before_the_new_one() {
+    let moves = [
+        claim(0., 0., [3_084, 40, 135, 0]),
+        claim(0.00011, 0.03598, [10_432, 202, 135, 0]),
+        claim(0.00055, 0.03152, [10_432, 303, 135, 0]),
+        claim(0.03780, 0.03177, [10_432, 454, 135, 0]),
+        claim(0.03998, 0.03386, [10_432, 454, 135, 0]),
+    ];
+    assert_eq!(answer(&moves, 0, 3), 3);
 }
 
 /// Racks past the first thousand are summed up in blocks, in whatever order
@@ -129,6 +307,53 @@ fn an_analysis_goes_on_until_it_is_stopped() {
     }
 }
 
+/// A turn with time to spare looks past the hundred best static moves, which
+/// with a blank can be one bingo in many spellings.
+#[test]
+fn a_long_turn_compares_more_moves() {
+    let place = |n: usize, at: usize| Action::Place(std::array::from_fn(|i| if i < n { (at * 8 + i + 1) as u16 } else { 0 }));
+    let rows: Vec<Row> = (0..2_000).map(|at| (place(if at < 10 || at == 122 { 5 } else { 7 }, at), 0, -(at as f32))).collect();
+    let turn = |ms, threads| {
+        let deadline = Deadline::from(Instant::now() + Duration::from_millis(ms));
+        field::choose(rows.clone(), field::width(threads, Some(&deadline)))
+    };
+    let (short, long) = (turn(500, 4), turn(10_000, 6));
+    assert_eq!((short.len(), long.len()), (100, 1_000));
+    assert!(!short.contains(&rows[122]) && long.contains(&rows[122]));
+    assert_eq!(field::width(6, None), 100);
+}
+
+/// While the search may not end, its plan has work: for rivals level, close
+/// and far behind, on few racks and on many. The first line is a rival the
+/// plan by a normal's tails had done with.
+#[test]
+fn the_plan_has_work_until_the_search_may_end() {
+    assert!(certain(loss(0.105, left_open(0.01, 0.2, 160))) && !certain(doubt(0.105, left_open(0.01, 0.2, 160))));
+    for gap in [0., 0.001, 0.01, 0.03, 0.105, 0.2, 0.4] {
+        for racks in [8, 40, 160, 640, 10_000, 100_000] {
+            let standing = |gap| Standing { gap, noise: [0.2; DEPTH], cells: std::array::from_fn(|l| if l == 0 { racks } else { 0 }), cost: [1.; DEPTH] };
+            let moves = [standing(0.), standing(gap)];
+            let plan = Plan { moves: &moves, lead: 0, apart: [0.01; DEPTH], first: [8; DEPTH], top: 0, opening: false };
+            let (cells, _) = plan.spend(500.);
+            assert!(cells[1][0] > racks || certain(doubt(gap, plan.variance(1, &moves[1].cells))), "{gap} behind on {racks} racks: no work, and the search may not end");
+        }
+    }
+}
+
+/// A search on a clock that ends by itself has no doubt left, by the line its
+/// plan reads.
+#[test]
+fn a_search_that_ends_by_itself_is_certain() {
+    let _alone = alone();
+    let (kwg, view) = small();
+    let klv = crate::leaves::fallback();
+    let first = solve(&kwg, &klv, &view, &Settings { threads: 2, passes: Some(3), ..Default::default() }, |_| ());
+    // The best move and the worst, which is well behind.
+    let only = vec![first.lines[0].action, first.lines.last().unwrap().action];
+    let r = solve(&kwg, &klv, &view, &Settings { threads: 2, only, deadline: Some(Deadline::from(Instant::now() + Duration::from_secs(30))), ..Default::default() }, |_| ());
+    assert!(r.finished && certain(r.doubt), "finished {}, doubt {:e}, gap {} ({})", r.finished, r.doubt, r.lines[1].gap, r.lines[1].gap_se);
+}
+
 /// A search stopped before its first play-out answers the static move: not a
 /// pass, and not a move that empties the bag because deeper levels favour it.
 #[test]
@@ -170,8 +395,22 @@ fn a_short_turn_is_handed_back() {
         assert!(back.elapsed() < Duration::from_secs(1), "{:?}", back.elapsed());
     }
     assert!(!run(1, Some(1)).short && !run(1, None).short);
+    // The thread that goes on with the turn is an ordinary one again, and
+    // stays ahead only where the move comes from here.
+    #[cfg(windows)]
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let board = Arc::new(published::Board::for_root(&case.view));
+            published::with(&board, || {
+                let before = Ahead::now();
+                assert!(run(4, Some(u64::MAX)).short);
+                assert_eq!(Ahead::now(), before);
+                assert!(!run(4, None).short && Ahead::now() > before);
+            });
+        });
+    });
     let soon = |ms| Deadline::from(Instant::now() + Duration::from_millis(ms));
-    assert!(BAGS.into_iter().all(|bag| !has_time(bag, 12, &soon(50)) && has_time(bag, 12, &soon(3_000))));
+    assert!(BAGS.into_iter().all(|bag| !has_time(bag, 12, &soon(30)) && has_time(bag, 12, &soon(3_000))));
 }
 
 /// At the deadline, on a stop and when the turn is handed back, whatever the
@@ -546,7 +785,12 @@ fn bench() {
     for case in chosen() {
         let start = Instant::now();
         let deadline = (passes == 0).then(|| Deadline::from(start + Duration::from_millis(env("MS", 1000) as u64)));
-        let settings = Settings { threads: env("THREADS", 4), deadline, passes: (passes > 0).then_some(passes), max_level: env("LEVEL", TURN - 1), ..Default::default() };
+        // WIDTH: as many moves as that, whatever the time.
+        let only = match env("WIDTH", 0) {
+            0 => Vec::new(),
+            n => field::choose(root_of(&kwg, &klv, &case.view, 0).rows, n).iter().map(|r| r.0).collect(),
+        };
+        let settings = Settings { threads: env("THREADS", 4), deadline, passes: (passes > 0).then_some(passes), max_level: env("LEVEL", TURN - 1), only, ..Default::default() };
         let mut path = Vec::new();
         let r = solve(&kwg, &klv, &case.view, &settings, |r| path.push(json!([r.elapsed.as_millis() as u64, text(r.best().action, r.best().score), (r.doubt * 1e5).round() / 1e5])));
         let lines: Vec<_> = r.lines.iter().take(6).map(|l| json!([text(l.action, l.score), (l.win * 1e4).round() / 1e4, (l.gap * 1e4).round() / 1e4, (l.gap_se * 1e4).round() / 1e4, l.cells])).collect();
@@ -665,5 +909,28 @@ fn dump_ends() {
                 r.wdl.map_or(-1, |o| 1 + o as i32), r.estimate, r.nodes as i32, me as i32])
         });
         rows.into_iter().flatten().for_each(|r| println!("END {}", r.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ")));
+    }
+}
+
+/// How long a turn's list of moves takes, with the rack given and with two
+/// blanks in it.
+#[test]
+#[ignore = "a measurement"]
+fn list_time() {
+    let (kwg, klv) = files();
+    for case in chosen() {
+        let mut line = Vec::new();
+        for blanks in [case.view.rack[26], 2] {
+            let mut view = case.view.clone();
+            while view.rack[26] < blanks {
+                let t = (0..26).find(|&t| view.rack[t] > 0).unwrap();
+                view.rack[t] -= 1;
+                view.rack[26] += 1;
+            }
+            let start = Instant::now();
+            let n = root_of(&kwg, &klv, &view, 0).rows.len();
+            line.push(json!([blanks, n, start.elapsed().as_micros() as u64]));
+        }
+        println!("LIST {}", json!({"at": case.at, "list": line}));
     }
 }

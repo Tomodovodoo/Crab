@@ -139,6 +139,13 @@ class Session(unittest.TestCase):
         self.assertTrue(all(isinstance(m, str) for m in b["lines"][0]["pv"]))
         if b["best_proved"]:
             self.assertTrue(b["complete_field"])
+            # The best move is proved before the others have their own values.
+            self.assertTrue(b["lines"][0]["exact"])
+            self.assertTrue(all(l["exact"] != l["no_better"] for l in b["lines"]))
+        # At an empty bag `exact` has the margin in it.
+        self.assertTrue(all(l["exact"] == l["spread_exact"] <= l["win_exact"] for l in b["lines"]))
+        self.assertEqual(b["stop"] == "exact", b["done"])
+        if b["done"]:
             self.assertTrue(all(l["exact"] for l in b["lines"]))
         for l in b["lines"]:
             self.assertTrue(l["valued"])

@@ -1,5 +1,69 @@
 # Changelog
 
+## 0.2.2
+
+Crab analyses endgames much faster, uses more of its clock, and no longer forgets the opponent's
+last move in some analyses. How it plays against other engines is in the
+[release notes](https://github.com/Tomodovodoo/Crab/releases/tag/v0.2.2).
+
+### Playing and analysing
+
+- **An endgame analysis is much faster.** With the bag empty it now uses the solver that Crab plays
+  its own turns with, and works on the best move first. Over 40 endings it proved the best move in
+  0.02 seconds in the middle case, where 0.2.1 took 1.1. Within ten seconds it proved all 40, and
+  0.2.1 proved 25.
+- **An analysis with 8 to 14 tiles in the bag no longer loses the opponent's last move.** 0.2.0 and 0.2.1
+  could lose what that move says about the opponent's tiles and deal them at random, without saying
+  so. It happened to the CPU's part of a long analysis on the GPU, and to an analysis asked for while
+  the word list was still loading. Moves that Crab plays in a game were not affected.
+- **Crab says when it does not know the opponent's last move.** It guesses their tiles from that move.
+  For a position without it, every turn and every analysis now tells you that the tiles are dealt at
+  random. Load the game, or add the move to the position with `-lm`.
+- **Crab uses more of its clock.** A turn no longer ends early because one move is far ahead, and
+  less time is kept for turns that need little. In games of 60 seconds about a quarter of the time
+  was left over; in our six test games it is now about a tenth.
+- **The last stage of a longer turn gets further.** With 8 to 17 tiles in the bag it played about
+  one and a half times as many games in the same time, in a few test turns.
+- **At 5 to 7 tiles in the bag a turn that is cut off no longer jumps to a new move** that it had
+  hardly looked at. The move before it stays until the new one is checked as well as its rivals.
+- **Decided games are played for points**, where that gives up no chance to win.
+- **A lost ending with one tile in the bag gets a last look.** When every other move is proved lost,
+  Crab now solves the draws from which the last one could still win. If those are lost too, it plays
+  for the best score.
+- **A turn that goes wrong keeps what it had found.** When the GPU fails, a search fails or the
+  networks are still loading, Crab answers with the best move it had worked out, and no longer with
+  the best-looking one.
+- `crab bench` prints another signature than 0.2.1, because the engine plays other moves.
+- **Macondo's shell shows a solved endgame as exact.** When Crab had solved every move in time, it
+  showed the right line and called it "estimated at the search's depth". Older versions do that too.
+
+### For programs that read Crab's analysis
+
+- **`x-crab-stop`** now stands before the move in SIU's `info endgame` lines, no longer at their end.
+- **`x-crab-no-last-move`** is a new notice, in JSON and in SIU, for a position without the opponent's
+  last move. Send that move with every position.
+- **`rack_model`** is new in each report and turn: what dealt the opponent's tiles. In SIU,
+  `x-crab-rackmodel` in the provenance line now means the same, and no longer the model that is set.
+- **`win_exact`** is new in each line (SIU `x-crab-winexact 1`): the win, draw or loss is proved.
+- **`spread_exact`** is new in each line (SIU `x-crab-spreadexact 1`): the final spread is solved. With
+  tiles in the bag that never happens. New programs should read these two. `exact` keeps its meaning,
+  and with tiles in the bag it never spoke for the spread.
+- **`no_better`** is new in each line: with the bag empty, the move is proved no better than the best
+  one, while its own value is still an estimate.
+- **`best_proved`** can come sooner with the bag empty: as soon as the best move and its margin are
+  proved, and not only when every move is solved. `done` still waits for all of them.
+
+### Known limits
+
+- With 18 or more tiles in the bag, a rollout can search the opponent's reply and leave your own
+  answer to static play. A fix is being tested; it did not change a move in 28 test turns.
+- An analysis of a fraction of a second at 8 to 14 tiles, on few threads, can end before the
+  opponent's last move is read. It then deals their tiles at random, and still names the usual model.
+- An analysis at 8 to 14 tiles that is stopped right after it began, on a slow or busy computer, can
+  take a second or two to stop.
+- With 1 to 4 tiles in the bag, when every other move is proved lost, an analysis may end without
+  calling the best move proved. It then gives `stop` as the reason, though nobody stopped it.
+
 ## 0.2.1
 
 One fix, for a fault that came with 0.2.0. If you use Crab for endgames, take this version.

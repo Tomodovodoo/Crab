@@ -19,7 +19,7 @@ use crate::movegen::{Action, Kwg, Prepared};
 use crate::player::{View, count};
 use std::{
     cmp::Ordering,
-    sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
+    sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering as AtomicOrdering}},
     time::Instant,
 };
 
@@ -34,6 +34,7 @@ mod replies;
 mod rows;
 mod shelf;
 mod spell;
+mod strips;
 mod table;
 mod tiles;
 mod wait;
@@ -76,11 +77,10 @@ pub struct Solution {
     /// lane walks, lanes from the shelf, lanes from the mover's last
     /// position, table probes, table hits that returned a value.
     pub stats: [u64; 8],
-    /// Microseconds (threaded WDL only): the latest search thread's return
-    /// past `deadline`, the longest time any thread spent releasing its
-    /// solver, the end of the whole call past `deadline`, the latest a thread
-    /// noticed the deadline past it, and the longest a thread took from
-    /// noticing to returning.
+    /// Microseconds (threaded WDL only), all of the caller's own searcher: its
+    /// return past `deadline`, what it took to release it, the end of the call
+    /// past `deadline`, when it noticed the deadline past it, and how long it
+    /// took from there to returning.
     pub lag_us: [u64; 5],
 }
 
@@ -94,6 +94,11 @@ const FAST_OUT_LEAD: i32 = 8;
 const WORTH: usize = 3;
 /// Replies looked at for one position.
 const LOOKS: usize = 2;
+
+/// Whether every move answered by a look is searched as well. That changes
+/// what the table holds and how many nodes are counted.
+#[cfg(test)]
+static CHECKS: AtomicBool = AtomicBool::new(false);
 
 /// What a glance at the next moves found.
 enum Glance {
@@ -125,16 +130,139 @@ struct Clock<'k> {
     out_of_time: bool,
     /// When the clock or a stop flag ended the search.
     noticed: Option<Instant>,
+    /// The question a spread search is at: is the value more than this? It
+    /// ends when another thread has the answer.
+    asked: Option<(&'k Bounds, i32)>,
+    answered: bool,
 }
+
+/// What is proven of a root's spread, for all its searchers. No lock: whoever
+/// held one might not get a processor.
+struct Bounds {
+    low: std::sync::atomic::AtomicI32,
+    high: std::sync::atomic::AtomicI32,
+    /// The values behind `low` and their moves, each there before `low` is.
+    found: Box<[OnceLock<(i32, Row)>]>,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+impl Bounds {
+    /// Far more than there are questions in a search.
+    const ROOM: usize = 1024;
+
+    fn new() -> Self {
+        Self { low: (-i32::MAX).into(), high: i32::MAX.into(), found: (0..Self::ROOM).map(|_| OnceLock::new()).collect(), next: 0.into() }
+    }
+    fn get(&self) -> (i32, i32) {
+        (self.low.load(AtomicOrdering::Acquire), self.high.load(AtomicOrdering::Relaxed))
+    }
+    fn raise(&self, value: i32, row: Row) {
+        if value > self.low.load(AtomicOrdering::Relaxed)
+            && let Some(slot) = self.found.get(self.next.fetch_add(1, AtomicOrdering::Relaxed))
+        {
+            _ = slot.set((value, row));
+            self.low.fetch_max(value, AtomicOrdering::Release);
+        }
+    }
+    /// The move that is worth `low` or more.
+    fn best(&self) -> Option<Row> {
+        self.found.iter().filter_map(OnceLock::get).max_by_key(|f| f.0).map(|f| f.1)
+    }
+    fn answers(&self, alpha: i32) -> bool {
+        let (low, high) = self.get();
+        low > alpha || high <= alpha
+    }
+}
+
+/// One position for several searchers, who own together what they work on. The
+/// caller is one of them and waits for none: on a full machine a helper may
+/// not run for seconds. It sees `stop` at its next look and ends.
+struct Race {
+    kwg: Kwg,
+    pool: Pool,
+    table: Arc<SharedTable>,
+    /// Positions being expanded, by key.
+    busy: Box<[std::sync::atomic::AtomicU64]>,
+    view: View,
+    deadline: Instant,
+    node_cap: u64,
+    stop: AtomicBool,
+    bounds: Bounds,
+    /// A helper's proof of who wins.
+    won: OnceLock<Solution>,
+    /// Nodes and leaves of the helpers that have ended.
+    work: [std::sync::atomic::AtomicU64; 2],
+}
+
+impl Race {
+    fn start(table: &Arc<SharedTable>, kwg: &Kwg, view: &View, deadline: Instant, node_cap: u64, helpers: usize, help: fn(&Race) -> Solution) -> Arc<Self> {
+        let race = Arc::new(Self {
+            kwg: kwg.clone(),
+            pool: pool_of(view),
+            table: table.clone(),
+            busy: (0..1 << 16).map(|_| Default::default()).collect(),
+            view: view.clone(),
+            deadline,
+            node_cap,
+            stop: AtomicBool::new(false),
+            bounds: Bounds::new(),
+            won: OnceLock::new(),
+            work: Default::default(),
+        });
+        for _ in 0..helpers {
+            let race = race.clone();
+            // Without this one the others do.
+            _ = std::thread::Builder::new().spawn(move || {
+                #[cfg(test)]
+                if ASLEEP.load(AtomicOrdering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
+                // It may come when all is over.
+                if race.stop.load(AtomicOrdering::Relaxed) || Instant::now() >= race.deadline {
+                    return;
+                }
+                let s = help(&race);
+                race.work[0].fetch_add(s.nodes, AtomicOrdering::Relaxed);
+                race.work[1].fetch_add(s.leaves, AtomicOrdering::Relaxed);
+            });
+        }
+        race
+    }
+
+    /// A searcher, who ends with the race or, as the caller at the spread,
+    /// goes on to write its line down.
+    fn solver(&self, ends: bool) -> Solver<'_> {
+        Solver::new(&self.kwg, &self.pool, self.deadline, &self.table, ends.then_some(&self.stop), Some(&self.busy))
+    }
+
+    /// Lets the helpers go and adds the work of those that have ended.
+    fn finish(&self, s: &mut Solution) {
+        self.stop.store(true, AtomicOrdering::Relaxed);
+        s.nodes += self.work[0].load(AtomicOrdering::Relaxed);
+        s.leaves += self.work[1].load(AtomicOrdering::Relaxed);
+    }
+}
+
+/// Helpers get no processor for two seconds.
+#[cfg(test)]
+static ASLEEP: AtomicBool = AtomicBool::new(false);
 
 impl Clock<'_> {
     /// Sticky once the deadline passes; reads the clock once per 64 calls.
     fn expired(&mut self) -> bool {
+        if self.answered {
+            return true;
+        }
         if !self.out_of_time {
             self.ticks = self.ticks.wrapping_add(1);
             if self.ticks & 63 == 0 {
+                if self.asked.is_some_and(|(bounds, alpha)| bounds.answers(alpha)) {
+                    self.answered = true;
+                    return true;
+                }
+                // A helper puts its proof there before it stops the others.
                 let now = Instant::now();
-                if now >= self.deadline || self.stops.iter().flatten().any(|f| f.load(AtomicOrdering::Relaxed)) || crate::player::published::answered() {
+                if now >= self.deadline || self.stops.iter().flatten().any(|f| f.load(AtomicOrdering::Acquire)) || crate::player::published::answered() {
                     self.out_of_time = true;
                     self.noticed = Some(now);
                 }
@@ -207,6 +335,18 @@ pub fn fixed_stop_in(table: &Table, kwg: &Kwg, view: &View, until: Instant, node
     if spread { solver.spread(view,nodes) } else { solver.wdl(view,nodes) }
 }
 
+/// The exact spread, or who wins, by `threads` searchers on a caller-owned
+/// table. It ends when `stop` is set, as at `deadline`. `node_cap` applies to
+/// each thread, the writing of the line included.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_stop_in(table: &Table, kwg: &Kwg, view: &View, deadline: Instant, node_cap: u64, threads: usize, spread: bool, stop: &AtomicBool) -> Solution {
+    match (threads, spread) {
+        (0 | 1, _) => fixed_stop_in(table, kwg, view, deadline, node_cap, spread, Some(stop)),
+        (_, true) => spread_threads(&table.0, kwg, view, deadline, node_cap, threads, Some(stop)),
+        (_, false) => wdl_threads(&table.0, kwg, view, deadline, node_cap, threads, Some(stop)),
+    }
+}
+
 /// WDL with `threads` searchers sharing one table and the same move order.
 /// A searcher postpones a non-first child that another searcher is in
 /// (simplified ABDADA), so they split the work at nodes where every move must
@@ -219,8 +359,8 @@ pub fn solve_wdl_threads(
     node_cap: u64,
     threads: usize,
 ) -> Solution {
-    let table = SharedTable::for_budget(deadline, node_cap, threads);
-    wdl_threads(&table, kwg, view, deadline, node_cap, threads)
+    let table = Arc::new(SharedTable::for_budget(deadline, node_cap, threads));
+    wdl_threads(&table, kwg, view, deadline, node_cap, threads, None)
 }
 
 /// `solve_wdl_threads` on a caller-owned table, which may outlive the call
@@ -234,7 +374,7 @@ pub fn solve_wdl_threads_in(
     node_cap: u64,
     threads: usize,
 ) -> Solution {
-    wdl_threads(&table.0, kwg, view, deadline, node_cap, threads)
+    wdl_threads(&table.0, kwg, view, deadline, node_cap, threads, None)
 }
 
 /// Certified match result, from the mover's side, after `row` at an empty
@@ -265,7 +405,7 @@ pub fn wdl_after(
     if s.terminal {
         return Some((s.scores[0] - s.scores[1]).cmp(&0));
     }
-    wdl_threads(&table.0, kwg, &s.reply_view(), deadline, u64::MAX, threads)
+    wdl_threads(&table.0, kwg, &s.reply_view(), deadline, u64::MAX, threads, None)
         .wdl
         .map(Ordering::reverse)
 }
@@ -279,6 +419,28 @@ pub fn solve_spread_in(
     node_cap: u64,
 ) -> Solution {
     Solver::new(kwg, &pool_of(view), deadline, &table.0, None, None).spread(view, node_cap)
+}
+
+/// `solve_spread_in` by `threads` searchers. From two on they share the table
+/// and what is proven of the spread so far, and ask whether it is more than a
+/// number in place of what it is; `node_cap` applies to each. One searcher
+/// proves more with an open window.
+pub fn solve_spread_threads_in(table: &Table, kwg: &Kwg, view: &View, deadline: Instant, node_cap: u64, threads: usize) -> Solution {
+    if threads <= 1 {
+        return solve_spread_in(table, kwg, view, deadline, node_cap);
+    }
+    spread_threads(&table.0, kwg, view, deadline, node_cap, threads, None)
+}
+
+fn spread_threads(table: &Arc<SharedTable>, kwg: &Kwg, view: &View, deadline: Instant, node_cap: u64, threads: usize, stop: Option<&AtomicBool>) -> Solution {
+    let race = Race::start(table, kwg, view, deadline, node_cap, threads.saturating_sub(1), |race| race.solver(true).narrow(&race.view, race.node_cap, &race.bounds, false));
+    let mut lead = race.solver(false);
+    lead.clock.stops[1] = stop;
+    lead.pv_within_deadline = stop.is_some();
+    let mut s = lead.narrow(view, node_cap, &race.bounds, true);
+    drop(lead);
+    race.finish(&mut s);
+    s
 }
 
 /// One collection budget including PV extraction. A short WDL probe gives
@@ -320,60 +482,46 @@ fn proven(s: &Solution) -> bool {
 }
 
 fn wdl_threads(
-    table: &SharedTable,
+    table: &Arc<SharedTable>,
     kwg: &Kwg,
     view: &View,
     deadline: Instant,
     node_cap: u64,
     threads: usize,
+    stop: Option<&AtomicBool>,
 ) -> Solution {
-    let pool = &pool_of(view);
     if threads <= 1 {
-        return Solver::new(kwg, pool, deadline, table, None, None).wdl(view, node_cap);
+        return Solver::new(kwg, &pool_of(view), deadline, table, stop, None).wdl(view, node_cap);
     }
     let past = |t: Instant| t.saturating_duration_since(deadline).as_micros() as u64;
-    let stop = AtomicBool::new(false);
-    let busy: Box<[std::sync::atomic::AtomicU64]> =
-        (0..1 << 16).map(|_| Default::default()).collect();
-    // Search, then free the solver; report when each happened.
-    let run = |stop: &AtomicBool, busy: &[std::sync::atomic::AtomicU64]| {
-        let mut solver = Solver::new(kwg, pool, deadline, table, Some(stop), Some(busy));
-        let r = solver.wdl(view, node_cap);
-        let returned = Instant::now();
-        if r.wdl.is_some() || crate::player::published::answered() {
-            stop.store(true, AtomicOrdering::Relaxed);
+    let race = Race::start(table, kwg, view, deadline, node_cap, threads - 1, |race| {
+        let r = race.solver(true).wdl(&race.view, race.node_cap);
+        if r.wdl.is_some() {
+            _ = race.won.set(r.clone());
+            race.stop.store(true, AtomicOrdering::Release);
         }
-        let noticed = solver.clock.noticed;
-        drop(solver);
-        (r, returned, returned.elapsed(), noticed)
-    };
-    let mut result = std::thread::scope(|scope| {
-        let (stop, busy) = (&stop, &busy[..]);
-        let helpers: Vec<_> = (1..threads)
-            .map(|_| scope.spawn(move || run(stop, busy)))
-            .collect();
-        let (mut result, mut last, mut free, noticed) = run(stop, busy);
-        let mut late = noticed.map_or(0, past);
-        let mut unwind = noticed.map_or(0, |n| last.saturating_duration_since(n).as_micros() as u64);
-        let (mut nodes, mut leaves) = (result.nodes, result.leaves);
-        for h in helpers {
-            let (r, returned, freed, noticed) = h.join().expect("search thread");
-            nodes += r.nodes;
-            leaves += r.leaves;
-            last = last.max(returned);
-            free = free.max(freed);
-            late = late.max(noticed.map_or(0, past));
-            unwind = unwind.max(noticed.map_or(0, |n| returned.saturating_duration_since(n).as_micros() as u64));
-            if result.wdl.is_none() && r.wdl.is_some() {
-                result = r;
-            }
-        }
-        result.nodes = nodes;
-        result.leaves = leaves;
-        result.lag_us = [past(last), free.as_micros() as u64, 0, late, unwind];
-        result
+        r
     });
-    result.lag_us[2] = past(Instant::now());
+    let mut solver = race.solver(true);
+    solver.clock.stops[1] = stop;
+    let mut result = solver.wdl(view, node_cap);
+    let returned = Instant::now();
+    let noticed = solver.clock.noticed;
+    drop(solver);
+    let free = returned.elapsed();
+    if result.wdl.is_none() && let Some(won) = race.won.get() {
+        // Its work is among that of the helpers.
+        let (nodes, leaves) = (result.nodes, result.leaves);
+        result = Solution { nodes, leaves, ..won.clone() };
+    }
+    race.finish(&mut result);
+    result.lag_us = [
+        past(returned),
+        free.as_micros() as u64,
+        past(Instant::now()),
+        noticed.map_or(0, past),
+        noticed.map_or(0, |n| returned.saturating_duration_since(n).as_micros() as u64),
+    ];
     // A helper's proof, posted from this thread (helpers have no board).
     post_iteration(view, &result, result.best, proven(&result));
     result
@@ -465,7 +613,7 @@ impl<'k> Solver<'k> {
             hopeless: false,
             guesses: false,
             lists,
-            clock: Clock { deadline, stops, ticks: 0, out_of_time: false, noticed: None },
+            clock: Clock { deadline, stops, ticks: 0, out_of_time: false, noticed: None, asked: None, answered: false },
             pv_within_deadline: false,
             pv_node_limit: None,
             pv: Vec::new(),
@@ -519,7 +667,7 @@ impl<'k> Solver<'k> {
     }
 
     /// The next move that needs a position of its own. Those before it are
-    /// answered here: known outs or a known reply that leaves one tile
+    /// answered here: known outs or a known reply with a way out behind it
     /// refute them, and `best` holds what they are worth at most.
     #[allow(clippy::too_many_arguments)]
     fn glance(
@@ -557,7 +705,7 @@ impl<'k> Solver<'k> {
                 continue;
             }
             let child = state.after(m);
-            let Some(reply) = replies.after(m.play).filter(|r| r.leave.count() == 1 && (r.score != 0 || child.scoreless < 4)) else {
+            let Some(reply) = replies.after(m.play).filter(|r| (r.score != 0 || child.scoreless < 4)) else {
                 break Glance::Try(m);
             };
             let k = match looks.iter().position(|l| l.reply == reply.play) {
@@ -573,17 +721,32 @@ impl<'k> Solver<'k> {
                     let mut racks = state.racks;
                     racks[1 - me] = reply.leave;
                     let here = Position { racks, turn: me, spread: 0, scoreless: 0 };
+                    let mut look = self.spare.pop().unwrap_or_else(Look::new);
+                    if reply.leave.count() == 1 {
+                        board.settle();
+                        look.drop_one(board, self.pool.tile(reply.leave.bits));
+                    } else {
+                        let they = Position { racks, turn: 1 - me, spread: 0, scoreless: 0 };
+                        self.lists.skip(list + 1);
+                        if self.lists.moves_for(self.pool, board, &they, list + 3, i32::MAX, false, &mut self.clock, true).is_none() {
+                            board.pop(reply.play, mark);
+                            break Glance::Stop;
+                        }
+                        look.drop_all(board, self.lists.rows(list + 3), reply.leave.bits);
+                    }
                     if self.lists.moves_for(self.pool, board, &here, list + 2, i32::MAX, false, &mut self.clock, true).is_none() {
                         board.pop(reply.play, mark);
                         break Glance::Stop;
                     }
-                    let mut look = self.spare.pop().unwrap_or_else(Look::new);
                     look.read(self.pool, board, &self.lists, list + 2, &here, reply.play);
                     looks.push(look);
                     on = Some((looks.len() - 1, mark));
                     looks.len() - 1
                 }
             };
+            if looks[k].mute(m.leave.count()) {
+                break Glance::Try(m);
+            }
             if on.as_ref().is_none_or(|o| o.0 != k) {
                 if let Some((k, mark)) = on.take() {
                     board.pop(looks[k].reply, mark);
@@ -603,7 +766,7 @@ impl<'k> Solver<'k> {
             *index += 1;
             let value = so_far + most;
             #[cfg(test)]
-            {
+            if CHECKS.load(AtomicOrdering::Relaxed) {
                 let next = child.after(Move { play: reply.play, score: reply.score, swing: 0, leave: reply.leave });
                 let mark = (!m.play.is_pass()).then(|| board.push(m.play));
                 self.lists.skip(list + 1);
@@ -642,17 +805,16 @@ impl<'k> Solver<'k> {
         {
             return Some(next.spread + hit.swing);
         }
-        let mut wait = std::mem::take(&mut self.waits[list - 1]);
+        let wait = &mut self.waits[list - 1];
         if !wait.ready {
-            wait.read(&self.lists, list, state.racks[state.turn]);
+            wait.read(self.pool, board, &self.lists, list, state.racks[state.turn]);
         }
         self.nodes += 1;
         let points = i32::from(state.racks[1 - state.turn].points);
         let most = wait.most(&mut self.lists, self.pool, board, list + 2, m, points, alpha.saturating_sub(next.spread));
-        self.waits[list - 1] = wait;
         let value = next.spread + most?;
         #[cfg(test)]
-        {
+        if CHECKS.load(AtomicOrdering::Relaxed) {
             let mark = board.push(m.play);
             self.lists.skip(list + 1);
             let cap = std::mem::replace(&mut self.cap, u64::MAX);
@@ -1341,6 +1503,100 @@ impl<'k> Solver<'k> {
         }
     }
 
+    /// The exact spread by questions of yes or no: is it more than this? The
+    /// first is about what the shallow searches expect.
+    fn narrow(&mut self, view: &View, node_cap: u64, bounds: &'k Bounds, lead: bool) -> Solution {
+        let (mut board, root) = self.setup(view);
+        let terminal_depth = root.last_depth();
+        let (fallback, candidates) = self.fallback(&mut board, root);
+        let mut s = self.solution(fallback, candidates, root.spread);
+        s.pv.clear();
+        let (mut depth, mut budget, mut step, mut up) = (1, 2048u64, 1, None);
+        'all: loop {
+            let id_cap = if depth == 1 { node_cap } else { self.nodes.saturating_add(budget / 4).min(node_cap) };
+            let completed = self.iterate(&mut board, root, depth, id_cap, &mut s);
+            match completed {
+                Some(true) => {
+                    let row = self.hint[0];
+                    bounds.high.fetch_min(s.estimate, AtomicOrdering::Relaxed);
+                    bounds.raise(s.estimate, row);
+                    break;
+                }
+                Some(false) => {
+                    depth += 1;
+                    if lead {
+                        post_iteration(view, &s, s.best, false);
+                    }
+                }
+                None => {}
+            }
+            if s.pv.is_empty() {
+                s.pv = actions(&[fallback]);
+                self.hint = vec![fallback];
+            }
+            if self.clock.out_of_time || self.nodes >= node_cap {
+                break;
+            }
+            loop {
+                let (low, high) = bounds.get();
+                if low >= high {
+                    break 'all;
+                }
+                let least = match up {
+                    _ if low == -i32::MAX && high == i32::MAX => s.estimate,
+                    _ if low == -i32::MAX => high - step + 1,
+                    _ if high == i32::MAX => low + step,
+                    _ => low + (high - low + 1) / 2,
+                };
+                let alpha = least - 1;
+                self.cap = self.nodes.saturating_add(budget).min(node_cap);
+                self.horizon_visits = 0;
+                self.clock.asked = Some((bounds, alpha));
+                let hint = std::mem::take(&mut self.hint);
+                let searched = self.visit::<true>(&mut board, root, terminal_depth, alpha, least, &hint);
+                self.hint = hint;
+                self.clock.asked = None;
+                let answered = std::mem::take(&mut self.clock.answered);
+                match searched {
+                    Some((value, line)) => {
+                        assert_eq!(self.horizon_visits, 0, "terminal depth reached a horizon");
+                        let above = value > alpha;
+                        if above {
+                            bounds.raise(value, line[0]);
+                            if lead {
+                                s.best = (line[0].0.action(), line[0].1);
+                                post_iteration(view, &s, s.best, false);
+                            }
+                        } else {
+                            bounds.high.fetch_min(value, AtomicOrdering::Relaxed);
+                        }
+                        step = if up == Some(above) { 2 * step } else { 1 };
+                        up = Some(above);
+                    }
+                    None if answered => {}
+                    None => break,
+                }
+            }
+            if self.clock.out_of_time || self.nodes >= node_cap {
+                break;
+            }
+            budget = budget.saturating_mul(4);
+        }
+        if lead {
+            let (low, high) = bounds.get();
+            if low > -i32::MAX {
+                let row = bounds.best().expect("a move behind each value");
+                s.best = (row.0.action(), row.1);
+            }
+            if low >= high {
+                s.depth = terminal_depth;
+                self.certify(&mut board, root, low, terminal_depth, &mut s);
+                post_iteration(view, &s, s.best, proven(&s));
+            }
+        }
+        self.finish(s)
+    }
+
     fn spread(&mut self, view: &View, node_cap: u64) -> Solution {
         let (mut board, root) = self.setup(view);
         let terminal_depth = root.last_depth();
@@ -1473,11 +1729,141 @@ mod tests {
         }
     }
 
+    /// The caller answers in time and right while its helpers do not run.
+    #[test]
+    #[ignore = "requires CRAB_KWG"]
+    fn a_caller_waits_for_no_searcher() {
+        let lex = Kwg::from_bytes(&std::fs::read(std::env::var("CRAB_KWG").unwrap()).unwrap()).unwrap();
+        /// Awake again however this test ends.
+        struct Asleep;
+        impl Drop for Asleep {
+            fn drop(&mut self) {
+                ASLEEP.store(false, AtomicOrdering::Relaxed);
+            }
+        }
+        ASLEEP.store(true, AtomicOrdering::Relaxed);
+        let _asleep = Asleep;
+        let table = Table::new(1 << 15);
+        for (tiles, ms) in [(5, 500), (14, 50)] {
+            for view in (1..).filter_map(|seed| small_endgame(&lex, seed, tiles)).take(4) {
+                let exact = (tiles == 5).then(|| state_value(&lex, &view));
+                table.clear();
+                let begun = Instant::now();
+                let until = begun + Duration::from_millis(ms);
+                let s = spread_threads(&table.0, &lex, &view, until, u64::MAX, 4, None);
+                let w = wdl_threads(&table.0, &lex, &view, until + Duration::from_millis(ms), u64::MAX, 4, None);
+                // Two seconds is what a helper sleeps.
+                assert!(begun.elapsed() < Duration::from_millis(1700), "{:?}", begun.elapsed());
+                if let Some(exact) = exact {
+                    assert_eq!((s.spread, w.wdl), (Some(exact), Some(exact.cmp(&0))));
+                }
+            }
+        }
+    }
+
+    /// The final spread by plain minimax.
+    fn state_value(lex: &Kwg, view: &View) -> i32 {
+        view.scores[0] - view.scores[1] + future(&state(lex, view), &mut Memo::new())
+    }
+
+    /// Every number of searchers finds the exact spread and a whole line.
+    fn assert_threads_agree(lex: &Kwg, view: &View, target: i32, seed: u64) {
+        for threads in [2, 3, 12] {
+            let table = Table::new(1 << 15);
+            let s = spread_threads(&table.0, lex, view, Instant::now() + Duration::from_secs(60), u64::MAX, threads, None);
+            assert_eq!(s.spread, Some(target), "seed {seed} spread on {threads} threads");
+            assert!(s.pv_complete, "seed {seed} line on {threads} threads");
+            let mut line = state(lex, view);
+            for &(action, score) in &s.pv {
+                assert!(!line.terminal, "seed {seed} line overruns settlement");
+                line.play(action, score, &mut Rng(0));
+            }
+            assert!(line.terminal && line.scores[0] - line.scores[1] == target, "seed {seed} line value on {threads} threads");
+        }
+    }
+
+    /// The same where one side cannot play: tiles that fit nowhere on the
+    /// board are put on the other rack.
+    #[test]
+    #[ignore = "requires CRAB_KWG"]
+    fn a_side_alone_matches_exhaustive_minimax() {
+        let lex = Kwg::from_bytes(&std::fs::read(std::env::var("CRAB_KWG").unwrap()).unwrap()).unwrap();
+        let wanted: usize = std::env::var("CRAB_BRUTE_POSITIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+        let most: usize = std::env::var("CRAB_BRUTE_TILES").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+        // By how many tiles are stuck, and how often some play lets them in.
+        let (mut checked, mut let_in, mut seed) = ([0; 4], 0, 0u64);
+        while checked.iter().sum::<usize>() < wanted {
+            seed += 1;
+            let Some(mut view) = small_endgame(&lex, seed, 10) else { continue };
+            let mut rng = Rng::new(seed);
+            let mut pick = |n: usize| (rng.next() % n as u64) as usize;
+            while count(&view.rack) > most {
+                let t = pick(27);
+                view.rack[t] = view.rack[t].saturating_sub(1);
+            }
+            if count(&view.rack) < 3 {
+                continue;
+            }
+            if seed % 5 == 0 {
+                let t = (0..26).find(|&t| view.rack[t] > 0).expect("a tile");
+                view.rack[t] -= 1;
+                view.rack[26] += 1;
+            }
+            let stuck = 1 + pick(3);
+            let idle = |rack: &Rack| crate::movegen::generate(&lex, &view.board, &[*rack], 0).iter().all(|r| r.action == Action::Pass);
+            let mut theirs = [0; 27];
+            for _ in 0..40 {
+                let t = pick(26);
+                theirs[t] += 1;
+                if !idle(&theirs) {
+                    theirs[t] -= 1;
+                }
+                if count(&theirs) == stuck {
+                    break;
+                }
+            }
+            if count(&theirs) == 0 || (0..26).any(|t| theirs[t] + view.rack[t] > 6) {
+                continue;
+            }
+            (view.unseen, view.opponent_rack_size) = (theirs, count(&theirs));
+            let reference = future(&state(&lex, &view), &mut Memo::new());
+            let opened = crate::movegen::generate(&lex, &view.board, &[view.rack], 0).iter().any(|r| {
+                let mut child = state(&lex, &view);
+                child.play(r.action, r.score, &mut Rng(0));
+                crate::movegen::generate(&lex, &child.board, &[theirs], 0).iter().any(|r| r.action != Action::Pass)
+            });
+            let_in += usize::from(opened);
+            for target in [-1, 0, 1, 37] {
+                view.scores = [target - reference, 0];
+                let deadline = Instant::now() + Duration::from_secs(60);
+                let spread = solve_spread(&lex, &view, deadline, u64::MAX);
+                assert_eq!(spread.spread, Some(target), "seed {seed} spread");
+                assert!(spread.pv_complete, "seed {seed} line");
+                let mut line = state(&lex, &view);
+                for &(action, score) in &spread.pv {
+                    assert!(!line.terminal, "seed {seed} line overruns settlement");
+                    line.play(action, score, &mut Rng(0));
+                }
+                assert!(line.terminal && line.scores[0] - line.scores[1] == target, "seed {seed} line value");
+                let wdl = solve_wdl(&lex, &view, deadline, u64::MAX);
+                assert_eq!(wdl.wdl, Some(target.cmp(&0)), "seed {seed} wdl");
+                // And with the stuck side to move.
+                let theirs = View { rack: view.unseen, unseen: view.rack, opponent_rack_size: count(&view.rack), scores: [0, target - reference], ..view.clone() };
+                let theirs = solve_spread(&lex, &theirs, deadline, u64::MAX);
+                assert_eq!(theirs.spread, Some(-target), "seed {seed} the stuck side");
+                assert_threads_agree(&lex, &view, target, seed);
+            }
+            checked[count(&theirs)] += 1;
+        }
+        eprintln!("one, two and three tiles stuck: {:?}; let in by some play: {let_in}", &checked[1..]);
+    }
+
     /// v2 against exhaustive minimax and v1 on small real endgames, with the
     /// scoreboard set so that the exact value lands on -1, 0 and +1.
     #[test]
     #[ignore = "requires CRAB_KWG"]
     fn v2_matches_exhaustive_minimax_on_small_endgames() {
+        CHECKS.store(true, AtomicOrdering::Relaxed);
         let lex =
             Kwg::from_bytes(&std::fs::read(std::env::var("CRAB_KWG").unwrap()).unwrap()).unwrap();
         let positions: usize = std::env::var("CRAB_BRUTE_POSITIONS")
@@ -1528,6 +1914,7 @@ mod tests {
                     Some(target.cmp(&0)),
                     "seed {seed} two-thread wdl"
                 );
+                assert_threads_agree(&lex, &view, target, seed);
                 let old = super::super::solve(&lex, &view, deadline);
                 assert!(old.solved && old.spread == target, "seed {seed} v1");
                 // The certified best move keeps the certified outcome.

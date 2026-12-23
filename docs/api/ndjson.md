@@ -44,7 +44,7 @@ silently ignored it.
 When it starts, Crab writes `hello` before it reads anything:
 
 ```json
-{"type":"hello","protocol_version":1,"engine":"crab","version":"0.2.1","champion":"crab-deep-v2","lexicon":"NWL23","engines":["crab-deep-v2","crab-deep-hybrid"],"commands":["isready","set","position","gen","go","play","stop","quit"]}
+{"type":"hello","protocol_version":1,"engine":"crab","version":"0.2.2","champion":"crab-deep-v2","lexicon":"NWL23","engines":["crab-deep-v2","crab-deep-hybrid"],"commands":["isready","set","position","gen","go","play","stop","quit"]}
 ```
 
 `crab json` loads no word lists before `hello`. A lexicon is loaded the first
@@ -69,7 +69,7 @@ and `threads`), as UCI engines load on `isready`; sent before any
 `position`, it also reads the session's word lists, and fetches them if need be. A host should send
 it after the first `position` of a game, and after changing `engine`, before
 a clocked `play`: a `play` whose time runs out while the player is
-still loading answers the best static move. With a rack model that uses
+still loading answers what the CPU's analysis found meanwhile. With a rack model that uses
 RackNet V2 (the default `bayesian`, or `racknet`), it also waits for those
 weights, which start resolving in the background after `hello` (a `set`
 applies its `rack_model` before anything resolves, so a uniform session never
@@ -108,6 +108,15 @@ Exactly one of the following:
 | `cgp` | A CGP string ([formats.md](formats.md#cgp)) |
 | `gcg` | The text of a GCG file ([formats.md](formats.md#gcg)) |
 | `gcg_path` | A path to a GCG file, read by the engine |
+
+**Give the opponent's last move with every position.** Crab guesses from it
+which tiles they kept. A game (`gcg`, `gcg_path`) has it. A `cgp` needs `-lm`:
+`-lm 8G.S(CAT)TER 10`, `-lm ex.3 0` for an exchange of three tiles, or
+`-lm pass 0`. Without it the opponent's tiles are dealt at random, which makes
+Crab weaker, and every `turn` and `bestmove` says so with a `"notice"`
+starting `x-crab-no-last-move`. It is not said where nothing is lost: on an
+empty board, with an empty bag, under the rack model `uniform`, or when tiles
+of the opponent are known.
 
 With `gcg` or `gcg_path`, `turn` (an integer ≥ 1, default 1) picks the
 position before that turn's move. `turn` = number of turns + 1 is the
@@ -178,7 +187,8 @@ table, with `max_level` also routing to the classical analyser, and
 
 A refused `go` (no position, a bad field, an illegal move in `only` or
 `also`) gets one `error` and no `bestmove`. A `go` that starts writes `info`
-messages every `interval_ms` (at an empty bag after each level too), then
+messages every `interval_ms` (at an empty bag also after each level, and as
+soon as more is proved of the best move), then
 exactly one `bestmove` when it ends, on `stop`, at a limit, or when every
 line is exact.
 
@@ -189,15 +199,16 @@ line is exact.
 | `phase` | string | `sim` (bag 8+), `peg-mc` (bag 1–4: every move against every rack the opponent can hold; bag 5–7, or with `iterations`, `stopcondition` or `max_level`: sampled worlds played to the end), `endgame` (bag 0). New values may be added |
 | `level` | integer | The deepest analysis level the leader has worlds at; at bags 1–4 the passes the solver finished |
 | `search` | string | Whose numbers these are: `crab-deep-hybrid` for the net's search (level 1, and level 2 and up when a long analysis [goes on without an end](../architecture.md#analysis-without-a-time-limit), with the classical one as its second judge), else `anytime-analysis`, the classical search, which also opens a hybrid analysis (level 0) |
+| `rack_model` | string | What dealt the opponent's tiles: the `rack_model` that is set, or `uniform` where it had no last move to read or that move kept nothing. A `turn` has it too. Added in 0.2.2: absent in older output |
 | `plies` | integer | The most plies that any level up to this one plays. 0 means whole games. On `crab-deep-hybrid` lines, the longest line the leader has been judged on: the hybrid's playing depth, and more in a long analysis |
 | `node_cap` | integer | The endgame node cap at this level. 0 means no endgame search |
 | `reach` | object | How far the analysis has gone, all of which grows for as long as it runs: `moves`, the moves with worlds of their own; `plies`, the longest line the leader was judged on (0: to the end of the game); `replies` and `deals`, the most replies tried where a reply was searched and the most deals for one of them (0 while replies are static) |
 | `elapsed_ms` | integer | Since the `go` |
 | `work` | integer | Rollouts or endgame solves, all levels together (cumulative). On `crab-deep-hybrid` lines, the opening's rollouts are in it |
 | `nodes` | integer | Endgame positions searched (phase `endgame`), else 0 |
-| `done` | boolean | `best` is proved the best of the moves ranked, however the hidden tiles lie; more time changes nothing |
+| `done` | boolean | `best` is proved the best of the moves ranked, however the hidden tiles lie; more time changes nothing. At an empty bag: every line is `exact` |
 | `complete_field` | boolean | Every legal move is among the moves ranked (not only a shortlist) |
-| `best_proved` | boolean | `complete_field` and `done`: `best` is proved the best move. Otherwise `best` is only the best of the moves valued so far |
+| `best_proved` | boolean | `best` is proved the best of all legal moves. With `complete_field` it is true whenever `done` is. At an empty bag it comes sooner, and the search goes on for the values of the other moves. Otherwise `best` is only the best of the moves valued so far |
 | `rack_approximate` | boolean | The worlds come from pinned rack-model splits, and at least one split's mass was estimated by importance sampling or fell back instead of being summed exactly. False without pins |
 | `stop` | string or null | `null` in `info`. In `bestmove`, why it ended: `movetime`, `iterations`, `threshold`, `stop`, `exact` (proved; at bags 1–4 perhaps only for the read of the opponent's last move, when `best_proved` is false), `depth` (a search held to `max_level` finished its last level; at an empty bag its `pv` is that level's line, not a proof unless `best_proved`), or `error` (the search failed: the one line is the best static move, unvalued, and no `error` message is written). New values may be added |
 | `best` | SIU move | `lines[0].move` |
@@ -224,7 +235,10 @@ Each line:
 | `depth` | integer | Phase `endgame`: the plies of this move's deepest finished search (0: none finished yet) |
 | `endgames` | integer | Of those worlds, how many had their endgame searched under a node cap. One the cap stopped was played out with static moves. At bags 1–4 the racks priced |
 | `proved` | integer | Of those, how many had their win, draw or loss proved. At bags 1–4 the proved part of the result, in racks. Neither count makes `win` or the ranking exact: only `best_proved` says the ranking is |
-| `exact` | boolean | The value is exact: an endgame solved, or at bags 1–4 every way the hidden tiles can lie |
+| `exact` | boolean | At an empty bag: the endgame is solved, margin included. With tiles in the bag: the win, draw or loss of this move is proved for every way the hidden tiles can lie, which says nothing about `final_spread`. New programs should read `win_exact` and `spread_exact` |
+| `win_exact` | boolean | The win, draw or loss of this move is proved for every way the hidden tiles can lie. With tiles in the bag it equals `exact`; at an empty bag it can be true while `exact` is false, because the spread is not solved yet. Added in 0.2.2: absent in older output |
+| `spread_exact` | boolean | `final_spread` is solved. With tiles in the bag it is always false. Added in 0.2.2: absent in older output |
+| `no_better` | boolean | Phase `endgame`: the move is proved to be no better than `best`, while its own value is still an estimate (`exact` is false). It may appear from the first report with `best_proved` on, and goes when the line becomes `exact`. The order of such lines among themselves is only an estimate |
 | `pv` | array of SIU moves | Phase `endgame`: the solved line after this move, else `[]` |
 | `plies` | array of objects | Sampled bag: for each ply after this move (1 is the opponent's reply) that a rollout reached, up to ply 8, `{ply, iters, score, sd, bingo}`: how many rollouts reached it, the mean score made there, its sample standard deviation, and the share of bingos in %. The same figures as SIU's `ply<k>` keys ([siu.md](siu.md#output)). `[]` at an empty bag and on `crab-deep-hybrid` lines |
 
@@ -255,7 +269,8 @@ the moment the line arrives, loading included.
 The `engine` of the `turn` is the player that chose the move:
 `crab-deep-v2`, `crab-deep-hybrid`, `anytime-analysis` when the CGP names
 known opponent tiles (the game players assume a hidden rack, so Crab's
-analyser plays that turn instead), or `static-fallback` when the answer is
+analyser plays that turn instead) or the player was loading for most of the
+turn, or `static-fallback` when the answer is
 only the best static move. A static answer has `"fallback":true`, and its
 `trace` gives the reason: the player was still loading at the deadline, it
 was stopped before it finished, it ran past its deadline (also when no world
@@ -286,7 +301,9 @@ error.
 A turn whose rack model found no drawn rack that could have played the last
 move (a phony that stood, or a move off the lexicon) carries a `"notice"`
 starting `x-crab-belief-impossible-last-move`. It dealt from the proposal at
-equal weight. Several notices are joined by `; `.
+equal weight. A `turn` or `bestmove` about a position without the opponent's
+last move carries one starting `x-crab-no-last-move` ([position](#position)).
+Several notices are joined by `; `.
 
 If the GPU fails, `crab-deep-v2` finishes the search on the time that is left
 and plays until Crab is restarted: `engine` is `crab-deep-v2` on every later
@@ -294,9 +311,9 @@ turn, and the first `turn` or `bestmove` after the failure carries a
 `"notice"` starting `x-crab-gpu-failed`. This is not a failed turn.
 
 If the turn search fails, Crab writes an `error` with code `turn-failed`,
-then a `turn` with `"engine":"static-fallback"` and `"fallback":true`
-holding the best static move. It is a
-pass only when no other move is legal. A host bot therefore never hangs and
+then a `turn` with the search's leader so far or, before there is one, with
+`"engine":"static-fallback"` and `"fallback":true` holding the best static
+move. That is a pass only when no other move is legal. A host bot therefore never hangs and
 never gives away a turn because of an engine fault. `trace` is free text for
 people, never to be parsed.
 
@@ -349,7 +366,7 @@ Codes:
 | `data-invalid` | A word list or leave file is corrupt |
 | `data-read-failed` | A word list or leave file cannot be read |
 | `weights-unavailable` | The hybrid's network weights cannot be found, fetched or verified |
-| `turn-failed` | A `play` search failed. A fallback `turn` follows |
+| `turn-failed` | A `play` search failed. A `turn` follows all the same |
 | `internal` | A bug. Please report it with the input that caused it |
 | `game-over` | `gen`, `go` or `play` on a finished game: a player went out, or six scoreless turns ended it ([formats.md](formats.md#finished-games)). The position itself loads. A GCG with a turn after the end is refused at `position` with this code |
 

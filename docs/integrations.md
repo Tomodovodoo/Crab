@@ -185,7 +185,7 @@ scoreless turns. Macondo, MAGPIE, wolges and Woogles use it too. You can add:
 
 - `-lex CSW24`, the lexicon;
 - `-lm MOVE SCORE`, the opponent's last move, which Crab uses to guess their
-  tiles;
+  tiles. Always add it: without it Crab deals those tiles at random, and says so;
 - `-oru`, to ignore the opponent's rack when the CGP has one.
 
 The older form with semicolons (`lex NWL23;`) works too. The exact rules are in

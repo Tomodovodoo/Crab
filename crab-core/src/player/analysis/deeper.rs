@@ -92,7 +92,7 @@ mod tests {
     #[test]
     #[ignore = "requires CRAB_KWG and CRAB_KLV"]
     fn a_few_moves_get_the_same_deeper_worlds_on_any_number_of_threads() {
-        let Some((kwg, klv)) = data() else { return };
+        let (kwg, klv) = data();
         let view = midgame();
         let moves: Vec<(Action, i32)> = shortlist(&kwg, &klv, &view, 4).iter().map(|c| (c.action, c.score)).collect();
         // The third is far behind; the others are close.

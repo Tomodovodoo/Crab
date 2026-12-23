@@ -93,7 +93,9 @@ crab gen "15/15/15/15/15/15/15/15/15/15/15/15/15/15/15 AEINRST/ 0/0 0" --top 5
 
 ### `crab sim`
 
-Studies a position. It plays the best moves out in many sampled worlds and compares them.
+Studies a position. It plays the best moves out in many sampled worlds and compares them. Give
+the opponent's last move with a position (`-lm`), or load the game: Crab guesses their tiles from
+it, and without it deals them at random and says so under the table.
 
 ```sh
 crab sim "15/15/15/15/15/15/15/15/15/15/15/15/15/15/15 AEINQT?/ 0/0 0" --movetime 5s
@@ -114,7 +116,9 @@ that grows for as long as it runs.
 `win%` is the chance to win after the move, and `spread` the expected margin at the end of the
 game. The `±se` after each is its error. When two moves differ by less than that, the search
 cannot tell them apart yet. `leave` is what stays on your rack. `proof` says how many
-endgames Crab solved for the move, and what part of them is proved.
+endgames Crab solved for the move, and what part of them is proved. `win exact` means that the
+`win%` is proved for every way the hidden tiles can lie, with the `spread` still an estimate.
+`exact` means that the `spread` is solved too.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -153,6 +157,8 @@ This player is 21 points behind and still wins by one, but not with the highest 
 For one to seven tiles in the bag. It counts for each move how many of the possible draws win.
 `--outcomes` shows the result of the best move for each tile you may draw. It stops when it is
 done, or after 30 seconds (`--movetime`). `--top` (10), `--moves` and `--also` work as in `sim`.
+With five to seven tiles in the bag, the opponent's last move helps to choose the moves that are
+compared, but the comparison itself takes every rack as equally likely.
 
 ```sh
 crab peg "11QUID/11U3/8JIAOS2/POGEY2C3T3/4ASTHENIA1T1/RYU4U5W1/1ODEA1ARF4I1/1MOLDABLE2V1N1/7sHOOING1/9Z1L1EL/9O1E2I/FAKER2M1N1R2T/3WEBPAGEs3T/7R6E/7C6N DEENORS/ 361/402 0" --top 4
@@ -191,7 +197,8 @@ crab show "15/15/15/15/15/15/15/3RETINAS5/15/15/15/15/15/15/15 AEINRST/ 0/64 0"
 ### `crab analyze`
 
 The analysis command of version 0.1.0, which `sim` has replaced. It is there for scripts, and
-its options and output have not changed.
+its options have not changed. A position needs the opponent's last move (`-lm`) here too: without
+it Crab deals their tiles at random, and says so.
 
 ```sh
 crab analyze --cgp "15/15/15/15/15/15/15/15/15/15/15/15/15/15/15 AEINRST/ 0/0 0" --movetime 3000
@@ -525,8 +532,8 @@ best.
 When it analyses (`sim`, `analyze`, `review`, `go sim` in SIU, `go` in JSON), it keeps every
 move in the list. It starts with the 64 moves with the highest equity, or all
 moves when the bag is empty, and compares them in the same sampled worlds. The
-longer it runs, the smaller the errors get. How deep it looks depends on the
-tiles in the bag:
+longer it runs, the smaller the errors get. The error covers chance and only part of
+what a longer run may still change. How deep it looks depends on the tiles in the bag:
 
 - **15 or more:** six plies first, with the best static move for both players. Then
   it measures what better play changes, step by step: the game played to its
@@ -537,9 +544,13 @@ tiles in the bag:
   line is played to the end of the game. With time, replies are searched and
   endgames solved.
 - **1 to 4:** a solver compares every legal move against every rack that the
-  opponent can have. It stops by itself when the best move is proved.
-- **0:** an exact solver looks at every legal move, deeper in each round. Crab
-  marks a value as exact only when its search finished.
+  opponent can have. It stops by itself when the best move is proved. If every other
+  move is proved lost, it first solves the draws from which the last one could still win,
+  until one is not lost. That last step has no limit, so an analysis without a time limit
+  can go on for minutes there. Until it is over, Crab does not call the move proved.
+- **0:** an exact solver finds the best move first and then solves every other legal move, deeper
+  in each round. Crab marks a value as exact only when its search finished. `no better` marks a
+  move that is proved no better than the first while its own value is still an estimate.
 
 ### `hybrid` or `crab-deep-hybrid`
 
@@ -892,6 +903,10 @@ the player's game clock, such as `time=300000,inc=2000`
 ([api/cli.md](api/cli.md#time)). The answer looks like Macondo's output, with a
 line `ARENA_CLOCK` that says where the time went
 ([clock report](api/siu.md#clock-report)), and ends with `ARENA_END`.
+
+Give the opponent's last move with every position: `-lm MOVE SCORE` in the CGP, or the form with
+`PRIOR_CGP|PLAY|RACK`. Without it Crab deals their tiles at random and plays weaker. It then writes
+`crab: x-crab-no-last-move ...` on stderr, once a session.
 
 Crab loads the word lists and the player when it starts, and writes
 `crab: ready: ...` on stderr when it is done. The clock runs from the moment a

@@ -12,7 +12,7 @@ use super::{
     Care, FEW, SEVEN, cap, deeper::Judged, Limits, Line, MIDGAME_PLIES, Phase, Reach, Report, Rule, Settings, Wake, Watch, doubt,
     evidence::{Apart, Estimate, RUNGS, combine},
     first_care, leave_of, mix,
-    playout::{self, Afterboard, Guess, Outcome, Until},
+    playout::{self, Afterboard, Guess, Outcome, Table, Until},
     schedule,
     sums::{self, MP, Moments, SPREAD, Sums},
 };
@@ -25,6 +25,7 @@ use crate::{
         Candidate, DrawBag, Rng, View, count, draw_bag,
         next::{self, Aim, Offer, Part, Seen, Shares, Way, sizes, worth},
         plystats::{ArmStats, Summary},
+        pre_endgame::state::Statics,
         shortlist,
     },
 };
@@ -276,9 +277,18 @@ struct Work<'a, 'k> {
     /// Rollouts played, those of a world under way and of a reply's search
     /// included.
     rolls: AtomicU64,
+    /// What the threads know of the lanes, where the tiles are few enough:
+    /// made by the first thread.
+    statics: Option<OnceLock<Statics>>,
 }
 
 impl<'k> Work<'_, 'k> {
+    /// A thread's board, if the threads share what they know of its lanes.
+    fn table(&self) -> Option<Table<'_>> {
+        let statics = self.statics.as_ref()?.get_or_init(|| Statics::eager(self.view));
+        Some(Table::new(self.kwg, self.klv, self.view, &self.prepared, statics))
+    }
+
     fn after(&self, side: &Side<'k>) -> Afterboard<'k> {
         let make = || playout::afterboard(self.kwg, &self.view.board, &self.prepared, side.row.action);
         if side.keeps { side.after.get_or_init(make).clone() } else { make() }
@@ -340,7 +350,7 @@ impl<'k> Work<'_, 'k> {
         unreachable!("the last try is kept")
     }
 
-    fn play(&self, task: &Task<'k>, until: Until<'_>) -> Option<Played> {
+    fn play(&self, task: &Task<'k>, until: Until<'_>, table: Option<&mut Table<'_>>) -> Option<Played> {
         let salt = mix(self.seed ^ (task.level as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15));
         let mut rng = Rng::new(mix(salt ^ task.world.wrapping_mul(0xd1342543de82ef95)));
         let (theirs, bag, traced, weight, cost) = self.deal(task.level == 0, task.world, &mut rng);
@@ -348,7 +358,7 @@ impl<'k> Work<'_, 'k> {
         let mut replies: Option<CommonReplies> = None;
         let mut out = Vec::with_capacity(task.sides.len());
         let mut player = playout::Player {
-            kwg: self.kwg, klv: self.klv, until, plies: self.plies, bag: self.bag, guess: None, rolls: &self.rolls, cost,
+            kwg: self.kwg, klv: self.klv, until, plies: self.plies, bag: self.bag, guess: None, rolls: &self.rolls, cost, table,
         };
         for (i, side) in &task.sides {
             let (board, prepared, dirty) = self.after(side);
@@ -368,6 +378,7 @@ impl<'k> Work<'_, 'k> {
             if matches!(task.rule, Rule::Reply { ply: 1, .. } | Rule::Replies(_)) {
                 player.guess = Some(side.guess.get_or_init(|| Guess::of(self.kwg, self.klv, self.view, c.action)));
             }
+            player.start(c.action);
             // A world the stop or the time limit reached is dropped, so a
             // level's values never depend on when it was interrupted.
             out.push((*i, player.world(state, leaves, rng, first, task.rule, stream)?));
@@ -398,6 +409,7 @@ fn with_crew<'k, R>(work: &Arc<Work<'_, 'k>>, workers: &rayon::ThreadPool, limit
         for _ in 0..workers.current_num_threads() {
             let (work, take, send) = (work.clone(), take.clone(), send.clone());
             scope.spawn(move |_| {
+                let mut table = work.table();
                 for task in &take {
                     if let Some(gate) = work.gate {
                         gate();
@@ -405,7 +417,7 @@ fn with_crew<'k, R>(work: &Arc<Work<'_, 'k>>, workers: &rayon::ThreadPool, limit
                     let played = if until.over() {
                         Ok(None)
                     } else {
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.play(&task, until)))
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.play(&task, until, table.as_mut())))
                     };
                     if send.send(Answer { piece: task.piece, at: task.at, played }).is_err() {
                         break;
@@ -493,6 +505,7 @@ impl<'a, 'k> Run<'a, 'k> {
             bag,
             plies: if let Rule::Plies(p) = rules[0] { p } else { MIDGAME_PLIES },
             rolls: AtomicU64::new(0),
+            statics: Statics::fits(view).then(OnceLock::new),
         };
         let mut run = Self {
             work: Arc::new(work),
@@ -1116,6 +1129,9 @@ impl<'a, 'k> Run<'a, 'k> {
                 endgames: self.levels.iter().map(|l| l.arms[a].endgames).sum(),
                 proved: self.levels.iter().map(|l| l.arms[a].proved).sum(),
                 exact: false,
+                win_exact: false,
+                spread_exact: false,
+                no_better: false,
                 depth: 0,
                 pv: Vec::new(),
                 plies: self.stats.get(a).map(|s| s.stats()).unwrap_or_default(),
@@ -1197,7 +1213,7 @@ pub(super) fn run(
         run.piece[1] = 12. * PIECE;
         run.fixed = true;
     }
-    let mut watch = Watch::new(limits, settings.interval, start);
+    let mut watch = Watch::of(limits, settings, start);
     let mut verdict = run.judge();
     with_crew(&run.work.clone(), workers, limits, |crew| {
         let mut ended = None;
@@ -1262,9 +1278,10 @@ pub(super) fn run(
             let first = run.values == 0;
             run.sum_up(at);
             verdict = run.judge();
-            // The first values are shown at once, later ones on the interval.
-            if watch.due() || first && run.values > 0 {
-                report(&run.report(&verdict, None));
+            // The first values are shown at once, later ones on the interval
+            // or as [`Settings::at_once`] asks.
+            if watch.news() || first && run.values > 0 {
+                watch.tell(|| report(&run.report(&verdict, None)));
             }
         }
     })
@@ -1317,7 +1334,7 @@ mod tests {
     #[test]
     #[ignore = "requires CRAB_KWG and CRAB_KLV"]
     fn moves_are_ranked_on_shared_worlds_and_equal_ones_keep_their_places() {
-        let Some((kwg, klv)) = data() else { return };
+        let (kwg, klv) = data();
         let view = midgame();
         let settings = Settings { width: 3, ..Settings::default() };
         let mut run = Run::new(&kwg, &klv, &view, settings, shortlist(&kwg, &klv, &view, 3), false, Instant::now());
@@ -1351,7 +1368,7 @@ mod tests {
     #[test]
     #[ignore = "requires CRAB_KWG and CRAB_KLV"]
     fn a_way_that_is_known_gives_place_to_one_that_is_open() {
-        let Some((kwg, klv)) = data() else { return };
+        let (kwg, klv) = data();
         let stop = FREE;
         for view in [midgame(), b15()] {
             let mut run = Run::new(&kwg, &klv, &view, Settings::default(), shortlist(&kwg, &klv, &view, 64), false, Instant::now());
@@ -1415,7 +1432,7 @@ mod tests {
     #[test]
     #[ignore = "requires CRAB_KWG and CRAB_KLV"]
     fn worlds_and_choices_do_not_depend_on_threads() {
-        let Some((kwg, klv)) = data() else { return };
+        let (kwg, klv) = data();
         let stop = FREE;
         let results: Vec<_> = [1, 7, 24].into_iter().map(|threads| {
             let (view, belief) = read_root(&kwg, &klv);
@@ -1473,7 +1490,7 @@ mod tests {
     #[test]
     #[ignore = "requires CRAB_KWG and CRAB_KLV"]
     fn a_stop_ends_every_kind_of_piece_at_once() {
-        let Some((kwg, klv)) = data() else { return };
+        let (kwg, klv) = data();
         kwg.word_map();
         let (read, _) = read_root(&kwg, &klv);
         const LAST: usize = usize::MAX;
@@ -1514,7 +1531,7 @@ mod tests {
     #[test]
     #[ignore = "requires CRAB_KWG and CRAB_KLV"]
     fn an_end_while_work_is_given_out_ends_the_run() {
-        let Some((kwg, klv)) = data() else { return };
+        let (kwg, klv) = data();
         kwg.word_map();
         let view = midgame();
         for at in 0..60 {
@@ -1541,7 +1558,7 @@ mod tests {
     #[test]
     #[ignore = "requires CRAB_KWG and CRAB_KLV"]
     fn the_field_grows_to_every_legal_move_and_says_so() {
-        let Some((kwg, klv)) = data() else { return };
+        let (kwg, klv) = data();
         let view = b15();
         let legal = shortlist(&kwg, &klv, &view, usize::MAX >> 1);
         assert!((65..=256).contains(&legal.len()));

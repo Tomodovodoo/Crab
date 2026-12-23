@@ -10,9 +10,15 @@ use crate::{
         Action, Cell, Kwg, Prepared,
         words::{Replies, ReplyMap},
     },
-    player::{Candidate, Rng, State, View, best, count, match_expectation, midgame},
+    player::{
+        Candidate, Rng, State, View, best, count, match_expectation, midgame,
+        pre_endgame::state::{Finder, Ground, Statics, Tiles},
+    },
 };
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{Arc, OnceLock, atomic::{AtomicU64, Ordering::Relaxed}},
+    time::Instant,
+};
 
 pub(super) type FirstReply<'a> = &'a (dyn Fn(usize, &Prepared<'_>, &Rack, usize) -> (Action, i32) + Sync);
 
@@ -38,6 +44,58 @@ struct Root {
     dirty: LaneSet,
 }
 
+/// The root's board, and the lists of its lanes' plays that the threads of a
+/// race make together.
+struct Common {
+    view: View,
+    cells: [[Cell; 225]; 2],
+    statics: OnceLock<Statics>,
+    /// Rollouts played by all threads.
+    played: AtomicU64,
+}
+
+/// Rollouts of a race before its threads go over to boards of their own. The
+/// lists cost more than they save in a race that ends after a few hundred.
+/// Tests go over at once: there every move is held against `player::best`.
+const PAYS: u64 = if cfg!(test) { 0 } else { 256 };
+
+/// What a thread keeps from one rollout to the next.
+pub(super) enum Hand<'t> {
+    /// What is known of the root's lanes, by rack.
+    Racks(Replies),
+    /// One board, played forward and taken back, and the static moves on it.
+    Board(Box<(Ground<'t>, Finder<'t>)>),
+}
+
+impl<'t> Hand<'t> {
+    pub(super) fn lend(&mut self) -> Lent<'_, 't> {
+        match self {
+            Hand::Racks(replies) => Lent::Racks(replies),
+            Hand::Board(pair) => {
+                let (ground, finder) = &mut **pair;
+                Lent::Board(ground, finder)
+            }
+        }
+    }
+}
+
+/// A thread's hand, for one rollout.
+pub(super) enum Lent<'h, 't> {
+    Nothing,
+    Racks(&'h mut Replies),
+    Board(&'h mut Ground<'t>, &'h mut Finder<'t>),
+}
+
+/// The mover's static move, with the board on the ground.
+#[cfg_attr(not(test), allow(unused_variables))]
+fn found<'t>(state: &State<'_>, klv: &Klv, ground: &mut Ground<'t>, finder: &mut Finder<'t>) -> (Action, i32) {
+    let [rack, theirs] = [state.turn, 1 - state.turn].map(|seat| Tiles::of(&state.racks[seat]));
+    let row = finder.reply(ground, rack, theirs, state.bag.len());
+    #[cfg(test)]
+    assert_eq!(row, best(state.kwg, klv, state));
+    row
+}
+
 #[derive(Clone)]
 pub(super) struct Rollouts<'a> {
     kwg: Kwg,
@@ -47,6 +105,8 @@ pub(super) struct Rollouts<'a> {
     scoreless: u8,
     /// All deals for a move have the same public afterboard.
     roots: Arc<[Root]>,
+    /// Set by `share`.
+    common: Option<Arc<Common>>,
     seed: u64,
     plies: usize,
     steer: Steer<'a>,
@@ -72,6 +132,8 @@ pub(super) struct End<'s> {
     pub draws: Rng,
     pub history: greedy::BranchHistory,
     pub last: Option<super::LastPlay>,
+    /// The mover's static move, if known, where the bag has just run out.
+    closing: Option<(Action, i32)>,
     /// The root seat's spread with what the racks are worth.
     pub base: f64,
 }
@@ -94,6 +156,7 @@ impl<'a> Rollouts<'a> {
             scores: view.scores,
             scoreless: view.scoreless,
             roots,
+            common: None,
             seed,
             plies,
             steer,
@@ -103,6 +166,42 @@ impl<'a> Rollouts<'a> {
             ends_empty: false,
             history: false,
             public_afterboard: false,
+        }
+    }
+
+    /// Lets the threads find static moves together, from the plays of each
+    /// lane. That is for lines of which only `value` is read.
+    pub(super) fn share(&mut self, view: &View) {
+        let plain = matches!(self.steer, Steer::Static) && self.own_curve && self.weights.is_none() && !self.history && !self.public_afterboard;
+        if plain && Statics::fits(view) {
+            self.common = Some(Arc::new(Common {
+                view: view.clone(),
+                cells: Prepared::new(&self.kwg, &view.board).cells,
+                statics: OnceLock::new(),
+                played: AtomicU64::new(0),
+            }));
+        }
+    }
+
+    /// Gives a thread that goes rack by rack a board, once that pays.
+    pub(super) fn equip<'t>(&'t self, hand: &mut Hand<'t>) {
+        if let Hand::Racks(_) = hand
+            && let Some(common) = &self.common
+            && common.played.load(Relaxed) >= PAYS
+        {
+            let statics = common.statics.get_or_init(|| Statics::new(&common.view));
+            let prepared = Prepared::from_cells(&self.kwg, common.cells);
+            *hand = Hand::Board(Box::new((
+                Ground::new(&self.kwg, &self.klv, &common.view.board, &prepared, statics),
+                Finder::new(&self.klv, statics),
+            )));
+        }
+    }
+
+    /// Notes that `n` more rollouts were played.
+    pub(super) fn played(&self, n: usize) {
+        if let Some(common) = &self.common {
+            common.played.fetch_add(n as u64, Relaxed);
         }
     }
 
@@ -116,6 +215,7 @@ impl<'a> Rollouts<'a> {
             scores: self.scores,
             scoreless: self.scoreless,
             roots: self.roots.clone(),
+            common: self.common.clone(),
             seed: self.seed,
             plies: self.plies,
             steer: Steer::Static,
@@ -133,12 +233,23 @@ impl<'a> Rollouts<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn play(
         &self, deal: &Deal, number: u64, menu: Option<&PreparedMenu>, i: usize,
-        until: Instant, over: impl Fn() -> bool, mut replies: Option<&mut Replies>,
+        until: Instant, over: impl Fn() -> bool, hand: Lent<'_, '_>,
     ) -> Option<End<'_>> {
         crate::profile_scope!(Tree);
         let (kwg, klv, plies) = (&self.kwg, &self.klv, self.plies);
         let (rack, bag, common, use_model) = deal;
         let root = &self.roots[i];
+        let (mut replies, mut table) = match hand {
+            Lent::Nothing => (None, None),
+            Lent::Racks(replies) => (Some(replies), None),
+            Lent::Board(ground, finder) => {
+                ground.back_to(0);
+                ground.push(root.action);
+                (None, Some((ground, finder)))
+            }
+        };
+        // Then `state` has the racks and the bag, and only tests its board.
+        let bare = table.is_some() && !cfg!(test);
         let mut state = State {
             kwg,
             board: root.board,
@@ -204,6 +315,7 @@ impl<'a> Rollouts<'a> {
                     let winner = replies.best_mapped(&state.prepared, rack, state.bag.len(), klv, plane);
                     (winner.action, winner.score)
                 }
+                _ if let Some((ground, finder)) = &mut table => found(&state, klv, ground, finder),
                 _ if !state.bag.is_empty() && let Some(replies) = replies.as_deref_mut() => {
                     let rack = &state.racks[state.turn];
                     let winner = replies.best(&state.prepared, rack, state.bag.len(), klv, changed);
@@ -220,7 +332,10 @@ impl<'a> Rollouts<'a> {
             if self.history {
                 history.push(seat, a, s);
             }
-            if let Action::Place(slots) = a {
+            if let Some((ground, _)) = &mut table {
+                ground.push(a);
+            }
+            if let Action::Place(slots) = a && !bare {
                 if ply + 1 < plies || *use_model || self.ends_empty && count(&a.consumed()) >= state.bag.len() {
                     changed |= State::place(kwg, &mut state.board, &mut state.prepared, &slots).0;
                 } else if self.weights.is_some() {
@@ -232,12 +347,16 @@ impl<'a> Rollouts<'a> {
             kept[seat] = state.advance(a, s, a.consumed(), &mut draws);
         }
         let base = state.value(klv, 0, &kept);
-        Some(End { state, kept, draws, history, last, base })
+        let closing = match &mut table {
+            Some((ground, finder)) if self.ends_empty && !state.terminal && state.bag.is_empty() => Some(found(&state, klv, ground, finder)),
+            _ => None,
+        };
+        Some(End { state, kept, draws, history, last, closing, base })
     }
 
     /// The root seat's match points where a rollout stopped.
     pub(super) fn value(&self, end: &End<'_>) -> f64 {
-        let End { state, kept, base, .. } = end;
+        let End { state, kept, base, closing, .. } = end;
         match &self.weights {
             Some(weights) if !state.terminal => {
                 debug_assert_eq!(state.turn, 0);
@@ -245,7 +364,10 @@ impl<'a> Rollouts<'a> {
                 let odds: f64 = x.iter().zip(weights).map(|(a, b)| a * b).sum();
                 1. / (1. + (-odds).exp())
             }
-            _ if self.ends_empty && state.bag.is_empty() && !state.terminal => state.first_empty(&self.klv, None),
+            _ if self.ends_empty && state.bag.is_empty() && !state.terminal => match *closing {
+                Some(row) => state.first_empty_by(row, None),
+                None => state.first_empty(&self.klv, None),
+            },
             _ if self.own_curve => state.match_points(&self.klv, kept),
             _ => match_expectation::value(*base, state.bag.len(), state.turn, state.terminal),
         }

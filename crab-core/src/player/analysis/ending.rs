@@ -1,27 +1,43 @@
 //! What an empty bag is worth once it is played out or solved from there.
 use crate::{
     klv::Klv,
-    movegen::Kwg,
+    movegen::{Action, Kwg},
     player::{Rng, State, best, endgame::v2, late_mid},
 };
 use std::{cmp::Ordering, sync::atomic::AtomicBool, time::Instant};
 
-/// The first seat's chance and final spread when both sides play static moves
-/// to the end, and how many moves that took.
-pub(in crate::player) fn played(kwg: &Kwg, klv: &Klv, s: &State<'_>) -> (f64, i32, usize) {
-    let (me, mut s, mut rng) = (s.turn, s.clone(), Rng::new(0));
-    let (mut moves, mut out) = (0, false);
-    while !s.terminal {
-        let (action, score) = best(kwg, klv, &s);
-        s.play(action, score, &mut rng);
+/// An empty bag played out with static moves on both sides.
+pub(in crate::player) struct Played {
+    /// The first seat's chance and final spread.
+    pub p: f64,
+    pub spread: i32,
+    pub moves: usize,
+    pub first: (Action, i32),
+}
+
+/// Plays `s`, a game that is not over, out: `best` says the static move of a
+/// position and `play` makes it.
+pub(in crate::player) fn played_by<S>(mut s: S, state: impl Fn(&S) -> &State<'_>, mut step: impl FnMut(&mut S, &mut Rng) -> (Action, i32)) -> Played {
+    let (me, mut rng) = (state(&s).turn, Rng::new(0));
+    let first = step(&mut s, &mut rng);
+    let (mut moves, out) = (1, state(&s).terminal);
+    while !state(&s).terminal {
+        step(&mut s, &mut rng);
         moves += 1;
-        out |= moves == 1 && s.terminal;
     }
-    let spread = s.scores[0] - s.scores[1];
+    let spread = state(&s).scores[0] - state(&s).scores[1];
     let mine = if me == 0 { spread } else { -spread };
     // Going out at once with the lead is a win whatever the other side holds.
     let p = if out && mine > 0 { 1. } else { late_mid::chance(mine) };
-    (if me == 0 { p } else { 1. - p }, spread, moves)
+    Played { p: if me == 0 { p } else { 1. - p }, spread, moves, first }
+}
+
+pub(in crate::player) fn played(kwg: &Kwg, klv: &Klv, s: &State<'_>) -> Played {
+    played_by(s.clone(), |s| s, |s, rng| {
+        let row = best(kwg, klv, s);
+        s.play(row.0, row.1, rng);
+        row
+    })
 }
 
 pub(in crate::player) struct Solved {

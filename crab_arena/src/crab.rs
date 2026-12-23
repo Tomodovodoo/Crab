@@ -6,7 +6,7 @@ use crab_core::{
     Observation,
     klv::Klv,
     movegen::{Action, Kwg},
-    player::{Candidate, Choice, Config, FixedObjective, View, choose, clock::Deadline, late_mid, pre_endgame, search_shortlist, static_choice, unsearched_move},
+    player::{Candidate, Choice, Config, FixedObjective, View, choose, clock::Deadline, late_mid, pre_endgame, published, search_shortlist, static_choice, unsearched_move},
     referee::{Draw, Public},
 };
 use crab_inference::{gpu, model::Weights, net2, policy};
@@ -852,9 +852,24 @@ impl Crab {
             };
             match searched {
                 Some(Ok((choice, trace))) => return render_row(choice.action, choice.score, &trace),
-                // The rest of this function is crab-deep-v2, which takes the
-                // time that is left.
-                Some(Err(e)) if self.outlives_gpu => retire_gpu(&e),
+                // Without the GPU this is crab-deep-v2, which takes the time
+                // that is left. As in an analysis the net's leader stays
+                // until that one's has worlds enough: as many as the CPU gave
+                // it in the opening, if the net never got to it. What the
+                // analysis found while the player loaded are the CPU's worlds too.
+                Some(Err(e)) if self.outlives_gpu => {
+                    retire_gpu(&e);
+                    published::hold(|l| match l.source {
+                        "screen" => l.samples,
+                        "analysis" => l.samples.min(super::cli::hybrid::TAKES_OVER_AT),
+                        _ => super::cli::hybrid::TAKES_OVER_AT,
+                    });
+                    let row = self.turn(lexicon, observation, mode, deadline, seed);
+                    // One of the analysis is the turn's to name (`cli::Search`).
+                    return published::held().filter(|l| l.source != "analysis").map_or(row, |l| render_row(l.action, l.score, &format!(
+                        "the leader from before the GPU failed: source={} rounds={} samples={} value={:.4}", l.source, l.rounds, l.samples, l.mean,
+                    )));
+                }
                 Some(Err(e)) => panic!("spatial leaf search: {e:?}"),
                 None => {}
             }
@@ -1026,6 +1041,7 @@ impl Crab {
             && late_mid::PLAYED.contains(&observation.bag_size)
             && let Some(row) = late_middle(lexicon, &self.klv, &view, self.rack_belief, turn, self.threads, seed, &mut late_start)
         {
+            *self.belief_used.lock().expect("belief used") = Some(late_start.read);
             row
         } else {
             let peg = mode != "static" && self.replay_worlds.is_none() && (5..=7).contains(&observation.bag_size);
@@ -1383,6 +1399,8 @@ pub(super) fn late_racks(
 #[derive(Default)]
 struct LateStart {
     racks: Option<crab_core::belief::late::RackWeights>,
+    /// Its racks were read from the opponent's last move.
+    read: bool,
     trace: String,
 }
 
@@ -1399,6 +1417,7 @@ fn late_middle(
         return None;
     }
     let racks = late_racks(lexicon, klv, view, belief, turn.target, threads);
+    start.read = !racks.is_uniform();
     let answered = crab_core::player::published::answered_flag();
     let r = late_mid::solve(lexicon, klv, view, &late_mid::Settings {
         threads, deadline: Some(turn), stop: answered.as_deref(), least: Some(late_mid::enough(bag)), racks: Some(&racks), seed, ..Default::default()

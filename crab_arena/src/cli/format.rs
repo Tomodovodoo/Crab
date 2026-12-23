@@ -53,10 +53,10 @@ fn wire_plies(plies: usize) -> usize {
     if plies == usize::MAX { 0 } else { plies }
 }
 
-/// The first line is proved the best move: every legal move was compared,
-/// and none is worth more however the hidden tiles lie.
+/// The first line is proved the best move: none of the legal moves is worth
+/// more, however the hidden tiles lie.
 fn ranking_proved(r: &Report) -> bool {
-    r.complete_field && r.done
+    r.best_proved()
 }
 
 /// SIU progress: `info progress ...` and the `info sim move ...` set, or an
@@ -85,13 +85,15 @@ pub fn siu(r: &Report, pos: &Position, pick: &dyn Fn(&Line, usize) -> bool) -> S
     s
 }
 
-/// `info endgame [rank <k>] depth <d> move <m> spread <n> exact <0|1> nodes <n> time <ms> x-crab-field <all|partial> x-crab-ranking <proved|partial> [x-crab-stop <reason>] line ...`.
+/// `info endgame [rank <k>] depth <d> [x-crab-stop <reason>] move <m> spread <n> exact <0|1> nodes <n> time <ms> x-crab-field <all|partial> x-crab-ranking <proved|partial> line ...`.
 /// `spread` is the change in the mover's spread from now to the game's end
 /// and `depth` the plies this move's deepest finished search reached (0:
 /// none finished, and `spread` is the static fallback). `exact 1` says this
 /// move's own value is proved. `x-crab-field all` says every legal move is
-/// in the list and was searched; `x-crab-ranking proved` that, besides, every
-/// value is exact, so the first line is the best move.
+/// in the list and was searched; `x-crab-ranking proved` that the first line
+/// is the best of all legal moves, whether or not the others are solved.
+/// The reason may be the word `exact`, and Macondo takes the last `exact` for
+/// the key, so the key comes after it.
 fn endgame_line(l: &Line, r: &Report, pos: &Position, rank: Option<usize>) -> String {
     let mut line = siu_move(l.action, &pos.board);
     let rest = pv_text(l, pos);
@@ -100,11 +102,11 @@ fn endgame_line(l: &Line, r: &Report, pos: &Position, rank: Option<usize>) -> St
     }
     let all = r.complete_field && r.lines.iter().all(|l| l.worlds > 0);
     format!(
-        "info endgame {}depth {} move {} spread {} exact {} nodes {} time {} x-crab-field {} x-crab-ranking {}{} line {}\n",
+        "info endgame {}depth {}{} move {} spread {} exact {} nodes {} time {} x-crab-field {} x-crab-ranking {}{} line {}\n",
         rank.map_or(String::new(), |k| format!("rank {k} ")),
-        depth(l), siu_move(l.action, &pos.board), (l.spread - spread_now(pos)).round() as i64, u8::from(l.exact), r.nodes,
+        depth(l), r.stop.map_or(String::new(), |why| format!(" x-crab-stop {why}")), siu_move(l.action, &pos.board), (l.spread - spread_now(pos)).round() as i64, u8::from(l.exact), r.nodes,
         r.elapsed.as_millis(), if all { "all" } else { "partial" }, if ranking_proved(r) { "proved" } else { "partial" },
-        r.stop.map_or(String::new(), |why| format!(" x-crab-stop {why}")), line
+        marks(l), line
     )
 }
 
@@ -120,6 +122,12 @@ pub fn siu_endgame_final(r: &Report, pos: &Position, pick: &dyn Fn(&Line, usize)
         }
     }
     s
+}
+
+/// What is solved of a line: who wins, and by how much.
+fn marks(l: &Line) -> String {
+    let mark = |on: bool, name: &str| if on { format!(" {name} 1") } else { String::new() };
+    mark(l.win_exact, "x-crab-winexact") + &mark(l.spread_exact, "x-crab-spreadexact")
 }
 
 /// `eq` is the expected spread gain from now (Macondo's sim equity);
@@ -138,6 +146,7 @@ pub fn sim_line(l: &Line, r: &Report, pos: &Position) -> String {
     if l.endgames > 0 {
         s += &format!(" endgames {} x-crab-endgamesproved {}", l.endgames, l.proved);
     }
+    s += &marks(l);
     // Per ply after the move (1: the reply), up to the last any rollout
     // reached.
     for p in &l.plies {
@@ -170,9 +179,10 @@ pub fn table(r: &Report, pos: &Position, top: usize, also: &[crab_core::movegen:
         let proof = if l.worlds == 0 {
             "unvalued (static)".to_string()
         } else if r.phase == Phase::Endgame {
-            if l.exact { "exact".to_string() } else { format!("depth {}", l.depth + 1) }
-        } else if l.exact {
-            "exact".to_string()
+            if l.exact { "exact".to_string() } else { format!("{}depth {}{}", if l.win_exact { "win exact, " } else { "" }, l.depth + 1, if l.no_better { ", no better" } else { "" }) }
+        } else if l.win_exact {
+            // The win is proved. By how much is another question.
+            if l.spread_exact { "exact" } else { "win exact" }.to_string()
         } else if l.endgames > 0 {
             format!("{:.0}% of {}", 100. * l.proved as f64 / l.endgames as f64, l.endgames)
         } else {
@@ -189,10 +199,14 @@ pub fn table(r: &Report, pos: &Position, top: usize, also: &[crab_core::movegen:
         }
     }
     if r.phase == Phase::Endgame && ranking_proved(r) {
-        s += "every legal move solved exactly: the first is the best move\n";
+        s += if r.lines.iter().all(|l| l.exact) {
+            "every legal move solved exactly: the first is the best move\n"
+        } else {
+            "proved: no legal move is better than the first\n"
+        };
     }
     if r.phase == Phase::PreEndgame && ranking_proved(r) {
-        s += "proved: no legal move is worth more than the first, whatever the opponent holds\n";
+        s += "proved: no legal move wins more often than the first, whatever the opponent holds\n";
     }
     if let Some(stop) = r.stop {
         s += &format!("stopped: {stop}\n");
@@ -247,6 +261,11 @@ pub fn json_report(r: &Report, pos: &Position, top: usize, also: &[crab_core::mo
                 "endgames": l.endgames,
                 "proved": l.proved,
                 "exact": l.exact,
+                "win_exact": l.win_exact,
+                "spread_exact": l.spread_exact,
+                // Phase endgame: proved no better than the first line, its
+                // own value still an estimate.
+                "no_better": l.no_better,
                 // Phase endgame: the plies of the deepest finished search,
                 // 0 for none, as SIU writes it.
                 "depth": if r.phase == Phase::Endgame { depth(l) } else { l.depth },

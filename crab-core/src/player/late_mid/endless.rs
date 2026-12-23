@@ -122,7 +122,7 @@ impl Search<'_> {
                 self.passes += 1;
             }
             self.spent = given.work / PLAYOUT;
-            self.post();
+            self.post(false);
             if told.is_none_or(|t| t.elapsed() >= SOON) {
                 on_pass(&self.report(false));
                 told = Some(Instant::now());

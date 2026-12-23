@@ -9,7 +9,15 @@ use crab_core::player::{
     View,
     clock::{Clock, Deadline, Grant},
 };
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+        mpsc::{Receiver, Sender, channel},
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
 
 /// The longest time read, in ms (31 years). Anything longer is read as this,
 /// so no sum of times can overflow.
@@ -208,12 +216,99 @@ impl Prompt {
         Self { before: set(None, false), _thread: std::marker::PhantomData }
     }
 
-    /// A thread that runs ahead from its first instruction: one that raised
-    /// itself would first have to wait for its turn among the others.
-    pub fn spawn(f: impl FnOnce() + Send + 'static) -> std::thread::JoinHandle<()> {
-        let thread = std::thread::spawn(f);
-        set(Some(&thread), true);
-        thread
+    /// Work on a raised thread. One that has started takes it, if there is one:
+    /// see [`Hand`].
+    pub fn spawn(f: impl FnOnce() + Send + 'static) -> Job {
+        // Whoever holds the lock of `HANDS` must not wait for a processor.
+        let _raised = Self::raise();
+        let over = Arc::new(AtomicBool::new(false));
+        let (tell, end) = channel();
+        let ended = over.clone();
+        let work: Work = Box::new(move || {
+            let _ = tell.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
+            ended.store(true, Ordering::Release);
+        });
+        let mut hands = HANDS.lock().unwrap_or_else(|p| p.into_inner());
+        let find = |hands: &[Hand], state| hands.iter().position(|h| h.state.load(Ordering::Acquire) == state);
+        let i = find(&hands, READY).or_else(|| find(&hands, STARTING)).unwrap_or_else(|| {
+            hands.push(Hand::start());
+            hands.len() - 1
+        });
+        hands[i].state.store(BUSY, Ordering::Release);
+        let _ = hands[i].work.send(work);
+        // The next ones start while nobody waits for them.
+        for _ in hands.iter().filter(|h| h.state.load(Ordering::Acquire) != BUSY).count()..SPARE {
+            hands.push(Hand::start());
+        }
+        Job { over, end }
+    }
+
+    /// The same for work that is no hurry, on a thread that is an ordinary one
+    /// for as long as it takes.
+    pub fn spawn_ordinary(f: impl FnOnce() + Send + 'static) -> Job {
+        Self::spawn(move || {
+            let _ordinary = Self::ordinary();
+            f();
+        })
+    }
+}
+
+/// Work given to a raised thread, as a `JoinHandle` is of a thread. It has
+/// ended when the work has, whatever Windows still does.
+pub struct Job {
+    over: Arc<AtomicBool>,
+    end: Receiver<std::thread::Result<()>>,
+}
+
+impl Job {
+    pub fn is_finished(&self) -> bool {
+        self.over.load(Ordering::Acquire)
+    }
+
+    pub fn join(self) -> std::thread::Result<()> {
+        self.end.recv().expect("work says how it ended")
+    }
+}
+
+type Work = Box<dyn FnOnce() + Send>;
+
+/// A raised thread that takes one piece of work after the other. Windows
+/// starts and ends the threads of a process one at a time, so on a loaded
+/// machine a new one, and whoever waits for an old one to be gone, can stand
+/// behind an ordinary one of the last search for 0.1 s and more, however high
+/// its own priority. Turns of a few ms were late by that.
+struct Hand {
+    /// `STARTING`, `READY` or `BUSY`. Work is given under the lock of `HANDS`,
+    /// and never to a busy one.
+    state: Arc<AtomicU8>,
+    work: Sender<Work>,
+}
+
+const STARTING: u8 = 0;
+const READY: u8 = 1;
+const BUSY: u8 = 2;
+
+static HANDS: Mutex<Vec<Hand>> = Mutex::new(Vec::new());
+/// How many stand by. A turn takes up to three close together: the best static
+/// move, the watch and the search.
+const SPARE: usize = 4;
+
+impl Hand {
+    fn start() -> Self {
+        let state = Arc::new(AtomicU8::new(STARTING));
+        let (work, next) = channel::<Work>();
+        let own = state.clone();
+        // Ahead of the others from its first instruction: one that raised
+        // itself would first have to wait for its turn.
+        set(Some(&std::thread::spawn(move || {
+            // Unless it was given work before it had started.
+            let _ = own.compare_exchange(STARTING, READY, Ordering::AcqRel, Ordering::Acquire);
+            while let Ok(work) = next.recv() {
+                work();
+                own.store(READY, Ordering::Release);
+            }
+        })), true);
+        Self { state, work }
     }
 }
 
@@ -236,9 +331,17 @@ pub fn pause() {
     if cfg!(windows) { std::thread::sleep(Duration::ZERO) } else { std::thread::yield_now() }
 }
 
+/// The priority of the calling thread.
+#[cfg(all(test, windows))]
+pub fn priority() -> i32 {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+    // SAFETY: the pseudo-handle of the calling thread.
+    unsafe { GetThreadPriority(GetCurrentThread()) }
+}
+
 /// Raise `thread`, or the calling one, or make it an ordinary one, and return
 /// the priority it had.
-fn set(thread: Option<&std::thread::JoinHandle<()>>, raised: bool) -> i32 {
+fn set(thread: Option<&JoinHandle<()>>, raised: bool) -> i32 {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
@@ -327,6 +430,78 @@ mod tests {
             // A fallen flag still answers, at once.
             assert!(times(Stated { time: Some(0), ..Default::default() }, bag)[2] <= 1.001);
         }
+    }
+
+    /// An ordinary thread that gives work is raised for as long as it holds, or
+    /// waits for, the lock that a raised one may want next.
+    #[cfg(windows)]
+    #[test]
+    fn an_ordinary_thread_gives_work_as_a_raised_one() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::{GetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+        let hands = HANDS.lock().unwrap();
+        let (gave, given) = channel();
+        let (end, wait) = channel::<()>();
+        let ordinary = std::thread::spawn(move || {
+            Prompt::spawn(|| {});
+            gave.send(()).unwrap();
+            let _ = wait.recv();
+        });
+        // SAFETY: the open handle of a thread its JoinHandle keeps.
+        let priority = || unsafe { GetThreadPriority(ordinary.as_raw_handle()) };
+        let from = Instant::now();
+        while priority() != THREAD_PRIORITY_TIME_CRITICAL {
+            assert!(from.elapsed() < Duration::from_secs(20), "it waits for the lock as an ordinary thread");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(hands);
+        given.recv().unwrap();
+        assert_eq!(priority(), 0, "and is an ordinary one again");
+        drop(end);
+        ordinary.join().unwrap();
+    }
+
+    #[test]
+    fn work_goes_to_threads_that_have_started_and_they_take_more() {
+        // The first call starts the others.
+        Prompt::spawn(|| {}).join().unwrap();
+        let standing = || HANDS.lock().unwrap().iter().filter(|h| h.state.load(Ordering::Acquire) == READY).count();
+        let from = Instant::now();
+        while standing() < SPARE {
+            assert!(from.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Two pieces at once have a thread each.
+        let (tell, told) = channel();
+        let (go, wait) = channel::<()>();
+        let first = Prompt::spawn({
+            let tell = tell.clone();
+            move || {
+                tell.send(std::thread::current().id()).unwrap();
+                let _ = wait.recv();
+            }
+        });
+        let one = told.recv().unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..40 {
+            let tell = tell.clone();
+            Prompt::spawn(move || tell.send(std::thread::current().id()).unwrap()).join().unwrap();
+            seen.push(told.recv().unwrap());
+        }
+        assert!(!first.is_finished() && !seen.contains(&one));
+        drop(go);
+        first.join().unwrap();
+        // Forty pieces do not take forty threads (other tests give work too).
+        seen.sort_by_key(|id| format!("{id:?}"));
+        seen.dedup();
+        assert!(seen.len() < 20, "{}", seen.len());
+        // A panic reaches whoever joins, and the thread goes on.
+        let failed = Prompt::spawn(|| panic!("on purpose"));
+        while !failed.is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(failed.join().is_err());
+        assert!(Prompt::spawn(|| {}).join().is_ok());
     }
 
     #[test]

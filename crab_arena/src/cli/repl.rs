@@ -99,7 +99,7 @@ impl OneShot {
         // uses it, before its clock starts.
         e.warm();
         e.resolve_racknet();
-        let (json, top) = (self.json, self.top);
+        let (json, top, model) = (self.json, self.top, e.rack_model);
         let sink = out.clone();
         let req = Request { start: std::time::Instant::now(), ..self.req };
         e.analyse(req, move |r, pos, who| {
@@ -107,10 +107,10 @@ impl OneShot {
                 let kind = if r.stop.is_some() { "bestmove" } else { "info" };
                 let mut v = format::json_report(r, pos, top, &[], kind);
                 v["protocol_version"] = serde_json::json!(super::json::PROTOCOL_VERSION);
-                v["search"] = serde_json::json!(super::searched_by(who));
+                super::tell_json(&mut v, r, pos, who, model, Vec::new());
                 emit(&sink, &v.to_string());
             } else {
-                emit(&sink, &format!("{}{}", super::searched_line(r, who), format::table(r, pos, top, &[])));
+                emit(&sink, &format!("{}{}{}", super::searched_line(r, who), format::table(r, pos, top, &[]), super::under_table(r, pos, model)));
             }
         })?;
         e.finish();
@@ -1015,6 +1015,9 @@ impl Shell {
             game.start_clock();
             game.thinking = false;
             let mut text = format!("{}.\n", says("Crab", &mv.hidden().told(&before)));
+            if played.trace.contains(super::NO_LAST_MOVE) {
+                text += &format!("{}\n", super::LAST_MOVE_UNKNOWN);
+            }
             text += &if prompt { game.screen(color) } else { game.view().last().map_or(String::new(), |t| board(&t.before)) };
             if let Some(result) = game.result() {
                 text += &format!("\n{result}");
@@ -1245,8 +1248,9 @@ impl Shell {
         if prompt {
             self.say(if limited { "analysing; type stop to end it now" } else { "analysing; type stop to end" });
         }
+        let model = self.e.rack_model;
         self.e.analyse(req, move |r, pos, who| {
-            let mut t = super::searched_line(r, who) + &format::table(r, pos, top, &also);
+            let mut t = super::searched_line(r, who) + &format::table(r, pos, top, &also) + &super::under_table(r, pos, model);
             if r.stop.is_some() {
                 t += &format!("best: {}", gcg_move(r.lines[0].action, &pos.board));
                 remember(&picks, pos, r.lines.iter().map(|l| (l.action, l.score)).collect());
@@ -1287,6 +1291,7 @@ impl Shell {
         if prompt {
             self.say(&format!("Crab looks at these tiles for {}.", time_text(ms)));
         }
+        let model = self.e.rack_model;
         self.e.analyse(req, move |r, pos, _| {
             if r.stop.is_none() {
                 return;
@@ -1303,6 +1308,7 @@ impl Shell {
                 s += &format!("{:>3}  {:<18} {:>4}  {keeps:<13} {worth}\n", i + 1, gcg_move(l.action, &pos.board), l.score);
             }
             remember(&picks, pos, r.lines.iter().map(|l| (l.action, l.score)).collect());
+            s += &super::under_table(r, pos, model);
             if prompt {
                 s += "commit 1 plays the first of them.";
             }
@@ -1339,8 +1345,9 @@ impl Shell {
             }
             remember(&picks, &pos, vec![(played.action, played.score)]);
             emit(&sink, &format!(
-                "{} plays {} for {}\n  {}\n  {}",
-                played.player.0, gcg_move(played.action, &pos.board), played.score, played.trace, played.clock.prose()
+                "{} plays {} for {}\n  {}\n  {}{}",
+                played.player.0, gcg_move(played.action, &pos.board), played.score, played.trace, played.clock.prose(),
+                if played.trace.contains(super::NO_LAST_MOVE) { format!("\n{}", super::LAST_MOVE_UNKNOWN) } else { String::new() }
             ));
             if prompt {
                 ask(&sink);

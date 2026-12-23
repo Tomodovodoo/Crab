@@ -12,21 +12,23 @@
 //!
 //! The work is done on a thread of its own, which owns all it needs. The turn
 //! waits for news and never for the thread ([`Finalists`]): it leaves at its
-//! deadline with the last judgement that came in.
+//! deadline with the last judgement that came in. The news comes as the
+//! answers of a [`Crew`] do, by one atomic step, so a thread stopped anywhere
+//! does not hold up the turn either.
 use super::{
     Candidate, View,
     analysis::{RackSampler, deeper::{Deals, Deeper, Judged, Known}},
     count,
-    crew::{Ahead, behind_the_rest},
+    crew::{Ahead, Crew, Desk, behind_the_rest},
     cutoff::{StopReason, prior::{STAKE, at_stake}},
     published,
 };
 use crate::{belief::{RootBelief, snis}, klv::Klv, movegen::{Action, Kwg}};
 use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering::Relaxed},
-        mpsc::{Receiver, RecvTimeoutError, channel},
     },
     time::{Duration, Instant},
 };
@@ -37,6 +39,10 @@ pub const LEAST_BAG: usize = 8;
 /// The most moves handed over. Most of the work goes to the few that may
 /// still win.
 pub const MOST: usize = 8;
+/// The fewest, where there are as many: a turn does not end because its leader
+/// is far ahead. That says how little noise is left in six-ply worlds, not
+/// whether they are right, and the time is lost if nobody uses it.
+pub(super) const FEWEST: usize = 3;
 
 /// What six-ply worlds leave open of a gap between two moves (variance), as
 /// far as a turn can measure it, when the better one wins with chance `win`:
@@ -108,10 +114,14 @@ impl Turn {
         let all: Vec<Standing> = standing.collect();
         let top = all.iter().find(|s| s.arm == leader).expect("the leader is in the race").value;
         let open = open(self.bag, top);
-        let (mut last, gone): (Vec<Standing>, Vec<Standing>) =
+        let (mut last, mut gone): (Vec<Standing>, Vec<Standing>) =
             all.into_iter().partition(|s| s.arm == leader || at_stake(top - s.value, (s.noise + open).sqrt()) > SAFE);
+        gone.sort_by(|a, b| b.value.total_cmp(&a.value).then(a.arm.cmp(&b.arm)));
+        // Only the noise of moves still at stake is worth waiting for.
+        let noise = last.iter().map(|s| s.noise).fold(0., f64::max);
+        last.extend(gone.drain(..FEWEST.saturating_sub(last.len()).min(gone.len())));
         let quiet = QUIET * open * (AMPLE * last.len() as f64 / work).min(1.);
-        let loud = last.iter().map(|s| s.noise).fold(0., f64::max) / quiet;
+        let loud = noise / quiet;
         // Six-ply worlds until the gaps are quiet, and then the rest.
         let until_quiet = (loud - 1.).max(0.) * worlds as f64 * each * last.len() as f64;
         if work < until_quiet + LEAST_WORK {
@@ -119,8 +129,8 @@ impl Turn {
         }
         self.gone = gone.iter().map(|s| s.arm).collect();
         if last.len() == 1 {
-            // Safe from noise and from all that is open.
-            return Some(StopReason::Settled);
+            // No other move.
+            return Some(StopReason::OnlyCandidate);
         }
         // Too many: a few more worlds may tell some of them apart.
         if loud > if last.len() > MOST { QUIET } else { 1. } {
@@ -140,10 +150,71 @@ fn known(standing: &[Standing]) -> Vec<Known> {
     standing.iter().map(|s| Known { value: s.value, noise: if s.noise == 0. { ours } else { s.noise / 2. } }).collect()
 }
 
+/// What the thread that plays moves on works with, all of it its own.
+struct Job {
+    kwg: Kwg,
+    klv: Klv,
+    view: View,
+    moves: Vec<(Action, i32)>,
+    known: Vec<Known>,
+    belief: Option<Arc<RootBelief>>,
+    seed: u64,
+    threads: usize,
+    until: Instant,
+    waves: Option<usize>,
+    gate: Option<Arc<dyn Fn() + Send + Sync>>,
+    stop: Arc<AtomicBool>,
+}
+
+/// The moves as judged after one more wave. None: there will be no more.
+type News = Option<Vec<Judged>>;
+
+impl Job {
+    /// Work of the first wave, small so that a turn on a busy machine hears
+    /// something, and the share of all work so far a later one adds.
+    const OPENING: f64 = 10_000.;
+    const GROWTH: f64 = 0.25;
+
+    fn work(&self, desk: &Desk<(), News>) {
+        // Should it panic, the turn plays what it has heard.
+        _ = catch_unwind(AssertUnwindSafe(|| self.play_on(desk)));
+        desk.tell((0, None));
+    }
+
+    fn play_on(&self, desk: &Desk<(), News>) {
+        let sampler: &RackSampler = &|world, rng| self.belief.as_ref().map(|b| b.sample_world(world, rng));
+        let weigher = self.belief.as_ref().and_then(|b| b.weigher(&self.kwg, &self.klv, snis::threads()));
+        let deals = Deals {
+            sampler: self.belief.is_some().then_some(sampler), weigher: weigher.as_ref(), gate: self.gate.as_ref().map(|g| &**g as &(dyn Fn() + Sync)),
+        };
+        // Threads of its own: a wave holds all of them to its end, and a turn
+        // that has left must not wait for that. Beside another search they
+        // also come after its threads.
+        let beside = self.gate.is_some();
+        let workers = rayon::ThreadPoolBuilder::new().num_threads(self.threads)
+            .start_handler(move |_| if beside { behind_the_rest() }).build().expect("a pool");
+        let mut deeper = Deeper::new(&self.kwg, &self.klv, &self.view, &self.moves, deals, self.seed);
+        deeper.know(&self.known);
+        let mut work = Self::OPENING;
+        let mut spent = 0.;
+        for wave in 0..self.waves.unwrap_or(usize::MAX) {
+            let more = deeper.wave(&workers, &self.stop, Some(self.until), work);
+            spent += work;
+            work = work.max(spent * Self::GROWTH);
+            desk.tell((wave, Some(deeper.judged())));
+            if !more || self.stop.load(Relaxed) || Instant::now() >= self.until {
+                break;
+            }
+        }
+    }
+}
+
 /// A few moves being played on, and what is known of them so far.
 pub struct Finalists {
-    news: Receiver<Vec<Judged>>,
+    crew: Crew<(), News>,
     judged: Vec<Judged>,
+    /// There will be no more news.
+    over: bool,
     stop: Arc<AtomicBool>,
 }
 
@@ -154,10 +225,6 @@ impl Drop for Finalists {
 }
 
 impl Finalists {
-    /// Work of the first wave, small so that a turn on a busy machine hears
-    /// something, and the share of all work so far a later one adds.
-    const OPENING: f64 = 10_000.;
-    const GROWTH: f64 = 0.25;
     /// Waves end so long before the turn does, at most, for their news to
     /// arrive.
     const EARLY: Duration = Duration::from_millis(8);
@@ -173,54 +240,37 @@ impl Finalists {
         seed: u64, threads: usize, until: Instant, waves: Option<usize>, gate: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let (send, news) = channel();
-        let (kwg, klv, view, halt) = (kwg.clone(), klv.clone(), view.clone(), stop.clone());
-        let now = Instant::now();
-        let until = until - Self::EARLY.min(until.saturating_duration_since(now) / 16);
-        std::thread::spawn(move || {
-            let sampler: &RackSampler = &|world, rng| belief.as_ref().map(|b| b.sample_world(world, rng));
-            let weigher = belief.as_ref().and_then(|b| b.weigher(&kwg, &klv, snis::threads()));
-            let deals = Deals { sampler: belief.is_some().then_some(sampler), weigher: weigher.as_ref(), gate: gate.as_ref().map(|g| &**g as &(dyn Fn() + Sync)) };
-            // Threads of its own: a wave holds all of them to its end, and a
-            // turn that has left must not wait for that.
-            // Beside another search they also come after its threads.
-            let beside = gate.is_some();
-            let workers = rayon::ThreadPoolBuilder::new().num_threads(threads)
-                .start_handler(move |_| if beside { behind_the_rest() }).build().expect("a pool");
-            let mut deeper = Deeper::new(&kwg, &klv, &view, &moves, deals, seed);
-            deeper.know(&known);
-            let mut work = Self::OPENING;
-            let mut spent = 0.;
-            for _ in 0..waves.unwrap_or(usize::MAX) {
-                let more = deeper.wave(&workers, &halt, Some(until), work);
-                spent += work;
-                work = work.max(spent * Self::GROWTH);
-                if send.send(deeper.judged()).is_err() || !more || halt.load(Relaxed) || Instant::now() >= until {
-                    break;
-                }
-            }
+        let until = until - Self::EARLY.min(until.saturating_duration_since(Instant::now()) / 16);
+        // Only the thread keeps it, so its end is not on the caller's clock.
+        let job = Arc::new(Job {
+            kwg: kwg.clone(), klv: klv.clone(), view: view.clone(), moves, known, belief, seed, threads, until, waves, gate, stop: stop.clone(),
         });
-        Self { news, judged: Vec::new(), stop }
+        Self { crew: Crew::start(1, &job, Job::work), judged: Vec::new(), over: false, stop }
+    }
+
+    /// Whether there was a judgement in it.
+    fn hear(&mut self, news: News) -> bool {
+        self.over |= news.is_none();
+        news.map(|judged| self.judged = judged).is_some()
     }
 
     /// Waits for news, until `until` at most, and says whether some came.
     /// None: there will be no more.
     fn wait(&mut self, until: Instant) -> Option<bool> {
-        match self.news.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            Ok(judged) => {
-                self.judged = judged;
-                Some(true)
-            }
-            Err(RecvTimeoutError::Timeout) => Some(false),
-            Err(RecvTimeoutError::Disconnected) => None,
+        if self.over {
+            return None;
+        }
+        match self.crew.next(until, || Instant::now() >= until) {
+            Some((_, news)) => self.hear(news).then_some(true),
+            None => Some(false),
         }
     }
 
     /// The moves, best first, as judged by now. Empty before the first wave.
     /// Never waits.
     pub fn judged(&mut self) -> &[Judged] {
-        while let Ok(judged) = self.news.try_recv() {
-            self.judged = judged;
+        for (_, news) in self.crew.all() {
+            self.hear(news);
         }
         &self.judged
     }
@@ -257,7 +307,7 @@ pub(super) fn finish(
     let moves = raced.iter().map(|c| (c.action, c.score)).collect();
     let mut going = Finalists::start(kwg, klv, view, moves, known(handed), belief, seed, threads, until, waves, None);
     // This thread only waits, and must not be late.
-    let _ahead = Ahead::of_the_rest();
+    let _ahead = Ahead::to_the_answer(view);
     // The longest without a look at the caller's stop.
     const DEAF: Duration = Duration::from_millis(20);
     while Instant::now() < until && !published::answered() {
@@ -272,10 +322,6 @@ pub(super) fn finish(
             published::post(view, published::Leader {
                 action: c.action, score: c.score, source: "finalists", rounds: lead.worlds, samples: c.samples, mean: lead.value, proven: false,
             });
-        }
-        let cost: f64 = going.judged[1..].iter().map(|j| at_stake(j.gap, j.se)).sum();
-        if waves.is_none() && cost < STAKE {
-            break;
         }
     }
     let lines: Vec<Finalist> = going.judged().iter().map(|j| {
@@ -319,15 +365,19 @@ mod tests {
         assert_eq!(look(&close, 96, 1e6), on());
         // Still too much noise: the race goes on without the hopeless one, if
         // there will be time.
-        let loud = [(0., 0.), (0.004, 0.01), (0.08, 0.01)];
-        assert_eq!(look(&loud, 384, 1e6), (None, vec![], vec![2]));
+        let loud = [(0., 0.), (0.004, 0.01), (0.005, 0.01), (0.08, 0.01)];
+        assert_eq!(look(&loud, 384, 1e6), (None, vec![], vec![3]));
         assert_eq!(look(&loud, 384, 6e4), on());
         // Too many moves are told apart a little longer.
         let many = |se| [[(0., 0.)].as_slice(), &[(0.004, se); MOST + 1]].concat();
         assert_eq!(look(&many(0.004), 3072, 3e5), on());
         assert_eq!(look(&many(0.002), 12288, 3e5), (Some(StopReason::HandedOver), (0..MOST).collect(), vec![]));
-        // Nothing that is open can cost the leader its place.
-        assert_eq!(look(&[(0., 0.), (0.08, 0.003)], 3072, 1e6), (Some(StopReason::Settled), vec![], vec![1]));
+        // Nothing that is open can cost the leader its place: the time goes to
+        // the nearest rivals all the same.
+        assert_eq!(look(&[(0., 0.), (0.08, 0.003), (0.1, 0.003), (0.09, 0.003)], 3072, 2e5), (Some(StopReason::HandedOver), vec![0, 1, 3], vec![2]));
+        // Their noise is no reason to wait.
+        assert_eq!(look(&[(0., 0.), (0.08, 0.01), (0.1, 0.01)], 3072, 2e5), (Some(StopReason::HandedOver), vec![0, 1, 2], vec![]));
+        assert_eq!(look(&[(0., 0.)], 3072, 1e6), (Some(StopReason::OnlyCandidate), vec![], vec![]));
         // Late positions belong to other searches.
         let mut view = roots("mid").remove(0).0;
         assert!(Turn::of(&view).is_some());
@@ -338,9 +388,9 @@ mod tests {
         assert!(Turn::of(&view).is_none());
     }
 
-    fn data() -> Option<(Kwg, Klv)> {
-        let read = |key| std::fs::read(std::env::var(key).ok()?).ok();
-        Some((Kwg::from_bytes(&read("CRAB_KWG")?).ok()?, Klv::from_bytes(&read("CRAB_KLV")?).ok()?))
+    fn data() -> (Kwg, Klv) {
+        let read = |key| std::fs::read(std::env::var(key).expect("CRAB_KWG and CRAB_KLV name the word list")).expect("its file");
+        (Kwg::from_bytes(&read("CRAB_KWG")).unwrap(), Klv::from_bytes(&read("CRAB_KLV")).unwrap())
     }
 
     /// Close standings for the first moves of a static ranking.
@@ -353,7 +403,7 @@ mod tests {
     #[test]
     #[ignore = "requires CRAB_KWG and CRAB_KLV"]
     fn fixed_work_gives_one_answer_on_any_number_of_threads() {
-        let Some((kwg, klv)) = data() else { return };
+        let (kwg, klv) = data();
         for band in ["high", "mid"] {
             let (view, seed) = roots(band).remove(3);
             let (field, all, standing) = handed(&kwg, &klv, &view, 3);
@@ -370,12 +420,123 @@ mod tests {
         }
     }
 
+    /// A leader far ahead is no reason to end the turn.
+    #[test]
+    #[ignore = "requires CRAB_KWG and CRAB_KLV"]
+    fn a_clear_lead_is_played_on_until_the_end() {
+        let (kwg, klv) = data();
+        kwg.word_map();
+        let (view, seed) = roots("mid").remove(3);
+        let (field, mut candidates, _) = handed(&kwg, &klv, &view, 3);
+        let standing: Vec<Standing> = race(&[(0., 0.), (0.4, 0.0005), (0.45, 0.0005)]).collect();
+        let (from, time) = (Instant::now(), Duration::from_millis(1_500));
+        let lines = finish(&kwg, &klv, &view, &field, &mut candidates, &standing, None, seed, 4, from + time, None);
+        assert!(from.elapsed() > time - Duration::from_millis(100), "{:?}, {lines:?}", from.elapsed());
+    }
+
+    /// The system may stop the thread that brings the news anywhere: here one
+    /// that does nothing else, faster than the caller reads. As in the crew's
+    /// own test, a round in which the caller is still inside the allocator
+    /// says nothing.
+    #[cfg(windows)]
+    #[test]
+    fn a_thread_stopped_anywhere_holds_no_turn_up() {
+        use crate::player::crew::tests::heap;
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThreadId() -> u32;
+            fn OpenThread(access: u32, inherit: i32, id: u32) -> isize;
+            fn SuspendThread(thread: isize) -> u32;
+            fn ResumeThread(thread: isize) -> u32;
+            fn CloseHandle(object: isize) -> i32;
+        }
+        fn work((id, stop): &(AtomicU32, Arc<AtomicBool>), desk: &Desk<(), News>) {
+            // SAFETY: it only asks.
+            id.store(unsafe { GetCurrentThreadId() }, SeqCst);
+            while !stop.load(Relaxed) {
+                desk.tell((0, Some(Vec::new())));
+            }
+        }
+        let _one = heap::ONE.lock();
+        let _ahead = Ahead::of_the_rest();
+        heap::WATCHED.set(true);
+        let mut held = 0;
+        for round in 0..300 {
+            let stop = Arc::new(AtomicBool::new(false));
+            let job = Arc::new((AtomicU32::new(0), stop.clone()));
+            let mut going = Finalists { crew: Crew::start(1, &job, work), judged: Vec::new(), over: false, stop };
+            while job.0.load(SeqCst) == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // SAFETY: a thread of this process, which outlives `going`. The
+            // right is to stop it and to let it go.
+            let thread = unsafe { OpenThread(2, 0, job.0.load(SeqCst)) };
+            let back = Arc::new(AtomicBool::new(false));
+            let stopper = std::thread::spawn({
+                let back = back.clone();
+                move || {
+                    let _ahead = Ahead::of_the_rest();
+                    let begin = Instant::now();
+                    while begin.elapsed() < Duration::from_micros(1000 + 7 * round) {
+                        std::hint::spin_loop();
+                    }
+                    // SAFETY: as above.
+                    unsafe { SuspendThread(thread) };
+                    // Long enough to tell, but no test hangs.
+                    while !back.load(Relaxed) && begin.elapsed() < Duration::from_secs(1) {
+                        std::hint::spin_loop();
+                    }
+                    let inside = heap::INSIDE.load(SeqCst);
+                    // SAFETY: as above.
+                    unsafe {
+                        ResumeThread(thread);
+                        CloseHandle(thread);
+                    }
+                    inside
+                }
+            });
+            let start = Instant::now();
+            let until = start + Duration::from_millis(5);
+            while Instant::now() < until {
+                assert!(going.wait(until).is_some(), "it has not ended");
+            }
+            going.judged();
+            let took = start.elapsed();
+            back.store(true, Relaxed);
+            let inside = stopper.join().unwrap();
+            let slow = took > Duration::from_millis(500);
+            assert!(!slow || inside, "{took:?} for 5 ms in round {round}, and not for memory");
+            held += usize::from(slow);
+        }
+        heap::WATCHED.set(false);
+        eprintln!("the heap was held in {held} of 300 rounds");
+        assert!(held < 100, "{held} rounds say nothing");
+    }
+
+    /// The last news is heard before the end, and the end is told once more
+    /// to whoever asks again.
+    #[test]
+    fn all_news_comes_before_the_end() {
+        fn work(_: &(), desk: &Desk<(), News>) {
+            (0..3).for_each(|at| desk.tell((at, Some(vec![Judged { at, value: 0.5, gap: 0., se: 0., worlds: 1 }]))));
+            desk.tell((0, None));
+        }
+        let mut going = Finalists { crew: Crew::start(1, &Arc::new(()), work), judged: Vec::new(), over: false, stop: Arc::default() };
+        let far = Instant::now() + Duration::from_secs(60);
+        for at in 0..3 {
+            assert_eq!((going.wait(far), going.judged[0].at), (Some(true), at));
+        }
+        assert_eq!((going.wait(far), going.wait(far)), (None, None));
+        assert_eq!(going.judged()[0].at, 2);
+    }
+
     /// The turn ends at its deadline, whatever the threads are at, and the
     /// threads end with it.
     #[test]
     #[ignore = "requires CRAB_KWG and CRAB_KLV"]
     fn a_turn_leaves_on_time_with_what_it_knows() {
-        let Some((kwg, klv)) = data() else { return };
+        let (kwg, klv) = data();
         kwg.word_map();
         let gate = std::env::var("CRAB_TIMING_GATE").is_ok_and(|v| v == "1");
         let slack = Duration::from_millis(if gate { 10 } else { 1_000 });

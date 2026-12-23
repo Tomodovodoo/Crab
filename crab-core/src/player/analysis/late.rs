@@ -10,7 +10,7 @@ use crate::{
 };
 use std::{
     collections::HashMap,
-    sync::{atomic::AtomicBool, mpsc::channel},
+    sync::{atomic::{AtomicBool, Ordering}, mpsc::channel},
     time::{Duration, Instant},
 };
 
@@ -20,8 +20,9 @@ use std::{
 /// sampled analysis's drifts. A line's proved bounds always cap them.
 const DRIFT: [f64; 9] = [0.12, 0.08, 0.05, 0.03, 0.02, 0.01, 0.005, 0., 0.];
 
-/// The longest the solver may work without a word of it.
-const NEWS: Duration = Duration::from_millis(200);
+/// How long the solver may work without a word of it: a fiftieth of its time
+/// between these two.
+const NEWS: [Duration; 2] = [Duration::from_millis(20), Duration::from_millis(200)];
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(
@@ -68,6 +69,11 @@ pub(super) fn run(
                 endgames: worlds,
                 proved: ((1. - (l.bounds[1] - l.bounds[0])) * racks as f64 + 1e-9).floor().min(worlds as f64) as u64,
                 exact: physical && l.exact(),
+                win_exact: physical && l.exact(),
+                // The proofs are of the win. The mean of what the draws were
+                // priced at is an estimate, also where the win is proved.
+                spread_exact: false,
+                no_better: false,
                 depth: 0,
                 pv: Vec::new(),
                 plies: Vec::new(),
@@ -93,6 +99,7 @@ pub(super) fn run(
             summary: None,
         }
     };
+    let news = limits.until.map_or(NEWS[1], |u| (u.saturating_duration_since(start) / 50).clamp(NEWS[0], NEWS[1]));
     let last = beside(settings, limits, start, &told, report, |over, passed| {
         let asked = pre_endgame::Settings {
             threads: settings.threads.max(1),
@@ -100,7 +107,7 @@ pub(super) fn run(
             stop: Some(over),
             racks: settings.racks,
             only: settings.moves.iter().map(|m| m.0).collect(),
-            news: Some(NEWS),
+            news: Some(news),
             ..Default::default()
         };
         pre_endgame::solve(kwg, klv, view, &asked, passed)
@@ -124,8 +131,8 @@ pub(super) fn run(
 
 /// Runs `solve` beside this thread, which reports the first pass as it ends,
 /// so that a caller on a short clock holds an answer from then on, and the
-/// latest one on the interval. `solve` gets the
-/// flag that ends it. The report already answered with when it came too late,
+/// latest one on the interval or as [`Settings::at_once`] asks. `solve` gets
+/// the flag that ends it. The report already answered with when it came too late,
 /// or else what it returned.
 fn beside<R: Clone + Send>(
     settings: &Settings, limits: &Limits, start: Instant,
@@ -133,22 +140,29 @@ fn beside<R: Clone + Send>(
     report: &mut dyn FnMut(&Report),
     solve: impl FnOnce(&AtomicBool, &mut dyn FnMut(&R)) -> R + Send,
 ) -> Result<Report, R> {
+    /// Ends `solve` however this thread ends.
+    struct End<'o>(&'o AtomicBool);
+    impl Drop for End<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
     let over = &AtomicBool::new(false);
     std::thread::scope(|scope| {
+        let _end = End(over);
         let (send, passes) = channel();
         let solver = scope.spawn(move || solve(over, &mut |r: &R| {
             let _ = send.send(r.clone());
         }));
         let mut shown: Option<R> = None;
-        let mut watch = Watch::new(limits, settings.interval, start);
+        let mut watch = Watch::of(limits, settings, start);
         watch.over = Some(over);
         let mut answered = None;
         loop {
             match watch.wait(&passes) {
-                // The first at once, later ones on the interval.
                 Wake::Got(r) => {
-                    if shown.is_none() || watch.due() {
-                        report(&told(&r, None));
+                    if watch.news() || shown.is_none() {
+                        watch.tell(|| report(&told(&r, None)));
                     }
                     shown = Some(r);
                 }
@@ -212,6 +226,9 @@ pub(super) fn middle(
                 endgames: 0,
                 proved: 0,
                 exact: false,
+                win_exact: false,
+                spread_exact: false,
+                no_better: false,
                 depth: 0,
                 pv: Vec::new(),
                 plies: Vec::new(),

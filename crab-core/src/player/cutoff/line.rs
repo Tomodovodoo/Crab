@@ -13,7 +13,7 @@
 //! it with the channel's lock in hand, and a race that runs before all others
 //! then takes the processor from that thread and waits for the lock. With
 //! other work on all processors that cost up to 0.6 seconds.
-use super::{PreparedMenu, greedy::Deal, rollout::Rollouts};
+use super::{PreparedMenu, greedy::Deal, rollout::{Hand, Rollouts}};
 use crate::{belief::snis::TracedLeave, movegen::words::Replies, player::Rng};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::{
@@ -86,9 +86,10 @@ impl<'l> Shared<'l> {
     /// A thread's work: until the race is over and has dropped its line.
     fn work(&self, inbox: &Receiver<Task>, outbox: &Sender<Answer>) {
         crate::profile_scope!(Native, Tree);
-        let mut replies = Replies::new();
+        let mut hand = Hand::Racks(Replies::new());
         while let Ok(task) = crate::profiled!(WaitProducer, inbox.recv()) {
-            let answer = catch_unwind(AssertUnwindSafe(|| self.run(task, &mut replies)));
+            self.rollouts.equip(&mut hand);
+            let answer = catch_unwind(AssertUnwindSafe(|| self.run(task, &mut hand)));
             let broken = answer.is_err();
             if outbox.send(answer).is_err() || broken {
                 return;
@@ -100,7 +101,7 @@ impl<'l> Shared<'l> {
         self.stop.load(Relaxed) || Instant::now() >= self.until
     }
 
-    fn run(&self, task: Task, replies: &mut Replies) -> Done {
+    fn run(&self, task: Task, hand: &mut Hand<'_>) -> Done {
         let Task { epoch, first, worlds, arms } = task;
         let mut done = Done { epoch, first, values: Vec::with_capacity(worlds.len() * arms.len()), arms, complete: true };
         for (world, number) in worlds.iter().zip(first..) {
@@ -109,7 +110,7 @@ impl<'l> Shared<'l> {
                 // earlier world was complete at that look.
                 let mut value = None;
                 if self.live[arm].load(Relaxed) && self.epoch.load(Relaxed) == epoch {
-                    let end = self.rollouts.play(&world.deal, number, world.menu.as_ref(), arm, self.until, || self.over(), Some(replies));
+                    let end = self.rollouts.play(&world.deal, number, world.menu.as_ref(), arm, self.until, || self.over(), hand.lend());
                     value = end.map(|end| self.rollouts.value(&end));
                     if value.is_none() {
                         done.complete = false;
@@ -119,6 +120,7 @@ impl<'l> Shared<'l> {
                 done.values.push(value);
             }
         }
+        self.rollouts.played(done.values.len());
         done
     }
 }
@@ -141,8 +143,9 @@ pub(super) struct Line<'l> {
     tasks: Sender<Task>,
     done: Receiver<Answer>,
     /// The other end of the tasks, if the race itself runs on a thread of
-    /// this pool. It then plays some of them while it waits.
-    help: Option<(Receiver<Task>, Replies)>,
+    /// this pool. It then plays some of them while it waits. A hand cannot
+    /// borrow from the line it is kept in, so this one goes rack by rack.
+    help: Option<(Receiver<Task>, Hand<'static>)>,
     threads: usize,
     /// Worlds dealt and not yet taken. The first has number `first`.
     rows: VecDeque<Row>,
@@ -195,7 +198,7 @@ impl<'l> Line<'l> {
         let line = Self {
             tasks,
             done,
-            help: workers.current_thread_index().map(|_| (inbox.clone(), Replies::new())),
+            help: workers.current_thread_index().map(|_| (inbox.clone(), Hand::Racks(Replies::new()))),
             threads: workers.current_num_threads(),
             rows: VecDeque::new(),
             first: 0,
@@ -282,9 +285,9 @@ impl<'l> Line<'l> {
             if busy {
                 continue;
             }
-            match self.help.as_mut().and_then(|(inbox, replies)| Some((inbox.try_recv().ok()?, replies))) {
-                Some((task, replies)) => {
-                    let done = self.shared.run(task, replies);
+            match self.help.as_mut().and_then(|(inbox, hand)| Some((inbox.try_recv().ok()?, hand))) {
+                Some((task, hand)) => {
+                    let done = self.shared.run(task, hand);
                     self.note(Ok(done));
                 }
                 None => std::thread::sleep(NAP),

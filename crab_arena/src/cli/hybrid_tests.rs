@@ -85,10 +85,10 @@ pub(in crate::cli) fn mocked(
     Some(anytime::analyze(&data.kwg, &data.klv, view, &settings, deals, limits, &workers, &mut slots, encode, long, report).map_err(|e| anyhow!(e)))
 }
 
-const FAST: Device = Device { packet: Duration::from_millis(2), fails_after: u64::MAX, second_fails: false };
+pub(super) const FAST: Device = Device { packet: Duration::from_millis(2), fails_after: u64::MAX, second_fails: false };
 
 /// A session on real word lists whose hybrid runs on `device`.
-fn session(dir: &str, device: Device) -> Options {
+pub(super) fn session(dir: &str, device: Device) -> Options {
     super::super::FORCE_HYBRID.store(true, Ordering::Relaxed);
     crate::ALLOW_CPU_FALLBACK.store(true, Ordering::Relaxed);
     *DEVICE.lock().unwrap_or_else(|p| p.into_inner()) = Some(device);

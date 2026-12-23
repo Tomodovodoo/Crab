@@ -2,18 +2,23 @@
 //! spend: a 1-second game, 25 minutes with an increment, or a fixed time per
 //! move.
 //!
-//! It works from the time left and the turns still to come. A turn's share is
-//! its own weight against the weight expected after it, so it keeps no state
-//! between turns and can take over a game anywhere. A starting clock, where the
-//! caller knows one, only makes the reserve larger.
+//! Time left over at the end of a game is worth nothing, so it keeps back only
+//! what the turns still to come are likely to use. Turns share the time left by
+//! their weight, but one that tends to end by itself, on a proof, is planned at
+//! less than its share. What a turn does not use goes to the ones after it: the
+//! rule starts afresh from the time left each turn, keeps no state, and can take
+//! over a game anywhere. A starting clock, where the caller knows one, only
+//! makes the reserve larger.
 //!
 //! ```text
 //! let deadline = Clock::game(remaining, increment).grant(&view).starting(start);
 //! ```
 //!
-//! How a search reads a [`Deadline`]: it stops as soon as its move is settled,
-//! at `target` otherwise, and at `hard` if more time could still change the
-//! move. [`Deadline::until`] is that rule.
+//! How a search reads a [`Deadline`]: it stops as soon as its move is proved or
+//! the only one, at `target` otherwise, and at `hard` if more time could still
+//! change the move. [`Deadline::until`] is that rule. A leader far ahead is no
+//! reason to stop: noise is not all that can be wrong, and at the end of a game
+//! the time is lost.
 use super::View;
 use std::time::{Duration, Instant};
 
@@ -40,8 +45,6 @@ pub struct Situation {
     pub bag: usize,
     /// Tiles on the mover's rack.
     pub rack: usize,
-    /// The mover's score less the opponent's.
-    pub spread: i32,
 }
 
 /// What a turn may spend, from its start. `target <= hard`, and both are above
@@ -75,19 +78,47 @@ const LEAST: Duration = Duration::from_micros(100);
 
 /// A turn's weight by tiles in the bag, linear between knots. Time measured
 /// close to worthless at bags 8 and up, and buys proofs at bags 1 to 4.
-const WEIGHTS: [(f64, f64); 6] = [(0., 3.), (1., 10.), (4., 10.), (8., 5.), (20., 2.), (40., 1.)];
+const WEIGHTS: [(f64, f64); 6] = [(0., 3.), (1., 8.), (4., 8.), (8., 4.), (20., 2.), (40., 1.)];
 /// The player's turns to come: one per 7.7 tiles in the bag less the four that
 /// go before the next one, and 1.6 with the bag empty (768 recorded games).
+/// Whether the game is decided does not count: later turns are decided too then,
+/// and saving for them buys nothing.
 const PER_TILE: f64 = 0.13;
 const NEXT_TURN: usize = 4;
 const EMPTY_BAG: f64 = 1.6;
-/// Later turns are planned at half their weight: many return before their
-/// target, and by then many games are decided.
-const LATER: f64 = 0.5;
+/// Later turns are planned three tenths below their weight: a game can end
+/// without them, and time spent now is not left over.
+const LATER: f64 = 0.7;
+/// The weight of a second or later turn with the bag empty. In 290 games of 60
+/// seconds they took 1 ms in the middle and under 1 s together at most, but
+/// after a first one without a result they need time too.
+const REPEAT: f64 = 1.;
 /// How much more a turn may weigh when it is not settled at its target.
 const STRETCH: f64 = 2.;
-/// The least a decided position weighs against a level one.
-const DECIDED: f64 = 0.2;
+
+/// The seconds beyond which a turn is more and more likely to have ended by
+/// itself. Read off the same 290 games. With an empty bag 95% of the results
+/// were proved in 0.15 s, but one in ten took 0.7 s or more for the best spread
+/// and one in a hundred 10 s. At one tile three quarters ended within 1.4 s, at
+/// two a third within 14 s, at three and four none. From 5 to 14 tiles a third
+/// ended early, half of those within 3 s. A clear lead ended a turn then and
+/// does not now, but planned so less is left over than with their full share.
+fn ends(bag: usize) -> f64 {
+    match bag {
+        0 => 0.25,
+        1 => 1.,
+        2 | 5..=ENDS_TO => 15.,
+        _ => f64::INFINITY,
+    }
+}
+/// The most tiles at which turns end by themselves.
+const ENDS_TO: usize = 14;
+
+/// What a later turn of this share is planned to use: all of a short one, and
+/// about the root of the share times `ends` where it is far beyond that.
+fn planned(share: f64, ends: f64) -> f64 {
+    share / (1. + share / ends).sqrt()
+}
 
 impl Clock {
     /// A game clock, with or without an increment.
@@ -116,7 +147,7 @@ impl Clock {
     /// more than is left after the reserve.
     pub fn grant(&self, now: impl Into<Situation>) -> Grant {
         let now = now.into();
-        let (turns, later) = now.to_come();
+        let turns = now.to_come();
         let increment = self.increment.as_secs_f64();
         let start = self.initial.unwrap_or_default().max(self.remaining);
         let reserve = self.overhead.saturating_mul(2).max((start / RESERVE.0).min(RESERVE.1)).as_secs_f64()
@@ -124,9 +155,9 @@ impl Clock {
         let left = after_reserve(self.remaining.as_secs_f64(), reserve);
         let most = self.cap.map_or(f64::INFINITY, |cap| (cap - self.overhead.min(cap / 4)).as_secs_f64()).min(left);
         let pool = left + turns * increment;
-        let weight = now.weight();
+        let weight = by_bag(now.bag);
         let share = |weight: f64| {
-            let time = (pool * weight / (weight + later)).min(most);
+            let time = now.share(weight, pool).min(most);
             Duration::try_from_secs_f64(time).unwrap_or(Duration::MAX).max(LEAST)
         };
         Grant { target: share(weight), hard: share(STRETCH * weight) }
@@ -142,25 +173,36 @@ fn after_reserve(time: f64, reserve: f64) -> f64 {
 }
 
 impl Situation {
-    /// The mover's turns expected after this one, and their weight.
-    fn to_come(self) -> (f64, f64) {
+    /// The mover's turns expected after this one.
+    fn to_come(self) -> f64 {
         if self.bag == 0 {
             // Few games last beyond the turn that plays out.
-            let turns = 0.1 + 0.1 * self.rack as f64;
-            return (turns, LATER * turns * by_bag(0));
+            return 0.1 + 0.1 * self.rack as f64;
         }
-        let tiles = self.bag.saturating_sub(NEXT_TURN);
-        let drawing: f64 = (1..=tiles).map(by_bag).sum();
-        (PER_TILE * tiles as f64 + EMPTY_BAG, LATER * (PER_TILE * drawing + EMPTY_BAG * by_bag(0)))
+        PER_TILE * self.bag.saturating_sub(NEXT_TURN) as f64 + EMPTY_BAG
     }
 
-    /// This turn's weight: less when the result is no longer in doubt. In the
-    /// recorded games the spread still to come had a variance of about 900
-    /// plus 99 for each tile in the bag.
-    fn weight(self) -> f64 {
-        let variance = 900. + 99. * self.bag as f64;
-        let doubt = (-f64::from(self.spread).powi(2) / (2. * variance)).exp();
-        by_bag(self.bag) * doubt.max(DECIDED)
+    /// This turn's part of `pool` at `weight`: the level at which it and what
+    /// is planned for the later turns take up all of it.
+    fn share(self, weight: f64, pool: f64) -> f64 {
+        let tiles = self.bag.saturating_sub(NEXT_TURN);
+        let steady: f64 = (ENDS_TO + 1..=tiles).map(by_bag).sum();
+        let needed = |level: f64| {
+            let later = if self.bag == 0 {
+                self.to_come() * REPEAT * level
+            } else {
+                let turn = |bag| planned(by_bag(bag) * level, ends(bag));
+                let ending: f64 = (1..=tiles.min(ENDS_TO)).map(turn).sum();
+                LATER * (PER_TILE * (steady * level + ending) + turn(0))
+            };
+            weight * level + later
+        };
+        let (mut low, mut high) = (0., pool / weight);
+        for _ in 0..40 {
+            let level = (low + high) / 2.;
+            if needed(level) > pool { high = level } else { low = level }
+        }
+        weight * low
     }
 }
 
@@ -177,7 +219,6 @@ impl From<&View> for Situation {
         Self {
             bag: count(&view.unseen) - view.opponent_rack_size,
             rack: count(&view.rack),
-            spread: view.scores[0] - view.scores[1],
         }
     }
 }
@@ -193,7 +234,7 @@ impl Grant {
 
 impl Deadline {
     /// How long a search may run: to `hard` while its move is still open, else
-    /// to `target`. A search whose move is settled stops without asking.
+    /// to `target`. A search whose move is proved stops without asking.
     pub fn until(&self, open: bool) -> Instant {
         if open { self.hard } else { self.target }
     }

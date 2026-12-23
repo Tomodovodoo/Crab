@@ -7,7 +7,7 @@
 //! boards that differ by one placement share about two thirds of them.
 use super::*;
 use super::lanes::{self, Ask, Before, Builder, Lanes, List};
-use crate::movegen::{best::Best, tiles_left, words::{self, Held}};
+use crate::{movegen::{best::Best, tiles_left, words::{self, Held}}, player::{late_mid, match_expectation::first_empty}};
 use std::sync::atomic::AtomicU64 as Word;
 
 /// Tiles of one rack, pool or placement: four bits for each of the 27 kinds,
@@ -500,8 +500,26 @@ pub(super) struct Tables {
     pub ends: Shelf,
     /// Bounds of positions with tiles in the bag: see `prune`.
     pub known: Shelf,
+    /// Made for one long search, which keeps them to itself.
+    roomy: bool,
 }
+
 static IDLE: std::sync::Mutex<Vec<Tables>> = std::sync::Mutex::new(Vec::new());
+
+/// Puts what a turn is done with among the idle for the next one, or frees it
+/// if two are there. A turn that starts while threads of the last are still
+/// at work makes its own, and so many of them never come into use again.
+pub(super) fn keep<T>(idle: &std::sync::Mutex<Vec<T>>, one: T) {
+    const KEPT: usize = 2;
+    let mut kept = idle.lock().unwrap_or_else(|p| p.into_inner());
+    if kept.len() < KEPT {
+        kept.push(one);
+    } else {
+        // Nobody waits for the list while it is freed.
+        drop(kept);
+        drop(one);
+    }
+}
 
 impl Tables {
     pub fn take() -> Self {
@@ -511,14 +529,21 @@ impl Tables {
             replies: Shelf::new(1 << 16),
             ends: Shelf::new(1 << 19),
             known: Shelf::new(1 << 16),
+            roomy: false,
         });
         for shelf in [&tables.whole, &tables.replies, &tables.ends, &tables.known] {
             shelf.next_turn();
         }
         tables
     }
+    /// Room for minutes, 445 MB when all of it is used.
+    fn roomy() -> Self {
+        Self { whole: Shelf::new(1 << 17), replies: Shelf::new(1 << 19), ends: Shelf::new(1 << 22), known: Shelf::new(1 << 21), roomy: true }
+    }
     pub fn give_back(self) {
-        IDLE.lock().unwrap_or_else(|p| p.into_inner()).push(self);
+        if !self.roomy {
+            keep(&IDLE, self);
+        }
     }
     /// Tests and benchmarks that count work start from nothing.
     pub fn forget() {
@@ -545,9 +570,25 @@ pub(in crate::player) struct Statics {
 }
 
 impl Statics {
+    /// Whether they can be had for `view`: a set has a bit for each of 30
+    /// letters and two blanks, ours and unseen.
+    pub fn fits(view: &View) -> bool {
+        let blanks = view.rack[26] + view.unseen[26];
+        blanks <= 2 && count(&view.rack) + count(&view.unseen) <= 30 + usize::from(blanks)
+    }
+    /// For a turn of the search that plays whole games from bag 5 up.
+    pub fn eager(view: &View) -> Self {
+        let mut statics = Self::new(view);
+        statics.lists.first = Lanes::SOON;
+        statics
+    }
     /// For the turn of `view`.
     pub fn new(view: &View) -> Self {
         Self { tables: Some(Tables::take()), lists: Lanes::new(view) }
+    }
+    /// For minutes on `view`.
+    pub(super) fn roomy(view: &View) -> Self {
+        Self { tables: Some(Tables::roomy()), lists: Lanes::new(view) }
     }
     pub(super) fn tables(&self) -> &Tables {
         self.tables.as_ref().expect("there until the end")
@@ -584,28 +625,53 @@ impl<'a> Finder<'a> {
         }
     }
 
-    /// Static moves on `ground` to the end of the game: the final spread for
-    /// the mover, and whether the first move goes out and wins.
-    pub fn play_out(&mut self, ground: &mut Ground<'a>, s: &Stand) -> (i32, bool) {
-        let (me, mut s, mut won, depth) = (s.me(), *s, None, ground.depth());
-        while !s.terminal {
-            let row = self.best(ground, &s);
+    /// Static moves on `ground` from an empty bag to the end of the game: the
+    /// final spread for the mover, whether the first move goes out and wins,
+    /// and how often the mover wins with best play.
+    pub fn play_out(&mut self, ground: &mut Ground<'a>, start: &Stand) -> (i32, bool, f64) {
+        let (me, mut s, depth) = (start.me(), *start, ground.depth());
+        let first = self.best(ground, &s);
+        let mut row = first;
+        loop {
             ground.push(row.0);
             s.play(row);
-            won.get_or_insert(s.terminal && s.scores[me] > s.scores[1 - me]);
+            if s.terminal {
+                break;
+            }
+            row = self.best(ground, &s);
         }
+        let played = s.scores[me] - s.scores[1 - me];
+        let won = ground.depth() == depth + 1 && played > 0;
         ground.back_to(depth);
-        (s.scores[me] - s.scores[1 - me], won == Some(true))
+        let (left, theirs) = (start.racks[me] - Tiles::used(first.0), start.racks[1 - me]);
+        let seen = Some(late_mid::chance(played));
+        (played, won, first_empty(start.margin() + first.1, &left.rack(), &theirs.rack(), seen))
+    }
+
+    /// The mover's static move at an empty bag alone: the final spread that
+    /// static play would reach on average (fitted, 18 points either way),
+    /// whether that move goes out and wins, and how often the mover wins with
+    /// best play.
+    pub fn glance(&mut self, ground: &mut Ground<'a>, s: &Stand) -> (i32, bool, f64) {
+        let row = self.best(ground, s);
+        let (left, theirs) = (s.racks[s.me()] - Tiles::used(row.0), s.racks[1 - s.me()]);
+        let lead = s.margin() + row.1;
+        let spread = lead + if left.is_empty() { 2 * theirs.points() } else { (7 * theirs.points() - 14 * left.points() - 24 * theirs.count() as i32 - 80) / 10 };
+        (spread, left.is_empty() && spread > 0, first_empty(lead, &left.rack(), &theirs.rack(), None))
     }
 
     /// The static policy's move for the mover of `s` on `ground`: what
     /// `player::best` returns.
     pub fn best(&mut self, ground: &mut Ground<'a>, s: &Stand) -> (Action, i32) {
+        self.reply(ground, s.racks[s.me()], s.racks[1 - s.me()], s.left.into())
+    }
+
+    /// The same for `rack` against `theirs` with `left` tiles in the bag.
+    pub fn reply(&mut self, ground: &mut Ground<'a>, rack: Tiles, theirs: Tiles, left: usize) -> (Action, i32) {
         let (klv, shared) = (self.klv, self.shared);
         let Self { cards, held, builder, .. } = self;
         let (tables, lists) = (shared.tables(), &shared.lists);
-        let rack = s.racks[s.me()];
-        let worth = if s.left > 0 { Worth::Bag(tiles_left::class(s.left.into()) as u8) } else { Worth::Empty(s.racks[1 - s.me()].points() as u8) };
+        let worth = if left > 0 { Worth::Bag(tiles_left::class(left) as u8) } else { Worth::Empty(theirs.points() as u8) };
         let whole = match worth {
             Worth::Bag(bag) => Some(done(with(with(ground.name(), rack.0), bag.into()))),
             Worth::Empty(_) => None,
@@ -769,6 +835,17 @@ impl Card {
 mod tests {
     use super::*;
     use crate::player::{DrawBag, State, best};
+
+    /// Two are kept for the next turn, the rest is freed at once.
+    #[test]
+    fn idle_tables_are_two_at_most() {
+        let (idle, one) = (std::sync::Mutex::new(Vec::new()), std::sync::Arc::new(()));
+        (0..5).for_each(|_| keep(&idle, one.clone()));
+        assert_eq!((idle.lock().unwrap().len(), std::sync::Arc::strong_count(&one)), (2, 3));
+        idle.lock().unwrap().pop();
+        keep(&idle, one.clone());
+        assert_eq!(std::sync::Arc::strong_count(&one), 3);
+    }
 
     /// Static play from every kind of late position, on both boards at once,
     /// from racks that can be there and from racks only imagined.

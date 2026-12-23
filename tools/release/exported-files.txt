@@ -18,6 +18,7 @@ crab-core/examples/drain-check.rs
 crab-core/examples/drain-check/defense.rs
 crab-core/examples/drain-check/floor.rs
 crab-core/examples/endgame-bench.rs
+crab-core/examples/endings.rs
 crab-core/examples/late_belief.rs
 crab-core/examples/leaves.rs
 crab-core/examples/peg-first-empty-prices.rs
@@ -70,6 +71,7 @@ crab-core/src/pipeline_data.rs
 crab-core/src/player.rs
 crab-core/src/player/analysis.rs
 crab-core/src/player/analysis/deeper.rs
+crab-core/src/player/analysis/empty_bag.rs
 crab-core/src/player/analysis/ending.rs
 crab-core/src/player/analysis/evidence.rs
 crab-core/src/player/analysis/late.rs
@@ -131,10 +133,12 @@ crab-core/src/player/endgame/v2/replies.rs
 crab-core/src/player/endgame/v2/rows.rs
 crab-core/src/player/endgame/v2/shelf.rs
 crab-core/src/player/endgame/v2/spell.rs
+crab-core/src/player/endgame/v2/strips.rs
 crab-core/src/player/endgame/v2/table.rs
 crab-core/src/player/endgame/v2/tiles.rs
 crab-core/src/player/endgame/v2/wait.rs
 crab-core/src/player/endgame/v2/walk.rs
+crab-core/src/player/even.rs
 crab-core/src/player/finalists.rs
 crab-core/src/player/finite.rs
 crab-core/src/player/last_draw.rs
@@ -142,6 +146,7 @@ crab-core/src/player/late_mid.rs
 crab-core/src/player/late_mid/endless.rs
 crab-core/src/player/late_mid/field.rs
 crab-core/src/player/late_mid/play.rs
+crab-core/src/player/late_mid/points.rs
 crab-core/src/player/late_mid/tests.rs
 crab-core/src/player/match_expectation.rs
 crab-core/src/player/match_expectation/first_empty.rs
@@ -363,6 +368,7 @@ crab_arena/src/cli/repl.rs
 crab_arena/src/cli/setup.rs
 crab_arena/src/cli/siu.rs
 crab_arena/src/cli/source.rs
+crab_arena/src/cli/steps.rs
 crab_arena/src/cli/tests.rs
 crab_arena/src/clock_grade.rs
 crab_arena/src/clock_replay.rs

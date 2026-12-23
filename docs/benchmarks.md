@@ -279,10 +279,10 @@ shows whether a build computes the same thing as this version.
 crab bench --kwg /path/to/NWL23.kwg --klv /path/to/NWL23.klv2 --threads 6
 ```
 
-| Leave table | Signature of 0.2.0 and 0.2.1 | Signature of 0.1.1 | Signature of 0.1.0 |
+| Leave table | Signature of 0.2.2 | Signature of 0.2.0 and 0.2.1 | Signature of 0.1.1 | Signature of 0.1.0 |
 | --- | --- | --- | --- |
-| The `NWL23.klv2` that Crab downloads, also Macondo's (`c9526d6e…`) | `b802f9d8d341650e` | `7bcc722d5658343d` | `829b36e2ad13bfbf` |
-| MAGPIE's `NWL23.klv2` (`8ff8db0d…`) | `f4c297229a02a4c1` | `394ef06925defdd1` | `425cb223d41d258f` |
+| The `NWL23.klv2` that Crab downloads, also Macondo's (`c9526d6e…`) | `b52f5bbdfd5e6bcd` | `b802f9d8d341650e` | `7bcc722d5658343d` | `829b36e2ad13bfbf` |
+| MAGPIE's `NWL23.klv2` (`8ff8db0d…`) | `cb82d504b7f7fdaa` | `f4c297229a02a4c1` | `394ef06925defdd1` | `425cb223d41d258f` |
 
 Any other file gives another signature. `--scale N` multiplies the work, and changes
 the signature too.

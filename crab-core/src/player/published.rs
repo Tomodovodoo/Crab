@@ -16,8 +16,10 @@
 //!
 //! A post for any other position (a reply searched inside the turn, a pass
 //! reply on the same board) is ignored: the root is the whole position. A
-//! proven move is not replaced by a heuristic one, and a frozen board takes
-//! nothing. Posting reads the search's state and never changes it: the same
+//! proven move is not replaced by a heuristic one, nor a searched one by one
+//! that nothing has looked at, and a frozen board takes nothing. Where the
+//! search gives way to a lesser one, its leader stays until that one has
+//! looked long enough ([`hold`]). Posting reads the search's state and never changes it: the same
 //! worlds, the same order and the same result, with or without a board. With
 //! none installed it costs one thread-local read per post site.
 //!
@@ -30,7 +32,7 @@ use crate::movegen::Action;
 use std::cell::RefCell;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 /// A search's best move for the root so far: the move, its score, which
@@ -46,6 +48,13 @@ pub struct Leader {
     pub samples: u64,
     pub mean: f64,
     pub proven: bool,
+}
+
+impl Leader {
+    /// Not just the first move of a search that has yet to begin.
+    pub fn searched(&self) -> bool {
+        self.proven || self.rounds > 0 || self.samples > 0
+    }
 }
 
 /// A position as a search sees it: who holds what, the scores and the
@@ -72,6 +81,9 @@ impl Key {
 pub struct Board {
     root: Key,
     latest: Mutex<Option<Leader>>,
+    /// The samples it takes to replace `latest` ([`hold`]), or 0. Read and
+    /// set under its lock.
+    bar: AtomicU64,
     /// Set under the lock of `latest`, so no post lands after it.
     frozen: Arc<AtomicBool>,
     /// At its latest wave boundary, a search of this root found that no rack
@@ -83,7 +95,7 @@ pub struct Board {
 impl Board {
     /// A board for the moves of `root`'s player in `root`'s position.
     pub fn for_root(root: &View) -> Self {
-        Self { root: Key::of(root), latest: Mutex::default(), frozen: Arc::default(), impossible: Default::default() }
+        Self { root: Key::of(root), latest: Mutex::default(), bar: AtomicU64::new(0), frozen: Arc::default(), impossible: Default::default() }
     }
 
     /// Whether a search of this root found its last move impossible, so an
@@ -112,8 +124,11 @@ impl Board {
 
     fn take(&self, leader: Leader) {
         let mut latest = self.lock();
-        if !self.frozen.load(Ordering::Acquire) && !(latest.is_some_and(|l| l.proven) && !leader.proven) {
+        let early = leader.samples < self.bar.load(Ordering::Relaxed);
+        let worse = |l: Leader| !leader.proven && (l.proven || early || l.searched() && !leader.searched());
+        if !self.frozen.load(Ordering::Acquire) && !latest.is_some_and(worse) {
             *latest = Some(leader);
+            self.bar.store(0, Ordering::Relaxed);
         }
     }
 }
@@ -144,6 +159,12 @@ pub fn wanted() -> bool {
     CURRENT.with(|c| c.borrow().is_some())
 }
 
+/// Whether somebody waits for the move of a search of `view` on this thread:
+/// not of a reply searched inside it.
+pub fn awaited(view: &View) -> bool {
+    CURRENT.with(|c| c.borrow().as_ref().is_some_and(|b| b.root == Key::of(view)))
+}
+
 /// Whether the caller has answered without the search on this thread, which
 /// may then end: nothing it finds is read. Never true with no board.
 pub fn answered() -> bool {
@@ -153,6 +174,43 @@ pub fn answered() -> bool {
 /// The flag behind [`answered`], for a search to give the threads it starts.
 pub fn answered_flag() -> Option<Arc<AtomicBool>> {
     CURRENT.with(|c| c.borrow().as_ref().map(|b| b.frozen.clone()))
+}
+
+/// The search on this thread has failed and a lesser one goes on: the leader
+/// it posted, if any, stays until the other's has `enough(leader)` samples.
+pub fn hold(enough: impl Fn(&Leader) -> u64) {
+    CURRENT.with(|c| {
+        if let Some(board) = &*c.borrow() {
+            let latest = board.lock();
+            if let Some(l) = latest.filter(Leader::searched) {
+                board.bar.store(enough(&l), Ordering::Relaxed);
+            }
+        }
+    });
+}
+
+/// The leader that still stands since [`hold`].
+pub fn held() -> Option<Leader> {
+    CURRENT.with(|c| c.borrow().as_ref().and_then(|board| {
+        let latest = board.lock();
+        latest.filter(|_| board.bar.load(Ordering::Relaxed) > 0)
+    }))
+}
+
+/// Posts the `leader` of a search that has settled its question, however few
+/// samples that took: nothing is held against it ([`hold`]).
+pub(crate) fn settle(view: &View, leader: Leader) {
+    CURRENT.with(|c| {
+        if let Some(board) = &*c.borrow()
+            && board.root == Key::of(view)
+        {
+            // Under its lock, as `hold` sets it.
+            let latest = board.lock();
+            board.bar.store(0, Ordering::Relaxed);
+            drop(latest);
+            board.take(leader);
+        }
+    });
 }
 
 fn post_key(key: Key, leader: Leader) {
@@ -310,9 +368,23 @@ mod tests {
             assert_eq!(board.freeze().map(|l| l.rounds), Some(4));
             assert!(answered() && flag.load(Ordering::Relaxed), "the search is told");
             post(&root, Leader { rounds: 5, ..proven });
+            assert_eq!(board.latest().map(|l| l.rounds), Some(4), "nothing after the freeze");
+        });
+        let board = Arc::new(Board::for_root(&root));
+        with(&board, || {
+            let first = Leader { rounds: 0, samples: 0, ..heuristic };
+            post(&root, first);
+            assert_eq!(board.latest(), Some(first));
+            post(&root, heuristic);
+            post(&root, first);
+            assert_eq!(board.latest(), Some(heuristic), "a search that begins does not replace what another has found");
+            hold(|l| l.samples + 9);
+            post(&root, Leader { samples: 9, ..heuristic });
+            assert_eq!(held(), Some(heuristic), "nor one that has looked at too little");
+            post(&root, Leader { samples: 10, ..heuristic });
+            assert_eq!((held(), board.latest().map(|l| l.samples)), (None, Some(10)));
         });
         assert!(!answered() && answered_flag().is_none(), "only inside `with`");
-        assert_eq!(board.latest().map(|l| l.rounds), Some(4), "nothing after the freeze");
     }
 
     /// NWL23 from CRAB_KWG and CRAB_KLV, its word map built.

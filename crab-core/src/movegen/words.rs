@@ -292,13 +292,29 @@ impl Winners for Best {
     }
 }
 
+/// The k best moves, kept in order while they are few. A longer list is put
+/// in order once, at its end: two blanks have over ten thousand moves.
 struct Ranked {
     k: usize,
     rows: Vec<Best>,
 }
+
+impl Ranked {
+    const FEW: usize = 256;
+
+    fn done(mut self) -> Vec<Best> {
+        if self.k > Self::FEW {
+            self.rows.sort_unstable_by(|a, b| b.equity.total_cmp(&a.equity).then_with(|| a.action.cmp(&b.action)));
+            self.rows.dedup_by(|a, b| a.action == b.action && a.equity == b.equity);
+            self.rows.truncate(self.k);
+        }
+        self.rows
+    }
+}
+
 impl Winners for Ranked {
     fn threshold(&self) -> f32 {
-        if self.rows.len() == self.k {
+        if self.k <= Self::FEW && self.rows.len() == self.k {
             self.rows[self.k - 1].equity
         } else {
             f32::NEG_INFINITY
@@ -306,6 +322,10 @@ impl Winners for Ranked {
     }
 
     fn offer(&mut self, action: Action, score: i32, equity: f32) {
+        if self.k > Self::FEW {
+            self.rows.push(Best { action, score, equity });
+            return;
+        }
         if equity < self.threshold() {
             return;
         }
@@ -549,7 +569,7 @@ fn ranked(prepared: &Prepared<'_>, map: &WordMap, subsets: &Subsets, bag: usize,
         rows: vec![subsets.pass()],
     };
     subsets.exchanges(bag, |action, equity| ranked.offer(action, 0, equity));
-    search(prepared, map, subsets, tiles_left::by_played(bag), ranked).rows
+    search(prepared, map, subsets, tiles_left::by_played(bag), ranked).done()
 }
 
 fn search<W: Winners>(prepared: &Prepared<'_>, map: &WordMap, subsets: &Subsets, placed: [f32; 8], best: W) -> W {

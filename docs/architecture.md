@@ -174,29 +174,42 @@ the best move of its deepest finished search and marks the value as an estimate.
 ## How long a turn takes
 
 In a game with a clock, one routine decides what every turn may use, for both engines and
-every protocol (`crab-core/src/player/clock.rs`). It looks at the time left, the increment,
-the tiles in the bag and on the rack, and the score.
+every protocol (`crab-core/src/player/clock.rs`). It looks at the time left, the increment and
+the tiles in the bag and on the rack. Time that is left when the game ends was wasted, so it
+keeps back only what the later turns will probably use.
 
-- **Late turns get more.** A turn at 1 to 4 tiles in the bag counts ten times as much as a
-  turn in the opening, one at 8 tiles five times, and one with an empty bag three times.
-- **Decided games get less**, down to a fifth, once the score difference is larger than the
-  tiles that are left usually make up.
-- **Two limits.** A search stops when its move is settled, and otherwise at a target. The
+- **Late turns get more.** A turn at 1 to 4 tiles in the bag counts eight times as much as a
+  turn in the opening, one at 8 tiles four times.
+- **Little is kept for turns that end by themselves.** With an empty bag the result is usually
+  proved in a few milliseconds, and a proof at one or two tiles often comes early too. Those
+  turns can still have much time, but the ones before them do not save for it.
+- **What a turn did not use goes to the next ones.** Every turn divides the time that is left
+  afresh. The last turn with tiles in the bag may take nearly all of it.
+- **A decided game is no reason to save.** A turn gets the same time whatever the score.
+- **A clear lead does not end a turn.** The search goes on to its target, with better rollouts
+  for the best few moves. Only a proof, a solved ending or a single legal move ends it sooner.
+- **Two limits.** The target is where a search stops. The
   empty-bag solver and the solver for 1 to 4 tiles may go on to a second, later limit when
   more time could still change the move.
 - **A reserve** of 200 ms is kept back for answers that arrive late, or a twentieth of the
   starting clock if that is more, up to two seconds.
 
-The usual target per turn, from a replay of 768 games of one match, and the part of the clock
-that is left at the end:
+The usual target per turn, from a replay of 290 games of one match, and the part of the clock
+that is left at the end: in the typical game, and in the one game in ten with the most:
 
-| Clock | 31+ | 15–30 | 8–14 | 5–7 | 1–4 | Empty | Left over |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| 1 s | 42 ms | 53 ms | 89 ms | 162 ms | 208 ms | 106 ms | 43% |
-| 5 s | 277 ms | 332 ms | 547 ms | 990 ms | 1.3 s | 636 ms | 32% |
-| 60 s | 3.4 s | 4.1 s | 6.7 s | 12.2 s | 15.6 s | 7.8 s | 31% |
-| 5 min + 3 s | 19.8 s | 24 s | 39 s | 70 s | 90 s | 45 s | 33% |
-| 25 min | 89 s | 106 s | 174 s | 315 s | 404 s | 201 s | 29% |
+| Clock | 31+ | 15–30 | 8–14 | 5–7 | 1–4 | Empty | Left over | One in ten |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 s | 40 ms | 69 ms | 114 ms | 162 ms | 150 ms | 28 ms | 23% | 34% |
+| 5 s | 0.3 s | 0.5 s | 0.7 s | 1 s | 0.8 s | 0.1 s | 8% | 23% |
+| 60 s | 4.1 s | 6.2 s | 8.2 s | 10 s | 8 s | 1 s | 5% | 20% |
+| 5 min + 3 s | 27 s | 38 s | 39 s | 39 s | 27 s | 9 s | 5% | 20% |
+| 10 min | 50 s | 71 s | 66 s | 66 s | 46 s | 5 s | 2% | 15% |
+
+The replay lets a turn that was still searching when its time ran out use any time it is given.
+On the longest clocks some of those would end by themselves, and more would be left.
+
+Some time is always left. Nobody knows in advance which turn is the last, and a proof can end
+that turn at once. On clocks of a few seconds the reserve is most of it.
 
 ## Guessing the opponent's tiles
 
@@ -267,11 +280,14 @@ analysis (`crab analyze`, or `sim` and `infinite` in the console) works differen
   played to the end of the game, and with time the replies are searched ever more carefully
   and the endgames solved.
 - **At 1 to 4 tiles** it is the solver described above, and it can end by itself.
-- **At an empty bag** every legal move is solved, with limits that grow each round.
-- **The errors it prints are honest.** They include what the ways to judge that it has not
-  tried yet may still change.
-- **It says what is proved.** `exact` marks a move whose value is proved. The best
-  move is proved only when every legal move has an exact value.
+- **At an empty bag** the best move is solved first, which proves that no other is better. Then every
+  other legal move is, the likeliest first, with limits that grow each round.
+- **The errors it prints cover chance, and only part of what is still open.** A longer analysis can
+  change the difference between two moves by more than its error: in one position it changed by
+  nearly three errors between 45 seconds and five minutes.
+- **It says what is proved.** `win_exact` marks a move whose win, draw or loss is proved for
+  every way the hidden tiles can lie, `spread_exact` one whose final spread is solved too. The best
+  move can be proved before the others have an exact value of their own.
 - **It stops at once.** `stop` ends the search and prints the latest full result.
   [In one test](release/STOP-LATENCY.md) that took 3 to 4 milliseconds.
 

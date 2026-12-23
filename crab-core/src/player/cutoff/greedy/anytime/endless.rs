@@ -367,7 +367,7 @@ impl Known<'_> {
         Line {
             action: c.action, score: c.score, leave: std::array::from_fn(|t| self.rack[t] - used[t]), equity: c.prior, worlds: 0,
             win: self.guess(c).0, win_se: 0.1, gap_se: 0.05, spread: self.now + f64::from(c.prior), spread_se: 25.,
-            endgames: 0, proved: 0, exact: false, depth: 0, pv: Vec::new(), plies: Vec::new(),
+            endgames: 0, proved: 0, exact: false, win_exact: false, spread_exact: false, no_better: false, depth: 0, pv: Vec::new(), plies: Vec::new(),
         }
     }
 

@@ -231,8 +231,21 @@
           "type": "integer",
           "minimum": 0
         },
+        "spread_exact": {
+          "type": "boolean",
+          "description": "final_spread is solved. Always false with tiles in the bag. Added in 0.2.2: absent in older output"
+        },
         "exact": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "At an empty bag the endgame is solved, margin included. With tiles in the bag the win, draw or loss is proved. New programs should read win_exact and spread_exact"
+        },
+        "win_exact": {
+          "type": "boolean",
+          "description": "The win, draw or loss of this move is proved for every way the hidden tiles can lie. Added in 0.2.2: absent in older output"
+        },
+        "no_better": {
+          "type": "boolean",
+          "description": "endgame: proved no better than the best move, its own value still an estimate"
         },
         "pv": {
           "type": "array",
@@ -538,6 +551,10 @@
         "id": {
           "$ref": "#/$defs/id"
         },
+        "rack_model": {
+          "type": "string",
+          "description": "What dealt the opponent's tiles: the rack model that is set, or uniform where it had no last move to read"
+        },
         "search": {
           "type": "string",
           "description": "crab-deep-hybrid for the net's own search, else anytime-analysis; new values may be added"
@@ -623,6 +640,10 @@
         },
         "id": {
           "$ref": "#/$defs/id"
+        },
+        "rack_model": {
+          "type": "string",
+          "description": "What dealt the opponent's tiles: the rack model that is set, or uniform where it had no last move to read"
         },
         "search": {
           "type": "string",
@@ -726,6 +747,10 @@
         },
         "fallback": {
           "type": "boolean"
+        },
+        "rack_model": {
+          "type": "string",
+          "description": "What dealt the opponent's tiles: the rack model that is set, or uniform where it had no last move to read"
         },
         "trace": {
           "type": "string"

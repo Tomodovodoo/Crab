@@ -140,6 +140,7 @@ pub fn turn_answer(played: &super::Played, pos: &Position) -> Value {
     let mut turn = json!({
         "type":"turn","engine":played.player.0,"move":siu_move(played.action,&pos.board),
         "gcg":gcg_move(played.action,&pos.board),"score":played.score,"fallback":played.fallback,"trace":played.trace,
+        "rack_model":played.rack_model.to_string(),
         "clock":played.clock.json(),
     });
     let notices = super::turn_notices(&played.trace);
@@ -421,14 +422,13 @@ pub fn serve(lines: Lines, opts: &Options, out: Sink) -> Result<()> {
                     let sink = out.clone();
                     let id2 = id.clone();
                     let hush = quiet.clone();
-                    let base = crab_core::belief::multiset::resolving_fallbacks();
+                    let (base, model) = (crab_core::belief::multiset::resolving_fallbacks(), e.rack_model);
                     e.analyse(req, move |r, pos, who| {
                         if hush.load(std::sync::atomic::Ordering::Acquire) {
                             return;
                         }
                         let kind = if r.stop.is_some() { "bestmove" } else { "info" };
                         let mut report = format::json_report(r, pos, top, &also, kind);
-                        report["search"] = json!(super::searched_by(who));
                         let mut notices = Vec::new();
                         if r.stop.is_some() && super::gpu_failure_untold() {
                             notices.push(super::gpu_failed_notice());
@@ -436,9 +436,7 @@ pub fn serve(lines: Lines, opts: &Options, out: Sink) -> Result<()> {
                         if super::racknet_resolved_late(base) {
                             notices.push(super::racknet_resolving_notice());
                         }
-                        if !notices.is_empty() {
-                            report["notice"] = json!(notices.join("; "));
-                        }
+                        super::tell_json(&mut report, r, pos, who, model, notices);
                         emit(&sink, &envelope(report, &id2));
                     })?;
                 }

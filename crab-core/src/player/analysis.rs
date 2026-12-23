@@ -13,14 +13,14 @@
 //! work most lowers the expected loss of playing the leader ([`super::next`]), so a
 //! clear choice settles on cheap worlds and a close one is played out ever
 //! more carefully. With one to four tiles in the bag the pre-endgame solver
-//! takes over ([`late`]) until it has a proof, and with none every root
-//! move's endgame is solved under a growing node cap.
+//! takes over ([`late`]) until it has a proof, and with none the root is
+//! solved and then the endgame after each of its moves ([`empty_bag`]).
 //!
 //! World `w` of a level is a pure function of the seed, the level and `w`,
 //! and work is counted in moves and nodes, never timed: a fixed amount of it
 //! gives the same values on any machine and thread count.
 use super::{
-    Candidate, View, count, endgame, late_mid, points, pre_endgame, shortlist,
+    Candidate, View, count, late_mid, points, pre_endgame, shortlist,
     plystats::{PlyStat, Summary},
 };
 use crate::{
@@ -31,17 +31,19 @@ use crate::{
 };
 use rayon::prelude::*;
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
 pub mod deeper;
 pub(in crate::player) mod ending;
+mod empty_bag;
 mod evidence;
 mod late;
 mod playout;
 mod sampled;
 mod sums;
+pub use empty_bag::FIRST_ENDGAME_CAP;
 pub use sampled::SCOUT;
 
 /// The champion's rollout: six plies, the root move included.
@@ -261,6 +263,13 @@ pub struct Settings<'a> {
     pub gate: Option<&'a (dyn Fn() + Sync)>,
     /// Another search is the main one: this one's threads come after its.
     pub behind: bool,
+    /// Report all that is finished within [`SOON`], not only on the interval:
+    /// for a caller that answers with the latest report if the search ends
+    /// late.
+    pub at_once: bool,
+    /// Only the best move is wanted: an empty bag ends once it is proved,
+    /// whatever the others are worth.
+    pub best_only: bool,
 }
 
 impl Default for Settings<'_> {
@@ -282,6 +291,8 @@ impl Default for Settings<'_> {
             weigher: None,
             gate: None,
             behind: false,
+            at_once: false,
+            best_only: false,
         }
     }
 }
@@ -294,7 +305,7 @@ pub enum Phase {
     /// every rack the opponent can hold, above that playouts whose endgames
     /// are proved under a node cap.
     PreEndgame,
-    /// Empty bag: each root move's endgame solved under a growing node cap.
+    /// Empty bag: the root solved, and each root move's endgame.
     Endgame,
 }
 
@@ -322,9 +333,18 @@ pub struct Line {
     /// Endgames reached, and those whose win, draw or loss was proved.
     pub endgames: u64,
     pub proved: u64,
-    /// The value is exact: an endgame solved, or at bags 1 to 4 every way
-    /// the hidden tiles can lie.
+    /// At an empty bag win and spread are both solved. With tiles in the bag
+    /// it is `win_exact`.
     pub exact: bool,
+    /// The win, draw or loss of this move is proved for every way the hidden
+    /// tiles can lie.
+    pub win_exact: bool,
+    /// `spread` is solved too: at an empty bag it goes with the solved
+    /// endgame, with tiles in the bag it is never set.
+    pub spread_exact: bool,
+    /// Empty bag: proved to be no better than the first line, while its own
+    /// value is still an estimate (`exact` is false).
+    pub no_better: bool,
     /// Empty bag: plies the deepest completed search of this move's endgame
     /// reached (the root move not counted).
     pub depth: usize,
@@ -376,6 +396,16 @@ pub struct Report {
     pub summary: Option<std::sync::Arc<Summary>>,
 }
 
+impl Report {
+    /// The first line is proved the best of all legal moves. At an empty bag
+    /// that comes before `done`: the others are then no better, and their own
+    /// values still to be found.
+    pub fn best_proved(&self) -> bool {
+        let known = || self.lines[0].exact && self.lines[1..].iter().all(|l| l.exact || l.no_better);
+        self.complete_field && (self.done || known())
+    }
+}
+
 /// When to end. `stop` is polled between worlds and solves.
 pub struct Limits<'a> {
     pub stop: &'a AtomicBool,
@@ -410,12 +440,24 @@ impl Limits<'_> {
 /// a second.
 const GRACE: Duration = Duration::from_millis(10);
 
+/// The shortest time between two reports of finished work nobody waits for:
+/// all that a search on a full machine can finish without its caller hearing.
+/// Where a report is dear it is `DEAR` times what the last one took, up to the
+/// second figure: on a full machine one may take long for no fault of its own.
+const SOON: [Duration; 2] = [Duration::from_millis(5), Duration::from_millis(50)];
+const DEAR: u32 = 20;
+
 /// The thread beside a running search: it reports on the interval and
 /// answers when the search is late.
 struct Watch<'a> {
     limits: &'a Limits<'a>,
     interval: Duration,
     last: Instant,
+    /// Reports finished work at once ([`Settings::at_once`]), when it last
+    /// did, and how long that took.
+    at_once: bool,
+    told: Instant,
+    took: Duration,
     /// When the stop or the time limit was first seen.
     ended: Option<Instant>,
     /// Set then, for a search that ends by a flag of its own.
@@ -434,7 +476,25 @@ enum Wake<T> {
 
 impl<'a> Watch<'a> {
     fn new(limits: &'a Limits<'a>, interval: Duration, start: Instant) -> Self {
-        Self { limits, interval, last: start, ended: None, over: None }
+        Self { limits, interval, last: start, at_once: false, told: start, took: Duration::ZERO, ended: None, over: None }
+    }
+
+    fn of(limits: &'a Limits<'a>, settings: &Settings, start: Instant) -> Self {
+        Self { at_once: settings.at_once, ..Self::new(limits, settings.interval, start) }
+    }
+
+    /// Whether to report what has just been finished.
+    fn news(&mut self) -> bool {
+        // What comes in after the end is the last there will be.
+        self.due() || self.at_once && (self.told.elapsed() >= (self.took * DEAR).clamp(SOON[0], SOON[1]) || self.limits.reason(0).is_some())
+    }
+
+    /// Reports.
+    fn tell(&mut self, report: impl FnOnce()) {
+        let start = Instant::now();
+        report();
+        self.told = Instant::now();
+        self.took = self.told - start;
     }
 
     /// Whether a progress report is due now.
@@ -552,10 +612,7 @@ pub fn analyze(
     };
     let mut last = if bag == 0 {
         // The field of an empty bag never grows.
-        let mut report = |r: &Report| report(&Report { complete_field: complete, ..r.clone() });
-        let mut last = endgame_run(kwg, view, settings, limits, &candidates, &pool, start, &mut report);
-        last.complete_field = complete;
-        last
+        empty_bag::run(kwg, view, settings, limits, &candidates, complete, &pool, start, &mut report)
     } else if pre_endgame::BAGS.contains(&bag) && settings.solvable() && limits.leader_worlds.is_none() && limits.threshold_z.is_none() {
         // The solver ranks every legal move, whatever the static width.
         let every = settings.moves.is_empty();
@@ -574,238 +631,6 @@ pub fn analyze(
         report(&last);
     }
     last
-}
-
-/// The node cap of an endgame's first round; each round raises it fourfold.
-pub const FIRST_ENDGAME_CAP: u64 = 1_000;
-
-/// Empty bag: solve each root move's child position, raising the node cap
-/// fourfold a round, until every move is exact or the limits end it. Rounds
-/// are bounded by nodes alone, so a fixed number of rounds gives the same
-/// values on any machine; a solve cut short by `stop` or the time limit is
-/// dropped, and a line keeps its deepest completed search.
-#[allow(clippy::too_many_arguments)]
-fn endgame_run(
-    kwg: &Kwg,
-    view: &View,
-    settings: &Settings,
-    limits: &Limits,
-    candidates: &[Candidate],
-    workers: &rayon::ThreadPool,
-    start: Instant,
-    report: &mut impl FnMut(&Report),
-) -> Report {
-    let mut lines: Vec<Line> = candidates
-        .iter()
-        .map(|c| Line {
-            action: c.action,
-            score: c.score,
-            leave: leave_of(&view.rack, c.action),
-            equity: c.prior,
-            worlds: 0,
-            // Unvalued until a round solves it: the static fallback.
-            win: 0.5,
-            win_se: 0.,
-            gap_se: 0.,
-            spread: f64::from(view.scores[0] - view.scores[1]) + f64::from(c.prior),
-            spread_se: 0.,
-            endgames: 0,
-            proved: 0,
-            exact: false,
-            depth: 0,
-            pv: Vec::new(),
-            plies: Vec::new(),
-        })
-        .collect();
-    let mut cap = FIRST_ENDGAME_CAP;
-    // The cap of the last round every line finished, and rounds finished.
-    let mut done_cap = 0u64;
-    let mut rounds = 0usize;
-    let mut work = 0u64;
-    let mut watch = Watch::new(limits, settings.interval, start);
-    let mut nodes = 0u64;
-    let finish = |lines: &[Line], rounds: usize, done_cap: u64, work: u64, nodes: u64, stop: Option<&'static str>| {
-        let mut lines = lines.to_vec();
-        // Valued lines first; a line no round has valued yet keeps its
-        // static order below them, never mixed with solved spreads.
-        lines.sort_by(|a, b| {
-            (b.worlds > 0)
-                .cmp(&(a.worlds > 0))
-                .then(if a.worlds > 0 { b.spread.total_cmp(&a.spread) } else { std::cmp::Ordering::Equal })
-                .then(b.equity.total_cmp(&a.equity))
-        });
-        let done = lines.iter().all(|l| l.exact);
-        Report {
-            phase: Phase::Endgame,
-            level: rounds,
-            plies: lines.iter().map(|l| l.depth).max().unwrap_or(0),
-            node_cap: done_cap,
-            reach: Reach { moves: lines.iter().filter(|l| l.worlds > 0).count(), plies: usize::MAX, ..Reach::default() },
-            lines,
-            work,
-            nodes,
-            elapsed: start.elapsed(),
-            done,
-            complete_field: false,
-            stop: if done && stop.is_none() { Some("exact") } else { stop },
-            rack_approximate: false,
-            belief_impossible: false,
-            summary: None,
-        }
-    };
-    loop {
-        if let Some(reason) = limits.reason(0) {
-            let r = finish(&lines, rounds, done_cap, work, nodes, Some(reason));
-            report(&r);
-            return r;
-        }
-        if lines.iter().all(|l| l.exact) {
-            let r = finish(&lines, rounds, done_cap, work, nodes, None);
-            report(&r);
-            return r;
-        }
-        if settings.max_level.is_some_and(|m| rounds > m) {
-            let r = finish(&lines, rounds, done_cap, work, nodes, Some("depth"));
-            report(&r);
-            return r;
-        }
-        let deadline = limits.until.unwrap_or_else(|| Instant::now() + Duration::from_secs(365 * 86_400));
-        let snapshot = &lines;
-        let mut answered = None;
-        let run_round = || workers.install(|| snapshot
-            .par_iter()
-            .map(|l| {
-                if l.exact || limits.stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
-                    return None;
-                }
-                Some(child_value(kwg, view, l.action, l.score, deadline, cap, limits.stop))
-            })
-            .collect::<Vec<Option<(f64, bool, Vec<(Action, i32)>, u64, usize)>>>());
-        // As in the sampled run: the last completed round is reported on the
-        // interval while this one runs.
-        let solved = std::thread::scope(|scope| {
-            let (done, finished) = std::sync::mpsc::channel::<()>();
-            let round = scope.spawn(move || {
-                let r = run_round();
-                let _ = done.send(());
-                r
-            });
-            loop {
-                match watch.wait(&finished) {
-                    Wake::Got(()) | Wake::Over => break,
-                    Wake::Report => {
-                        let mut r = finish(snapshot, rounds, done_cap, work, nodes, None);
-                        r.stop = None;
-                        report(&r);
-                    }
-                    // A time limit in the first round waits for its values.
-                    Wake::Late(reason) => {
-                        if work > 0 || reason == "stop" {
-                            let r = finish(snapshot, rounds, done_cap, work, nodes, Some(reason));
-                            report(&r);
-                            answered = Some(r);
-                        }
-                        let _ = finished.recv();
-                        break;
-                    }
-                }
-            }
-            round.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
-        });
-        if let Some(r) = answered {
-            return r;
-        }
-        // Solves running when the stop or the time limit came may have been
-        // cut short by it rather than by the cap: only exact ones count.
-        let interrupted = limits.stop.load(Ordering::Relaxed) || Instant::now() >= deadline;
-        let mut finished = true;
-        for (l, s) in lines.iter_mut().zip(solved) {
-            if l.exact {
-                continue;
-            }
-            let Some((spread, exact, pv, searched, depth)) = s else {
-                finished = false;
-                continue;
-            };
-            nodes += searched;
-            if interrupted && !exact {
-                finished = false;
-                continue;
-            }
-            work += 1;
-            // A search that finished no ply has no value; a shallower one
-            // than this line already has adds nothing.
-            if !exact && (depth == 0 || depth < l.depth) {
-                continue;
-            }
-            l.spread = spread;
-            l.exact = exact;
-            l.depth = depth;
-            l.win = if spread > 0. { 1. } else if spread < 0. { 0. } else { 0.5 };
-            l.endgames = 1;
-            l.proved = u64::from(exact);
-            l.worlds = 1;
-            l.pv = pv;
-        }
-        if finished {
-            done_cap = cap;
-            rounds += 1;
-            cap = cap.saturating_mul(4);
-        }
-        // Each finished level too: a caller whose time ends before the next
-        // report has nothing better to answer with.
-        if watch.due() || finished {
-            // A progress report never names a stop: only the final one does.
-            let mut r = finish(&lines, rounds, done_cap, work, nodes, None);
-            r.stop = None;
-            report(&r);
-        }
-    }
-}
-
-/// Final spread for the root mover after `action`, whether it is exact, and
-/// the solved reply line.
-fn child_value(
-    kwg: &Kwg,
-    view: &View,
-    action: Action,
-    score: i32,
-    deadline: Instant,
-    cap: u64,
-    stop: &AtomicBool,
-) -> (f64, bool, Vec<(Action, i32)>, u64, usize) {
-    let leave = leave_of(&view.rack, action);
-    let mut board = view.board;
-    if let Action::Place(slots) = action {
-        board = crate::lanes::apply_place(&board, &slots);
-    }
-    let mine = view.scores[0] + score;
-    let theirs = view.scores[1];
-    if count(&leave) == 0 {
-        let held = points(&view.unseen);
-        return (f64::from(mine + held - (theirs - held)), true, Vec::new(), 0, 0);
-    }
-    let scoreless = if score == 0 { view.scoreless + 1 } else { 0 };
-    if scoreless >= 6 {
-        return (
-            f64::from((mine - points(&leave)) - (theirs - points(&view.unseen))),
-            true,
-            Vec::new(),
-            0,
-            0,
-        );
-    }
-    let child = View {
-        board,
-        rack: view.unseen,
-        unseen: leave,
-        opponent_rack_size: count(&leave),
-        scores: [theirs, mine],
-        scoreless,
-        last: None,
-    };
-    let solved = endgame::solve_capped_cancellable(kwg, &child, deadline, cap, stop);
-    (f64::from(-solved.spread), solved.solved, solved.pv, solved.nodes, solved.depth)
 }
 
 #[cfg(test)]
@@ -832,13 +657,9 @@ pub(super) mod tests {
         assert!(matches!(Watch::new(&limits, Duration::from_secs(60), Instant::now()).wait(&search), Wake::Late("movetime")));
     }
 
-    pub(super) fn data() -> Option<(Kwg, Klv)> {
-        let kwg = std::env::var("CRAB_KWG").ok()?;
-        let klv = std::env::var("CRAB_KLV").ok()?;
-        Some((
-            Kwg::from_bytes(&std::fs::read(kwg).ok()?).ok()?,
-            Klv::from_bytes(&std::fs::read(klv).ok()?).ok()?,
-        ))
+    pub(super) fn data() -> (Kwg, Klv) {
+        let read = |key| std::fs::read(std::env::var(key).expect("CRAB_KWG and CRAB_KLV name the word list")).expect("its file");
+        (Kwg::from_bytes(&read("CRAB_KWG")).unwrap(), Klv::from_bytes(&read("CRAB_KLV")).unwrap())
     }
 
     /// The search42 game 0 position before turn 7 (bag 56), from the CGP.
@@ -882,14 +703,14 @@ pub(super) mod tests {
     }
 
     /// search42 game 0 before turn 23: the bag is empty.
-    fn endgame_view() -> View {
+    pub(super) fn endgame_view() -> View {
         view_of("5PLEWS4C/9CHINTZ/3WEBBIER4A/9I1G2R/9M1E3/7MOP1O3/6FEU1GI3/5TATTlED3/6Q2AR1A2/2V2YIN1XU1UH1/F1INJERA2NORIA/A1TOONS3DEETS/D1A1E7I1K/GULLY9O/E13I", "DELNORS", [327, 362])
     }
 
     #[test]
     #[ignore = "requires CRAB_KWG and CRAB_KLV"]
     fn a_depth_limited_endgame_ends_with_a_reason_and_the_cap_it_finished() {
-        let Some((kwg, klv)) = data() else { return };
+        let (kwg, klv) = data();
         let stop = AtomicBool::new(false);
         let settings = Settings { width: usize::MAX, max_level: Some(0), threads: 2, ..Settings::default() };
         let limits = Limits { stop: &stop, until: None, leader_worlds: None, threshold_z: None };
@@ -908,7 +729,7 @@ pub(super) mod tests {
     #[test]
     #[ignore = "requires CRAB_KWG and CRAB_KLV"]
     fn iterations_are_a_hard_limit_and_plies_are_real() {
-        let Some((kwg, klv)) = data() else { return };
+        let (kwg, klv) = data();
         let stop = AtomicBool::new(false);
         let view = midgame();
         for n in [1u64, 5, 100] {
@@ -928,7 +749,7 @@ pub(super) mod tests {
     #[test]
     #[ignore = "requires CRAB_KWG and CRAB_KLV"]
     fn a_matched_move_gets_as_many_worlds_as_any_other() {
-        let Some((kwg, klv)) = data() else { return };
+        let (kwg, klv) = data();
         let stop = AtomicBool::new(false);
         let view = midgame();
         // Two moves far behind the best, one of them matched.
@@ -950,7 +771,7 @@ pub(super) mod tests {
     #[ignore = "requires CRAB_KWG and CRAB_KLV"]
     fn a_width_equal_to_the_legal_count_is_a_complete_field() {
         // Width 12 with exactly 12 legal moves.
-        let Some((kwg, klv)) = data() else { return };
+        let (kwg, klv) = data();
         let view = endgame_view();
         let legal = shortlist(&kwg, &klv, &view, usize::MAX >> 1).len();
         let stop = AtomicBool::new(false);
@@ -974,7 +795,7 @@ pub(super) mod tests {
     #[test]
     #[ignore = "requires CRAB_KWG and CRAB_KLV"]
     fn a_pre_endgame_ends_in_a_proof_over_every_legal_move() {
-        let Some((kwg, klv)) = data() else { return };
+        let (kwg, klv) = data();
         let stop = AtomicBool::new(false);
         let limits = Limits { stop: &stop, until: None, leader_worlds: None, threshold_z: None };
         let view = pre_endgame();
@@ -987,6 +808,8 @@ pub(super) mod tests {
         assert!(reports.iter().rev().skip(1).all(|r| *r == (None, false)) && reports.last() == Some(&(Some("exact"), true)));
         // Errors never exceed what is proved.
         assert!(r.lines.iter().all(|l| l.proved <= l.endgames && !(l.exact && l.win_se > 0.)));
+        // A proof of the win says nothing about the spread.
+        assert!(r.lines[0].exact && r.lines.iter().all(|l| l.win_exact == l.exact && !l.spread_exact));
         // A level or a number of rollouts names the sampled analysis.
         let settings = Settings { max_level: Some(0), ..settings };
         let limits = Limits { leader_worlds: Some(64), ..limits };
@@ -994,10 +817,25 @@ pub(super) mod tests {
         assert_eq!((r.stop, r.lines[0].worlds), (Some("worlds"), 64));
     }
 
+    /// Lost on every draw. Its wins are proved and its spreads are not: 5K.SO
+    /// was called exact at -55, and loses by 71.5.
+    #[test]
+    #[ignore = "requires CRAB_KWG and CRAB_KLV"]
+    fn a_proved_loss_has_no_exact_spread() {
+        let (kwg, klv) = data();
+        let stop = AtomicBool::new(false);
+        let limits = Limits { stop: &stop, until: Some(Instant::now() + Duration::from_secs(60)), leader_worlds: None, threshold_z: None };
+        let view = view_of("7N7/6JINX5/2m4P7/2IF1TESTEEs3/2NAME9/W1UNI10/O1T1T2S7/R1I1Y2U3Q3/KRAI2IDEATIVE1/1A1B3O5FA/1D1I3R1C4V/1U1D3ABA1ORZO/1L1E3LOP4U/1A1MAYO1WE4C/1R2GONGS5H", "EEINOST", [342, 406]);
+        let r = analyze(&kwg, &klv, &view, &Settings { threads: 6, ..Settings::default() }, &limits, |_| {});
+        let first = &r.lines[0];
+        assert!(first.exact && first.win_exact && first.win == 0. && first.spread > -30., "{} {} {}", first.exact, first.win, first.spread);
+        assert!(r.lines.iter().all(|l| !l.spread_exact));
+    }
+
     #[test]
     #[ignore = "requires CRAB_KWG and CRAB_KLV"]
     fn an_unvalued_move_shows_its_static_fallback_and_progress_keeps_time() {
-        let Some((kwg, klv)) = data() else { return };
+        let (kwg, klv) = data();
         let stopped = AtomicBool::new(true);
         let now = |v: &View| f64::from(v.scores[0] - v.scores[1]);
         for view in [midgame(), endgame_view()] {
@@ -1027,7 +865,7 @@ pub(super) mod tests {
     #[test]
     #[ignore = "requires CRAB_KWG and CRAB_KLV"]
     fn an_analysis_never_stands_still() {
-        let Some((kwg, klv)) = data() else { return };
+        let (kwg, klv) = data();
         for view in [midgame(), b15()] {
             let stop = AtomicBool::new(false);
             let settings = Settings { threads: 3, interval: Duration::from_millis(100), ..Settings::default() };
@@ -1054,7 +892,7 @@ pub(super) mod tests {
     #[test]
     #[ignore = "requires CRAB_KWG and CRAB_KLV"]
     fn the_first_worlds_are_reported_at_once() {
-        let Some((kwg, klv)) = data() else { return };
+        let (kwg, klv) = data();
         let stop = AtomicBool::new(false);
         let settings = Settings { threads: 2, interval: Duration::from_secs(3600), ..Settings::default() };
         let limits = Limits { stop: &stop, until: None, leader_worlds: Some(64), threshold_z: None };
@@ -1066,7 +904,7 @@ pub(super) mod tests {
     #[test]
     #[ignore = "requires CRAB_KWG and CRAB_KLV"]
     fn worlds_and_values_do_not_depend_on_threads_and_no_move_starves() {
-        let Some((kwg, klv)) = data() else { return };
+        let (kwg, klv) = data();
         let view = midgame();
         let stop = AtomicBool::new(false);
         let run = |threads| {

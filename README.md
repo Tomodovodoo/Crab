@@ -24,9 +24,9 @@ blocks the unsigned binary on first run, allow it once.)
 
 | Your computer | Download |
 | --- | --- |
-| Windows (PC from ~2015+) | [windows-x86_64-v3.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.1/crab-v0.2.1-windows-x86_64-v3.zip) |
-| Mac (Apple silicon, M1 or later) | [osx-arm64.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.1/crab-v0.2.1-osx-arm64.zip) |
-| Linux (PC from ~2015+) | [linux-x86_64-v3.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.1/crab-v0.2.1-linux-x86_64-v3.zip) |
+| Windows (PC from ~2015+) | [windows-x86_64-v3.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.2/crab-v0.2.2-windows-x86_64-v3.zip) |
+| Mac (Apple silicon, M1 or later) | [osx-arm64.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.2/crab-v0.2.2-osx-arm64.zip) |
+| Linux (PC from ~2015+) | [linux-x86_64-v3.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.2/crab-v0.2.2-linux-x86_64-v3.zip) |
 
 Need older PCs, Linux Arm, or an NVIDIA GPU build? See [Other downloads](#other-downloads).
 
@@ -92,7 +92,8 @@ interactive console or CLI. Type `crab help` or see [docs/cli.md](docs/cli.md).
 55.7% (standard error 2.5) against 0.1.0 over 290 games. We stopped that match early, when it was
 ahead, so the true lead may be a little smaller.
 
-**The games below were played by version 0.1.0.** Version 0.2.0 has not played Macondo or MAGPIE.
+**The games below were played by version 0.1.0.** For newer versions see the
+[release notes](https://github.com/Tomodovodoo/Crab/releases/latest).
 
 <!-- match-results:start -->
 The GPU engine played 604 games against each of two other strong engines, both at their strong settings. Each player had 60 seconds for the whole game. Every deal was played twice, with the seats swapped.
@@ -115,14 +116,14 @@ Other programs were also using this computer during part of the match, and at ti
 
 | Computer | Download |
 | --- | --- |
-| Windows, any 64-bit PC | [windows-x86_64.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.1/crab-v0.2.1-windows-x86_64.zip) |
-| Windows with an NVIDIA card | [windows-x86_64-cuda.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.1/crab-v0.2.1-windows-x86_64-cuda.zip) |
-| Linux, any 64-bit PC | [linux-x86_64.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.1/crab-v0.2.1-linux-x86_64.zip) |
-| Linux with an NVIDIA card (Ubuntu 22.04, Debian 12 or newer) | [linux-x86_64-cuda.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.1/crab-v0.2.1-linux-x86_64-cuda.zip) |
-| Linux on 64-bit Arm | [linux-aarch64.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.1/crab-v0.2.1-linux-aarch64.zip) |
+| Windows, any 64-bit PC | [windows-x86_64.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.2/crab-v0.2.2-windows-x86_64.zip) |
+| Windows with an NVIDIA card | [windows-x86_64-cuda.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.2/crab-v0.2.2-windows-x86_64-cuda.zip) |
+| Linux, any 64-bit PC | [linux-x86_64.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.2/crab-v0.2.2-linux-x86_64.zip) |
+| Linux with an NVIDIA card (Ubuntu 22.04, Debian 12 or newer) | [linux-x86_64-cuda.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.2/crab-v0.2.2-linux-x86_64-cuda.zip) |
+| Linux on 64-bit Arm | [linux-aarch64.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.2/crab-v0.2.2-linux-aarch64.zip) |
 
 Intel Macs: build from source. Checksums (`SHA256SUMS`) are on the
-[release page](https://github.com/Tomodovodoo/Crab/releases/tag/v0.2.1).
+[release page](https://github.com/Tomodovodoo/Crab/releases/tag/v0.2.2).
 
 ### Build from source
 

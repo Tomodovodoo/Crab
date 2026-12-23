@@ -411,10 +411,15 @@ fn deep_variant_allowing(name: &str, klv: &std::path::Path, threads: usize, mode
     } else {
         None
     };
+    cli::steps::step("build: the device is looked at");
     let mut cpu = crab::Crab::deep(klv, threads)?;
+    cli::steps::step("build: leaves read, threads started");
     cpu.refill_search = name == "crab-deep-refill-search";
     match neural {
-        Some(true) => cpu.enable_spatial_leaf(name == "crab-deep-hybrid", model)?,
+        Some(true) => {
+            cpu.enable_spatial_leaf(name == "crab-deep-hybrid", model)?;
+            cli::steps::step("build: the net is on the card");
+        }
         Some(false) => cpu.cpu_fallback = true,
         None => {}
     }
@@ -423,6 +428,7 @@ fn deep_variant_allowing(name: &str, klv: &std::path::Path, threads: usize, mode
         // pages before the first turn, off the clock.
         let table = crab_core::player::endgame::v2::Table::new(1 << 20);
         table.clear();
+        cli::steps::step("build: the endgame table is written");
         cpu.v2_primary = Some((table, Default::default()));
     }
     cpu.certified_late = matches!(name, "crab-deep-certified" | "crab-deep-v2" | "crab-deep-refill-search" | "crab-deep-spatial-leaf" | "crab-deep-hybrid");

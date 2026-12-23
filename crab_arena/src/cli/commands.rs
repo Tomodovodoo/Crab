@@ -698,13 +698,14 @@ fn analysis(name: &'static str, opts: &Options, args: &[String], out: &Sink) -> 
     on_interrupt();
     req.start = Instant::now();
     let (json, top) = (line.has("--json"), req.multipv);
+    let model = e.rack_model;
     let show = move |r: &Report, pos: &Position, who: &Who, out: &Sink| {
         if json {
             let mut v = format::json_report(r, pos, top, &also, if r.stop.is_some() { "bestmove" } else { "info" });
-            v["search"] = json!(super::searched_by(who));
+            super::tell_json(&mut v, r, pos, who, model, Vec::new());
             emit(out, &versioned(v));
         } else {
-            emit(out, &format!("{}{}", super::searched_line(r, who), format::table(r, pos, top, &also)));
+            emit(out, &format!("{}{}{}", super::searched_line(r, who), format::table(r, pos, top, &also), super::under_table(r, pos, model)));
         }
     };
     let (progress, sink, each) = (line.has("--progress"), out.clone(), show.clone());
@@ -770,11 +771,16 @@ fn peg_command(opts: &Options, args: &[String], out: &Sink) -> Result<i32> {
             }
             v
         }).collect();
-        emit(out, &json!({
+        let mut answer = json!({
             "type": "peg", "status": found.status, "bag": bag, "depth": found.depth, "endgames": found.endgames, "elapsed_ms": found.elapsed.as_millis() as u64,
             "orderings": found.orderings(), "population": found.population, "exhaustive": found.orderings() == found.population,
             "best": found.lines.first().map(|l| siu_move(l.action, &pos.board)), "lines": lines,
-        }).to_string());
+            "rack_model": super::rack_model_used(&pos, e.rack_model).to_string(),
+        });
+        if super::last_move_missing(&pos, e.rack_model) {
+            answer["notice"] = json!(super::no_last_move_notice());
+        }
+        emit(out, &answer.to_string());
         return Ok(0);
     }
     if found.lines.iter().all(|l| l.cut.is_some()) {
@@ -800,7 +806,11 @@ fn peg_command(opts: &Options, args: &[String], out: &Sink) -> Result<i32> {
     }
     let share = |l: &peg::Line| if l.cut.is_some() { 0. } else { l.points() / l.orderings().max(1) as f64 };
     if shown.iter().any(|l| share(l) > share(shown[0])) {
-        s += "     the first is Crab's choice: it also weighs which tiles the opponent's last move makes likely\n";
+        s += if super::rack_model_used(&pos, e.rack_model) == super::RackBelief::Uniform {
+            "     the first is Crab's choice: the others have been valued on fewer orders\n"
+        } else {
+            "     the first is Crab's choice: it also weighs which tiles the opponent's last move makes likely\n"
+        };
     }
     if cut > 0 {
         s += &format!("     {cut} more could not be the best move, or were not reached in time\n");
@@ -814,6 +824,9 @@ fn peg_command(opts: &Options, args: &[String], out: &Sink) -> Result<i32> {
         }
     }
     s += &format!("stopped: {}", found.status);
+    if super::last_move_missing(&pos, e.rack_model) {
+        s += &format!("\n{}", super::LAST_MOVE_UNKNOWN);
+    }
     emit(out, &s);
     Ok(0)
 }
@@ -1009,9 +1022,13 @@ fn play_command(opts: &Options, args: &[String], out: &Sink) -> Result<i32> {
         emit(out, &versioned(wire::turn_answer(&played, &pos)));
     } else {
         emit(out, &format!("{} {}", gcg_move(played.action, &pos.board), played.score));
+        // Standard output is the move alone.
+        if played.trace.contains(super::NO_LAST_MOVE) {
+            eprintln!("crab: {}", super::LAST_MOVE_UNKNOWN);
+        }
     }
     if let Some(err) = played.error {
-        return Err(err.context("turn-failed this is the best move without a search"));
+        return Err(err.context("turn-failed this is the best move until then"));
     }
     Ok(0)
 }
@@ -1380,8 +1397,9 @@ fn judge(e: &mut Engine, data: &Data, game: &[Turn], i: usize, seat: usize, r: &
     if stop.load(Ordering::Relaxed) && report.stop == Some("stop") {
         return Ok(None);
     }
-    if report.stop == Some("error") || report.lines[0].worlds == 0 {
-        return skip("the search had no time to value a move: give it a longer --movetime".into(), j);
+    if report.lines[0].worlds == 0 {
+        let why = if report.stop == Some("error") { "the search failed" } else { "the search had no time to value a move: give it a longer --movetime" };
+        return skip(why.into(), j);
     }
     // A phony that stood is no move to recommend.
     let unfit = |a: Action| phony && !off && t.played.is_some_and(|p| p.0 == a);
@@ -1424,6 +1442,7 @@ fn judge(e: &mut Engine, data: &Data, game: &[Turn], i: usize, seat: usize, r: &
             };
             format!("  win {:.1}%{spread}{}; it costs {}{verdict}\n", l.win * 100., if off { " after the lost turn" } else { "" }, c.text())
         }
+        _ if stood.is_some() => "  its cost is unknown: the search had no time to value it\n".to_string(),
         _ => "  its cost is unknown: the game does not record which tiles\n".to_string(),
     };
     let fit = distinct(report.lines.iter().filter(|l| !unfit(l.action) && l.worlds > 0), |l| l.action, &pos.board);

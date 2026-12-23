@@ -600,15 +600,20 @@ fn go(s: &mut Session, args: &str) -> Result<()> {
     // still be loading when the turn starts; an analysis names it now.
     let leaves = data.klv_path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
     let lexicon = data.lexicon.clone();
-    let provenance_of = move |player: &(String, String)| format!(
-        "info string provenance engine=Crab/{} leaves={leaves} winpct=crab-nwl23-logistic lexicon={lexicon} x-crab-rackmodel={model} x-crab-player={}{}",
+    let provenance_of = move |player: &(String, String), dealt: super::RackBelief| format!(
+        "info string provenance engine=Crab/{} leaves={leaves} winpct=crab-nwl23-logistic lexicon={lexicon} x-crab-rackmodel={dealt} x-crab-player={}{}",
         super::VERSION, player.0, player.1,
     );
     // A hybrid analysis whose player is still building names it when it
     // ends, as a game turn does.
     let pending = matches!(analyser, Some(None));
     let analysed = analysis_name(analyser.flatten().unwrap_or_else(|| (super::ANALYSER.into(), String::new())));
-    let provenance = provenance_of(&analysed);
+    let used = super::rack_model_used(&pos, model);
+    let provenance = provenance_of(&analysed, used);
+    // A turn says it at its end, from its trace.
+    if !turn && mode != "gen" && super::last_move_missing(&pos, model) {
+        notes.push(format!("info string {}", super::no_last_move_notice()));
+    }
     if known && (turn || mode != "gen") {
         notes.push("info string x-crab-known-opponent-tiles conditioned: every world deals them to the opponent".into());
         if let Some(summary) = pos.opponent_summary() {
@@ -660,7 +665,7 @@ fn go(s: &mut Session, args: &str) -> Result<()> {
                     super::clock::pause();
                 }
                 let out = sink;
-                let mut text = provenance_of(&played.player) + "\n";
+                let mut text = provenance_of(&played.player, played.rack_model) + "\n";
                 if let Some(err) = played.error {
                     text += &format!("info string error x-crab-turn-failed {}\n", format!("{err:#}").replace(['\r', '\n'], "; "));
                 }
@@ -750,7 +755,7 @@ fn go(s: &mut Session, args: &str) -> Result<()> {
                 // left the analysis to crab-deep-v2 since.
                 let by = analysis_name(who.clone());
                 if pending || by != analysed {
-                    text += &(provenance_of(&by) + "\n");
+                    text += &(provenance_of(&by, used) + "\n");
                 }
                 if stop == "error" {
                     text += "info string error x-crab-internal the search failed: the best static move\n";
@@ -1121,9 +1126,12 @@ fn go_peg(s: &mut Session, params: &[&str], arrived: std::time::Instant) -> Resu
         seed, threads: threads.unwrap_or(e.threads), start: arrived, movetime, passes, only, also: also.clone(), model,
     };
     let leaves = data.klv_path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+    if super::last_move_missing(&pos, model) {
+        notes.push(format!("info string {}", super::no_last_move_notice()));
+    }
     let head = std::iter::once(format!(
-        "info string provenance engine=Crab/{} leaves={leaves} winpct=crab-nwl23-logistic lexicon={} x-crab-rackmodel={model} x-crab-player=crab-deep-v2 x-crab-search=peg",
-        super::VERSION, data.lexicon,
+        "info string provenance engine=Crab/{} leaves={leaves} winpct=crab-nwl23-logistic lexicon={} x-crab-rackmodel={} x-crab-player=crab-deep-v2 x-crab-search=peg",
+        super::VERSION, data.lexicon, super::rack_model_used(&pos, model),
     ))
     .chain(notes)
     .collect::<Vec<_>>()

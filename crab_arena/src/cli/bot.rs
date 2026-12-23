@@ -78,6 +78,7 @@ pub fn serve(lines: Lines, opts: &Options, out: Sink) -> Result<()> {
 
 fn serve_with(lines: Lines, mut e: Engine, out: Sink) -> Result<()> {
     let _prompt = Prompt::raise();
+    let mut told = false;
     for (i, line) in lines.enumerate() {
         let arrived = super::siu::arrived();
         let line = line.trim().to_string();
@@ -110,6 +111,9 @@ fn serve_with(lines: Lines, mut e: Engine, out: Sink) -> Result<()> {
             let played = e.play(TurnRequest { time, default_ms: 0, arrived, seed: i as u64 + 1, threads: None, rack_model: None, conditional: false })?;
             if let Some(why) = played.error {
                 eprintln!("crab: error: x-crab-turn-failed {why:#}");
+            }
+            if played.trace.contains(super::NO_LAST_MOVE) && !std::mem::replace(&mut told, true) {
+                eprintln!("crab: {} (said once a session)", super::no_last_move_notice());
             }
             let row = crate::crab::render_row(played.action, played.score, "");
             reply(mode, row.trim_end_matches(" []"), &played.clock)

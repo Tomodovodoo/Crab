@@ -11,6 +11,7 @@ use crate::{
         DrawBag, Rng, State, View, count,
         match_expectation,
         plystats::Trace,
+        pre_endgame::state::{Finder, Ground, Statics, Tiles},
     },
 };
 use std::{
@@ -126,14 +127,77 @@ impl Guess {
     }
 }
 
-/// A game under way, with what each seat kept at its last move.
+/// A thread's board, and the static moves on it from what all threads know of
+/// its lanes ([`Statics`]). The lines a thread plays are all played here. Two
+/// lines may have their first moves in common; where they part, one is done
+/// before the other goes on.
+pub(super) struct Table<'t> {
+    ground: Ground<'t>,
+    finder: Finder<'t>,
+}
+
+impl<'t> Table<'t> {
+    pub fn new(kwg: &'t Kwg, klv: &'t Klv, view: &View, prepared: &Prepared<'t>, statics: &'t Statics) -> Self {
+        Self { ground: Ground::new(kwg, klv, &view.board, prepared, statics), finder: Finder::new(klv, statics) }
+    }
+
+    /// `action` played after the first `at` moves that are here.
+    fn play(&mut self, at: usize, action: Action) {
+        self.ground.back_to(at);
+        self.ground.push(action);
+    }
+
+    fn best(&mut self, line: &Line<'_>) -> (Action, i32) {
+        self.ground.back_to(line.at);
+        let [rack, theirs] = [line.s.turn, 1 - line.s.turn].map(|seat| Tiles::of(&line.s.racks[seat]));
+        self.finder.reply(&mut self.ground, rack, theirs, line.s.bag.len())
+    }
+
+    /// The board of `line`.
+    fn board(&mut self, line: &Line<'_>) -> ([u8; 225], &Prepared<'t>) {
+        self.ground.back_to(line.at);
+        (self.ground.tiles(), self.ground.settle())
+    }
+}
+
+/// A game under way, with what each seat kept at its last move. On a
+/// [`Table`] the state has the racks, the bag and the scores, and the board it
+/// began with.
 #[derive(Clone)]
 struct Line<'k> {
     s: State<'k>,
     leaves: [Rack; 2],
+    /// Its moves on the table.
+    at: usize,
+    /// Its board, on a table too.
+    #[cfg(test)]
+    real: ([u8; 225], Prepared<'k>),
 }
 
-impl Line<'_> {
+impl<'k> Line<'k> {
+    fn new(s: State<'k>, leaves: [Rack; 2], at: usize) -> Self {
+        #[cfg(test)]
+        let real = (s.board, s.prepared.clone());
+        Self {
+            s,
+            leaves,
+            at,
+            #[cfg(test)]
+            real,
+        }
+    }
+
+    /// Its next move, which lies on the table already.
+    fn follow(&mut self, (action, score): (Action, i32), rng: &mut Rng) {
+        #[cfg(test)]
+        if let Action::Place(slots) = action {
+            State::place(self.s.kwg, &mut self.real.0, &mut self.real.1, &slots);
+        }
+        self.at += 1;
+        let actor = self.s.turn;
+        self.leaves[actor] = self.s.advance(action, score, action.consumed(), rng);
+    }
+
     fn play(&mut self, (action, score): (Action, i32), rng: &mut Rng) {
         let actor = self.s.turn;
         self.leaves[actor] = self.s.play(action, score, rng);
@@ -154,7 +218,7 @@ fn less(a: Value, b: Value) -> Value {
 }
 
 /// One worker at one world.
-pub(super) struct Player<'a> {
+pub(super) struct Player<'a, 't> {
     pub kwg: &'a Kwg,
     pub klv: &'a Klv,
     pub until: Until<'a>,
@@ -171,19 +235,53 @@ pub(super) struct Player<'a> {
     /// Work in static moves, counted and not timed, so what an analysis does
     /// next never depends on the machine.
     pub cost: f64,
+    /// The thread's board, where the tiles are few enough for one. It has the
+    /// root move and changes no result.
+    pub table: Option<&'a mut Table<'t>>,
 }
 
-impl Player<'_> {
-    fn best(&mut self, s: &State<'_>) -> (Action, i32) {
+impl Player<'_, '_> {
+    fn best(&mut self, line: &Line<'_>) -> (Action, i32) {
         self.cost += 1.;
-        crate::player::best(self.kwg, self.klv, s)
+        self.found(line)
+    }
+
+    /// The static move of `line`.
+    fn found(&mut self, line: &Line<'_>) -> (Action, i32) {
+        let Some(table) = &mut self.table else { return crate::player::best(self.kwg, self.klv, &line.s) };
+        let row = table.best(line);
+        #[cfg(test)]
+        assert_eq!(row, crate::player::best(self.kwg, self.klv, &State { board: line.real.0, prepared: line.real.1.clone(), ..line.s.clone() }));
+        row
+    }
+
+    fn play(&mut self, line: &mut Line<'_>, row: (Action, i32), rng: &mut Rng) {
+        match &mut self.table {
+            None => line.play(row, rng),
+            Some(table) => {
+                table.play(line.at, row.0);
+                line.follow(row, rng);
+            }
+        }
+    }
+
+    /// The same for the last ply of a line.
+    fn last(&mut self, line: &mut Line<'_>, row: (Action, i32), rng: &mut Rng) {
+        if self.table.is_none() { line.last(row, rng) } else { self.play(line, row, rng) }
+    }
+
+    /// The root move on the table: before each move's worlds.
+    pub fn start(&mut self, action: Action) {
+        if let Some(table) = &mut self.table {
+            table.play(0, action);
+        }
     }
 
     /// One world under `rule`, from the state after the root move. `leaves`
     /// holds what each seat kept, `first` a static reply already found and
     /// `seed` the world's own number. `None` when it was cut short.
     pub fn world(&mut self, s: State<'_>, leaves: [Rack; 2], rng: Rng, first: Option<(Action, i32)>, rule: Rule, seed: u64) -> Option<Outcome> {
-        let line = Line { s, leaves };
+        let line = Line::new(s, leaves, usize::from(self.table.is_some()));
         self.rolls.fetch_add(1, Ordering::Relaxed);
         let added = |v: Option<Value>| v.map(|(mp, spread)| Outcome { mp, spread, ..Outcome::default() });
         match rule {
@@ -215,12 +313,12 @@ impl Player<'_> {
             if self.over(&line) || whole && line.s.bag.is_empty() {
                 break;
             }
-            let row = first.take().unwrap_or_else(|| self.best(&line.s));
+            let row = first.take().unwrap_or_else(|| self.best(&line));
             // The plies reported end at the move that empties the bag.
             if !line.s.bag.is_empty() {
-                trace.record(ply, row.0, row.1, &line.s.board);
+                trace.record(ply, row.0, row.1, &self.table.as_mut().map_or(line.s.board, |table| table.board(&line).0));
             }
-            if ply + 2 == plies { line.last(row, &mut rng) } else { line.play(row, &mut rng) }
+            if ply + 2 == plies { self.last(&mut line, row, &mut rng) } else { self.play(&mut line, row, &mut rng) }
         }
         let (mp, spread) = if whole { self.judged_end(&line) } else { self.stop(&line) };
         Some(Outcome { mp, spread, trace, ..Outcome::default() })
@@ -235,8 +333,8 @@ impl Player<'_> {
     fn stop(&mut self, line: &Line<'_>) -> Value {
         let s = &line.s;
         let p = if self.ends_empty() && !s.terminal && s.bag.is_empty() {
-            self.cost += 1.;
-            s.first_empty(self.klv, None)
+            let row = self.best(line);
+            s.first_empty_by(row, None)
         } else {
             s.match_points(self.klv, &line.leaves)
         };
@@ -251,8 +349,8 @@ impl Player<'_> {
             if self.over(&line) {
                 break;
             }
-            let row = self.best(&line.s);
-            if ply + 1 == to { line.last(row, rng) } else { line.play(row, rng) }
+            let row = self.best(&line);
+            if ply + 1 == to { self.last(&mut line, row, rng) } else { self.play(&mut line, row, rng) }
         }
         self.stop(&line)
     }
@@ -260,8 +358,8 @@ impl Player<'_> {
     /// Static moves until the bag is empty, or holds `left` tiles or fewer.
     fn play_on(&mut self, line: &mut Line<'_>, left: usize, rng: &mut Rng) {
         while !line.s.terminal && !line.s.bag.is_empty() && line.s.bag.len() > left {
-            let row = self.best(&line.s);
-            line.play(row, rng);
+            let row = self.best(line);
+            self.play(line, row, rng);
         }
     }
 
@@ -278,8 +376,8 @@ impl Player<'_> {
             if over || ply >= to {
                 break;
             }
-            let row = self.best(&line.s);
-            line.play(row, &mut rng);
+            let row = self.best(&line);
+            self.play(&mut line, row, &mut rng);
             ply += 1;
         }
         let on = if line.s.bag.is_empty() { self.judged_end(&line) } else { self.stop(&line) };
@@ -293,13 +391,13 @@ impl Player<'_> {
             if line.s.terminal {
                 return Some((0., 0.));
             }
-            let row = self.best(&line.s);
-            line.play(row, &mut rng);
+            let row = self.best(&line);
+            self.play(&mut line, row, &mut rng);
         }
         if line.s.terminal || line.s.bag.len() <= SEARCHED {
             return Some((0., 0.));
         }
-        let rows = self.search(&line.s, care, self.guess.filter(|_| ply == 1))?;
+        let rows = self.search(&line, care, self.guess.filter(|_| ply == 1))?;
         Some(self.gain(&line, rows, ply, self.plies, seed))
     }
 
@@ -321,7 +419,7 @@ impl Player<'_> {
             let stream = orders.next();
             let [better, plain] = rows.map(|row| {
                 let (mut line, mut rng) = (line.clone(), Rng(stream));
-                line.play(row, &mut rng);
+                self.play(&mut line, row, &mut rng);
                 self.settle(line, ply + 1, to, &mut rng)
             });
             let d = less(better, plain);
@@ -361,11 +459,11 @@ impl Player<'_> {
             if line.s.terminal || line.s.bag.len() <= SEARCHED {
                 break;
             }
-            let rows = self.search(&line.s, &care, self.guess.filter(|_| ply == 1))?;
+            let rows = self.search(&line, &care, self.guess.filter(|_| ply == 1))?;
             // The first replies are judged where the first level stops.
             let one = self.gain(&line, rows, ply, MIDGAME_PLIES.max(ply + 2), seed);
             sum = (sum.0 + one.0, sum.1 + one.1);
-            line.play(rows[0], &mut rng);
+            self.play(&mut line, rows[0], &mut rng);
         }
         Some(sum)
     }
@@ -396,15 +494,24 @@ impl Player<'_> {
     /// reached and whether its result is proved.
     fn finish(&mut self, mut line: Line<'_>, cares: [Care; 2], cap: u64, rng: &mut Rng) -> Option<(Value, bool, bool)> {
         while !line.s.terminal && !line.s.bag.is_empty() {
-            let [row, _] = self.search(&line.s, &cares[usize::from(line.s.bag.len() > 4)], None)?;
-            line.play(row, rng);
+            let [row, _] = self.search(&line, &cares[usize::from(line.s.bag.len() > 4)], None)?;
+            self.play(&mut line, row, rng);
         }
         if line.s.terminal {
             return Some((self.stop(&line), false, false));
         }
-        let known = ending::played(self.kwg, self.klv, &line.s);
-        let r = ending::solved(self.kwg, &line.s, (known.0, known.1), cap, [Some(self.until.stop), Some(self.until.home), None], self.until.deadline)?;
-        self.cost += 1. + known.2 as f64 + NODE * r.nodes as f64;
+        let known = self.played(&line);
+        let whole;
+        let s = match &mut self.table {
+            None => &line.s,
+            Some(table) => {
+                let (board, prepared) = table.board(&line);
+                whole = State { board, prepared: prepared.clone(), ..line.s.clone() };
+                &whole
+            }
+        };
+        let r = ending::solved(self.kwg, s, (known.p, known.spread), cap, [Some(self.until.stop), Some(self.until.home), None], self.until.deadline)?;
+        self.cost += 1. + known.moves as f64 + NODE * r.nodes as f64;
         Some(((r.p, r.spread.into()), true, r.proved))
     }
 
@@ -412,12 +519,12 @@ impl Player<'_> {
     /// end and, with eight tiles or more at the root, what both sides hold.
     /// With fewer the curve chose worse moves than static play's chance alone.
     fn judged_end(&mut self, line: &Line<'_>) -> Value {
-        let (p, spread) = self.played_out(line);
         if line.s.terminal || !self.ends_empty() {
-            return (p, spread);
+            return self.played_out(line);
         }
-        self.cost += 1.;
-        (line.s.first_empty(self.klv, Some(p)), spread)
+        let known = self.played(line);
+        self.cost += known.moves as f64 + 1.;
+        (line.s.first_empty_by(known.first, Some(known.p)), known.spread.into())
     }
 
     /// The value of a line at its first empty bag, both sides playing out
@@ -426,9 +533,21 @@ impl Player<'_> {
         if line.s.terminal {
             return self.stop(line);
         }
-        let (p, spread, moves) = ending::played(self.kwg, self.klv, &line.s);
-        self.cost += moves as f64;
-        (p, spread.into())
+        let known = self.played(line);
+        self.cost += known.moves as f64;
+        (known.p, known.spread.into())
+    }
+
+    /// An empty bag played out, its moves not counted yet.
+    fn played(&mut self, line: &Line<'_>) -> ending::Played {
+        if self.table.is_none() {
+            return ending::played(self.kwg, self.klv, &line.s);
+        }
+        ending::played_by(line.clone(), |line| &line.s, |line, rng| {
+            let row = self.found(line);
+            self.play(line, row, rng);
+            row
+        })
     }
 
     /// The mover's searched reply and its static one. A function of what the
@@ -437,11 +556,20 @@ impl Player<'_> {
     /// tiles it cannot see. After each round the better ones stay in, by
     /// their results shrunk towards static equity as far as so few deals can
     /// be trusted.
-    fn search(&mut self, s: &State<'_>, care: &Care, guess: Option<&Guess>) -> Option<[(Action, i32); 2]> {
-        let (view, bag, whole) = (s.reply_view(), s.bag.len(), care.ahead == usize::MAX);
+    fn search(&mut self, from: &Line<'_>, care: &Care, guess: Option<&Guess>) -> Option<[(Action, i32); 2]> {
+        let s = &from.s;
+        let (mut view, bag, whole) = (s.reply_view(), s.bag.len(), care.ahead == usize::MAX);
         self.cost += 3.;
         let tried = care.rounds[0].0;
-        let mut field = words::top_k_klv(&s.prepared, &view.rack, bag, self.klv, if care.exchanges() { 4 * tried } else { tried });
+        let wanted = if care.exchanges() { 4 * tried } else { tried };
+        let mut field = match &mut self.table {
+            None => words::top_k_klv(&s.prepared, &view.rack, bag, self.klv, wanted),
+            Some(table) => {
+                let (board, prepared) = table.board(from);
+                view.board = board;
+                words::top_k_klv(prepared, &view.rack, bag, self.klv, wanted)
+            }
+        };
         let exchange = field.iter().skip(tried).find(|c| matches!(c.action, Action::Exchange(_))).copied();
         field.truncate(tried);
         field.extend(exchange);
@@ -458,7 +586,7 @@ impl Player<'_> {
         field.truncate(in_reach + usize::from(exchange.is_some()));
         let row = |i: usize| (field[i].action, field[i].score);
         let mut live: Vec<usize> = (0..field.len()).collect();
-        let after: Vec<_> = field.iter().map(|c| afterboard(self.kwg, &s.board, &s.prepared, c.action)).collect();
+        let after: Vec<_> = if self.table.is_some() { Vec::new() } else { field.iter().map(|c| afterboard(self.kwg, &s.board, &s.prepared, c.action)).collect() };
         let mut seen: Vec<Vec<f64>> = vec![Vec::new(); field.len()];
         let pool = tiles(&view.unseen);
         let name = name(&view);
@@ -481,24 +609,35 @@ impl Player<'_> {
                         return None;
                     }
                     self.rolls.fetch_add(1, Ordering::Relaxed);
-                    let (board, prepared, dirty) = &after[i];
                     let mut rng = Rng(stream);
-                    let mut line = Line { s: root(self.kwg, &view, *board, prepared.clone(), theirs, bag.own_ends()), leaves: [[0; 27]; 2] };
-                    // Its tiles lie on that board already.
-                    let (action, score) = row(i);
-                    line.leaves[0] = line.s.advance(action, score, action.consumed(), &mut rng);
+                    let mut line = match after.get(i) {
+                        Some((board, prepared, _)) => {
+                            let mut line = Line::new(root(self.kwg, &view, *board, prepared.clone(), theirs, bag.own_ends()), [[0; 27]; 2], 0);
+                            // Its tiles lie on that board already.
+                            let (action, score) = row(i);
+                            line.leaves[0] = line.s.advance(action, score, action.consumed(), &mut rng);
+                            line
+                        }
+                        None => {
+                            let mut line = Line::new(root(self.kwg, &view, s.board, s.prepared.clone(), theirs, bag.own_ends()), [[0; 27]; 2], from.at);
+                            #[cfg(test)]
+                            line.real.clone_from(&from.real);
+                            self.play(&mut line, row(i), &mut rng);
+                            line
+                        }
+                    };
                     for ply in 0..care.ahead {
                         if line.s.terminal || whole && line.s.bag.is_empty() {
                             break;
                         }
-                        let next = if ply == 0 && !line.s.bag.is_empty() {
+                        let next = if let Some((_, _, dirty)) = after.get(i) && ply == 0 && !line.s.bag.is_empty() {
                             self.cost += 1.;
                             let r = replies.best(&line.s.prepared, line.s.bag.len(), dirty.0);
                             (r.action, r.score)
                         } else {
-                            self.best(&line.s)
+                            self.best(&line)
                         };
-                        if ply + 1 == care.ahead { line.last(next, &mut rng) } else { line.play(next, &mut rng) }
+                        if ply + 1 == care.ahead { self.last(&mut line, next, &mut rng) } else { self.play(&mut line, next, &mut rng) }
                     }
                     seen[i].push(if whole { self.played_out(&line).0 } else { self.stop(&line).0 });
                 }
@@ -617,13 +756,13 @@ mod tests {
     #[test]
     #[ignore = "requires CRAB_KWG and CRAB_KLV"]
     fn the_levels_of_the_last_tiles_add_up() {
-        let Some((kwg, klv)) = data() else { return };
+        let (kwg, klv) = data();
         let (view, stop, mut seen) = (b15(), AtomicBool::new(false), [0; 15]);
         let until = Until { stop: &stop, home: &stop, deadline: Instant::now() + std::time::Duration::from_secs(600) };
         for seed in 0..12 {
             let mut rng = Rng::new(seed);
             let (theirs, bag) = deal_uniform(&tiles(&view.unseen), view.opponent_rack_size, &mut rng);
-            let mut line = Line { s: root(&kwg, &view, view.board, Prepared::new(&kwg, &view.board), theirs, bag.own_ends()), leaves: [[0; 27]; 2] };
+            let mut line = Line::new(root(&kwg, &view, view.board, Prepared::new(&kwg, &view.board), theirs, bag.own_ends()), [[0; 27]; 2], 0);
             loop {
                 let bag = line.s.bag.len();
                 if line.s.terminal || bag == 0 {
@@ -632,7 +771,7 @@ mod tests {
                 let mut rules = schedule(bag);
                 rules.truncate(rules.iter().position(|&r| r == Rule::Ending(1)).unwrap() + 1);
                 if let Rule::Plies(plies) = rules[0] && bag <= 14 {
-                    let mut p = Player { kwg: &kwg, klv: &klv, until, plies, bag, guess: None, rolls: &AtomicU64::new(0), cost: 0. };
+                    let mut p = Player { kwg: &kwg, klv: &klv, until, plies, bag, guess: None, rolls: &AtomicU64::new(0), cost: 0., table: None };
                     let stream = Rng::new(seed ^ 77);
                     let sum = rules.iter().map(|&rule| p.world(line.s.clone(), line.leaves, stream.clone(), None, rule, seed).unwrap()).fold((0., 0.), |a, o| (a.0 + o.mp, a.1 + o.spread));
                     let (mut last, mut rng) = (line.clone(), stream);
@@ -648,26 +787,73 @@ mod tests {
         assert!(seen[1..=7].iter().sum::<i32>() >= 12 && seen[8..].iter().sum::<i32>() >= 6, "{seen:?}");
     }
 
+    /// On a table every level says the same, for the same work. In a test
+    /// [`Player::found`] looks at the board of each line as well.
+    #[test]
+    #[ignore = "requires CRAB_KWG and CRAB_KLV"]
+    fn a_table_changes_no_level() {
+        let (kwg, klv) = data();
+        let (mut view, stop, mut seen) = (b15(), AtomicBool::new(false), Vec::new());
+        let until = Until { stop: &stop, home: &stop, deadline: Instant::now() + std::time::Duration::from_secs(600) };
+        loop {
+            let bag = count(&view.unseen) - view.opponent_rack_size;
+            if bag < 5 {
+                break;
+            }
+            assert!(Statics::fits(&view));
+            let (prepared, statics) = (Prepared::new(&kwg, &view.board), Statics::new(&view));
+            let mut table = Table::new(&kwg, &klv, &view, &prepared, &statics);
+            let mut rules = schedule(bag);
+            rules.truncate(rules.iter().position(|&r| r == Rule::Ending(1)).unwrap() + 1);
+            for seed in 0..3 {
+                let mut rng = Rng::new(seed);
+                let (theirs, drawn) = deal_uniform(&tiles(&view.unseen), view.opponent_rack_size, &mut rng);
+                let mut line = Line::new(root(&kwg, &view, view.board, prepared.clone(), theirs, drawn.own_ends()), [[0; 27]; 2], 0);
+                // Another first move in each world.
+                let c = crate::player::shortlist(&kwg, &klv, &view, 3).remove(seed as usize);
+                line.play((c.action, c.score), &mut rng);
+                for &rule in &rules {
+                    let [plain, tabled] = [None, Some(&mut table)].map(|table| {
+                        let mut p = Player {
+                            kwg: &kwg, klv: &klv, until, plies: MIDGAME_PLIES, bag, guess: None, rolls: &AtomicU64::new(0), cost: 0., table,
+                        };
+                        p.start(c.action);
+                        let o = p.world(line.s.clone(), line.leaves, rng.clone(), None, rule, seed).unwrap();
+                        (o.mp.to_bits(), o.spread.to_bits(), o.endgame, o.proved, p.cost.to_bits())
+                    });
+                    assert_eq!(plain, tabled, "bag {bag}, seed {seed}, {rule:?}");
+                }
+            }
+            seen.push(bag);
+            let (theirs, drawn) = deal_uniform(&tiles(&view.unseen), view.opponent_rack_size, &mut Rng::new(9));
+            let mut s = root(&kwg, &view, view.board, prepared.clone(), theirs, drawn.own_ends());
+            let row = crate::player::best(&kwg, &klv, &s);
+            s.play(row.0, row.1, &mut Rng::new(9));
+            view = s.reply_view();
+        }
+        assert!(seen.len() >= 3 && seen.iter().any(|&b| (8..15).contains(&b)), "{seen:?}");
+    }
+
     /// The levels that search one reply each and those that search them all
     /// with doubled care add up to what the last player gains, and a player
     /// whose searches all end on static moves gains nothing.
     #[test]
     #[ignore = "requires CRAB_KWG and CRAB_KLV"]
     fn the_levels_of_the_replies_add_up() {
-        let Some((kwg, klv)) = data() else { return };
+        let (kwg, klv) = data();
         let (view, stop) = (midgame(), AtomicBool::new(false));
         let until = Until { stop: &stop, home: &stop, deadline: Instant::now() + std::time::Duration::from_secs(600) };
         let mut gains = 0;
         for seed in 0..6 {
             let mut rng = Rng::new(seed);
             let (theirs, bag) = deal_uniform(&tiles(&view.unseen), view.opponent_rack_size, &mut rng);
-            let mut line = Line { s: root(&kwg, &view, view.board, Prepared::new(&kwg, &view.board), theirs, bag.own_ends()), leaves: [[0; 27]; 2] };
+            let mut line = Line::new(root(&kwg, &view, view.board, Prepared::new(&kwg, &view.board), theirs, bag.own_ends()), [[0; 27]; 2], 0);
             while line.s.bag.len() > 28 {
                 let row = crate::player::best(&kwg, &klv, &line.s);
                 line.play(row, &mut rng);
             }
             let bag = line.s.bag.len();
-            let mut p = Player { kwg: &kwg, klv: &klv, until, plies: MIDGAME_PLIES, bag, guess: None, rolls: &AtomicU64::new(0), cost: 0. };
+            let mut p = Player { kwg: &kwg, klv: &klv, until, plies: MIDGAME_PLIES, bag, guess: None, rolls: &AtomicU64::new(0), cost: 0., table: None };
             let mut sum = 0.;
             for rule in schedule(bag).into_iter().filter(|r| matches!(r, Rule::Reply { .. } | Rule::Replies(1 | 2))) {
                 sum += p.world(line.s.clone(), line.leaves, rng.clone(), None, rule, seed).unwrap().mp;

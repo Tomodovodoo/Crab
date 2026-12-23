@@ -3,21 +3,24 @@
 //! played together, one after the other, or not at all.
 use super::board::Plate;
 use super::lists::Lists;
-use super::look::{NONE, by_set, lanes_of, place, reach, tiles_of};
+use super::look::{Hand, NONE, by_set, lanes_of, place};
+use super::strips::{self, Bounds, LEAST, Strips};
 use super::tiles::{Move, Pool, Tiles};
-use crate::movegen::Cell;
 
 /// One position of a mover against a last tile that has no square.
 pub(super) struct Wait {
     pub(super) ready: bool,
     pub(super) rack: Tiles,
+    pub(super) hand: Hand,
     /// By a set of the rack, the best score of a play of just those tiles.
     pub(super) outs: [i16; 128],
+    pub(super) strips: Strips,
+    bounds: Bounds,
 }
 
 impl Default for Wait {
     fn default() -> Self {
-        Self { ready: false, rack: Tiles::default(), outs: [NONE; 128] }
+        Self { ready: false, rack: Tiles::default(), hand: Hand::default(), outs: [NONE; 128], strips: Strips::default(), bounds: Bounds::default() }
     }
 }
 
@@ -35,17 +38,19 @@ fn best(pair: i32, alone: [i32; 2], keeps: [i32; 2], points: i32) -> i32 {
 
 impl Wait {
     /// `ply` of `lists` holds all moves of `rack`.
-    pub(super) fn read(&mut self, lists: &Lists, ply: usize, rack: Tiles) {
+    pub(super) fn read(&mut self, pool: &Pool, board: &Plate, lists: &Lists, ply: usize, rack: Tiles) {
         self.ready = true;
         self.rack = rack;
+        self.hand = Hand::new(pool, rack.bits);
         self.outs = by_set(lists.rows(ply), rack.bits);
+        self.strips.read(board);
     }
 
     /// No more than what the mover adds to the spread after `m`, which
     /// leaves it one or two tiles, when that is at most `limit`. `points` are the
     /// last tile's. `ply` of `lists` is free to use.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn most(&self, lists: &mut Lists, pool: &Pool, board: &mut Plate, ply: usize, m: &Move, points: i32, limit: i32) -> Option<i32> {
+    pub(super) fn most(&mut self, lists: &mut Lists, pool: &Pool, board: &mut Plate, ply: usize, m: &Move, points: i32, limit: i32) -> Option<i32> {
         let bits = m.leave.bits;
         let count = m.leave.count() as usize;
         debug_assert!((1..3).contains(&count));
@@ -62,29 +67,33 @@ impl Wait {
         if m.play.is_pass() {
             return Some(best(can));
         }
-        let (letters, tops) = tiles_of(pool, bits);
-        let mut matters = |lane: usize, line: &[Cell; 15], changed: u16| {
-            let (mut pair, mut alone) = can;
-            reach(line, lane, changed, letters, &tops, count, |score, j| {
-                if j == count {
-                    pair = pair.max(score);
-                } else {
-                    alone = alone.map(|a| a.max(score));
-                }
-                0
-            });
-            let open = best((pair, alone)) > limit;
-            if !open {
-                can = (pair, alone);
+        let hand = self.hand.only(bits);
+        // Takes a lane in if that changes nothing.
+        let mut takes = |by: &[i16; 8]| {
+            let one = if count == 2 { i32::from(by[1]) } else { i32::from(LEAST) };
+            let now = (can.0.max(i32::from(by[count])), can.1.map(|a| a.max(one)));
+            let fine = best(now) <= limit;
+            if fine {
+                can = now;
             }
-            open
+            fine
         };
+        let mut open = 0;
+        self.strips.after(m.play, &hand, &mut self.bounds);
+        for (lane, by) in self.bounds.each() {
+            open |= u32::from(!takes(by)) << lane;
+        }
+        if open == 0 {
+            return Some(best(can));
+        }
         let mark = board.push(m.play);
-        let mut open = board.loosely(m.play, &mut matters);
-        if open != 0 {
-            board.settle();
-            let (lanes, changed) = board.since(&mark);
-            open = lanes_of(open & lanes).filter(|&lane| matters(lane, &board.line(lane), changed[lane])).fold(0, |open, lane| open | 1 << lane);
+        board.settle();
+        let (lanes, changed) = board.since(&mark);
+        open &= lanes;
+        for lane in lanes_of(open) {
+            if takes(&strips::now(board, lane, changed[lane], &hand)) {
+                open &= !(1 << lane);
+            }
         }
         if open != 0 {
             for lane in lanes_of(lists.known_lanes(board, ply, open, bits)) {

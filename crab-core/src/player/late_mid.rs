@@ -34,6 +34,14 @@
 //! rising depth over a shrinking field, zeroberry plays late worlds to the
 //! end on common draws and shrinks towards a prior. No code is theirs.
 //!
+//! # The answer
+//!
+//! The leader is who looks best after a pass. A new one may have got there on
+//! few racks, and only the next pass asks it what its rivals were asked. Until
+//! then the leader before it is the answer, unless that one fell far behind:
+//! see [`field::answer`]. What is posted while the search runs and what it
+//! returns are both that answer.
+//!
 //! # Fixed work
 //!
 //! A cell and a reply are functions of the position and the level only, and
@@ -46,7 +54,7 @@
 //! and watches the clock. At its deadline, on a stop, and when it hands the
 //! turn back, it leaves with what is merged and waits for no thread.
 use super::{
-    Rng, View, blocks::Blocks, clock::Deadline, count, crew::{Ahead, Crew, discard}, endgame::v2,
+    Rng, View, blocks::Blocks, clock::Deadline, count, crew::{Ahead, Crew, Desk, discard}, endgame::v2,
     pre_endgame::state::{Finder, Ground, MOST, Stand, Statics},
     published, unsearched_move,
 };
@@ -56,7 +64,6 @@ use crate::{
     klv::Klv,
     movegen::{Action, Cell, Kwg, Prepared},
 };
-use crossbeam_channel::{Receiver, Sender};
 use std::{
     collections::HashMap,
     sync::{
@@ -69,9 +76,10 @@ use std::{
 mod endless;
 mod field;
 mod play;
+mod points;
 
 pub use field::{enough, has_time};
-use field::{LOOK, Plan, Row, Standing, Worlds, doubt, left_open, tail};
+use field::{Claim, LOOK, Plan, Row, Standing, Worlds, certain, doubt, left_open, tail};
 use play::{Seat, step};
 
 /// The bags this search takes.
@@ -269,15 +277,14 @@ struct Tuning {
     /// adds.
     opening: f64,
     growth: f64,
-    /// Expected loss at which the move is settled, with a deadline and
-    /// without, and above which a search runs past its target time.
+    /// Expected loss at which a search on a clock may turn to the points, and
+    /// above which one runs past its target. [`certain`] says when it is done.
     settled: f64,
-    certain: f64,
     open: f64,
 }
 
 static TUNING: Tuning = Tuning {
-    levels: endless(LEVELS), higher: endless(HIGHER), reply_apart: 0.09, reply_noise: 0.2, opening: 3000., growth: 0.35, settled: 2e-4, certain: 1e-5, open: 4e-3,
+    levels: endless(LEVELS), higher: endless(HIGHER), reply_apart: 0.09, reply_noise: 0.2, opening: 3000., growth: 0.35, settled: 2e-4, open: 4e-3,
 };
 
 /// How a level searches a reply and an empty bag: the replies tried, the most
@@ -387,7 +394,7 @@ struct Shared {
 impl Shared {
     fn new(view: &View) -> Self {
         Self {
-            statics: Statics::new(view), replies: Shelf::default(), ends: Shelf::default(), playouts: AtomicU64::default(),
+            statics: Statics::eager(view), replies: Shelf::default(), ends: Shelf::default(), playouts: AtomicU64::default(),
             searched: AtomicU64::default(), solves: AtomicU64::default(), nodes: AtomicU64::default(),
         }
     }
@@ -449,22 +456,23 @@ struct Job {
 
 impl Job {
     /// What a thread of the crew does.
-    fn work(&self, inbox: &Receiver<(usize, Task)>, outbox: &Sender<Answer>) {
+    fn work(&self, desk: &Desk<Task, Done>) {
         #[cfg(test)]
         let _here = tests::AtWork::enter();
         let prepared = Prepared::from_cells(&self.kwg, self.root.cells);
         let mut worker = Worker::new(&self.kwg, &self.klv, &self.shared, &self.pool, &self.root.seat_board, &prepared, self.hard, &self.halt);
-        for (i, task) in inbox {
+        let mut done = None;
+        while let Some((i, task)) = desk.next(done.take()) {
             #[cfg(test)]
             tests::dawdle(i);
+            #[cfg(test)]
+            super::crew::linger::at(i, &self.halt);
             if self.halt.load(Relaxed) {
                 break;
             }
             let start = Instant::now();
             let cells = worker.task(&self.root, &task);
-            if outbox.send((i, Done { cells, time: start.elapsed() })).is_err() {
-                break;
-            }
+            done = Some((i, Done { cells, time: start.elapsed() }));
         }
     }
 }
@@ -749,7 +757,6 @@ struct Done {
     cells: Option<Vec<[f32; 2]>>,
     time: Duration,
 }
-type Answer = (usize, Done);
 
 /// When the search looks at how far it will get.
 struct Look {
@@ -771,6 +778,8 @@ struct Search<'s> {
     crew: Crew<Task, Done>,
     arms: Vec<Arm>,
     lead: usize,
+    /// The move to play if the turn ends now: see [`field::answer`].
+    answer: usize,
     /// The leader's win chance: what a point of equity is worth hangs on it.
     chance: f64,
     /// See [`Search::apart`].
@@ -789,6 +798,14 @@ struct Search<'s> {
     short: bool,
     passes: usize,
     spent: f64,
+}
+
+/// However the search ends, also by a panic, its threads stop at their next
+/// look and not only after their task.
+impl Drop for Search<'_> {
+    fn drop(&mut self) {
+        self.job.halt.store(true, Relaxed);
+    }
 }
 
 impl Search<'_> {
@@ -972,6 +989,15 @@ impl Search<'_> {
         if n > 0. {
             self.chance = (self.value().0 * n + 0.5 * 8.) / (n + 8.);
         }
+        // An analysis has its own rule for a change of leader, above.
+        if self.settings.endless {
+            self.answer = self.lead;
+        } else if self.answer != self.lead {
+            let claims: Vec<Claim> = (0..self.arms.len())
+                .map(|i| Claim { gap: self.arms[i].gap, error: self.variance(i).sqrt(), cells: self.arms[i].cells() })
+                .collect();
+            self.answer = field::answer(&claims, self.lead, self.answer);
+        }
     }
 
     /// The leader's own worth and standard error, all levels added up.
@@ -1039,7 +1065,6 @@ impl Search<'_> {
             apart: self.apart,
             first: self.levels.each_ref().map(|l| l.first),
             top: self.top(),
-            certain: TUNING.certain,
             opening: self.passes == 0,
         };
         let (cells, spent) = plan.spend(budget);
@@ -1116,19 +1141,25 @@ impl Search<'_> {
         }
     }
 
-    fn post(&self) {
+    /// `settled`: nothing more will be looked at, and not for want of time.
+    fn post(&self, settled: bool) {
         if published::wanted() {
-            let (action, score, _) = self.job.root.rows[self.lead];
-            let samples = self.arms[self.lead].cells()[0] as u64;
-            published::post(self.view, published::Leader {
-                action, score, source: "late-mid", rounds: self.passes as u64, samples, mean: self.chance, proven: false,
-            });
+            let play = self.play();
+            let (action, score, _) = self.job.root.rows[play];
+            // Of every level, as an analysis counts them.
+            let samples = self.arms[play].cells().iter().sum::<usize>() as u64;
+            let mean = (self.chance - self.arms[self.answer].gap).clamp(0., 1.);
+            let leader = published::Leader {
+                action, score, source: "late-mid", rounds: self.passes as u64, samples, mean, proven: false,
+            };
+            if settled { published::settle(self.view, leader) } else { published::post(self.view, leader) }
         }
     }
 
     fn report(&self, finished: bool) -> Report {
         let mut order: Vec<usize> = (0..self.arms.len()).collect();
-        order.sort_by(|&i, &j| (j == self.lead).cmp(&(i == self.lead)).then(self.arms[i].gap.total_cmp(&self.arms[j].gap)).then(i.cmp(&j)));
+        let play = self.play();
+        order.sort_by(|&i, &j| (j == play).cmp(&(i == play)).then(self.arms[i].gap.total_cmp(&self.arms[j].gap)).then(i.cmp(&j)));
         let (win, se) = self.value();
         let spread = |i: usize| {
             let of = |level: usize| {
@@ -1162,12 +1193,27 @@ impl Search<'_> {
     }
 }
 
+/// Whether the search is done: its choice is certain, the leader is the
+/// answer, and no points of a decided game are left to look at. A clock
+/// changes nothing in that.
+fn done(passes: usize, doubt: f64, caught_up: bool, points_left: bool) -> bool {
+    passes > 0 && certain(doubt) && caught_up && !points_left
+}
+
+/// Whether the move at the end is the answer to the question, however few
+/// racks that took: nothing held before it counts against it. The search
+/// ended by itself, or its clock ran out while it only made sure (`clocked`).
+/// A leader that has not caught up settles nothing.
+fn settles(finished: bool, clocked: bool, doubt: f64, caught_up: bool) -> bool {
+    caught_up && (finished || clocked && doubt <= TUNING.settled)
+}
+
 /// Searches `view` (five to fourteen tiles in the bag). `on_pass` gets a
 /// report after every pass but the last.
 pub fn solve(kwg: &Kwg, klv: &Klv, view: &View, settings: &Settings<'_>, mut on_pass: impl FnMut(&Report)) -> Report {
     let start = Instant::now();
     // Until this returns: dropped last.
-    let _ahead = Ahead::of_the_rest();
+    let mut ahead = Ahead::to_the_answer(view);
     let bag = count(&view.unseen) - view.opponent_rack_size;
     assert!(BAGS.contains(&bag), "the late middle game has 5 to 14 tiles in the bag");
     if published::wanted() {
@@ -1184,7 +1230,7 @@ pub fn solve(kwg: &Kwg, klv: &Klv, view: &View, settings: &Settings<'_>, mut on_
         rows.retain(|r| settings.only.contains(&r.0));
         assert!(!rows.is_empty(), "no legal move among those asked for");
     } else if !settings.whole {
-        rows = field::choose(rows);
+        rows = field::choose(rows, field::width(settings.threads.max(1), settings.deadline.as_ref()));
     }
     // Without a sample the move is the static one, and never a pass.
     let lead = rows.iter().position(|r| r.0 != Action::Pass).unwrap_or(0);
@@ -1218,6 +1264,7 @@ pub fn solve(kwg: &Kwg, klv: &Klv, view: &View, settings: &Settings<'_>, mut on_
         crew: Crew::start(threads, &job, Job::work),
         arms,
         lead,
+        answer: lead,
         chance: tail(-(margin + 5.) / (900. + 99. * bag as f64).sqrt()).clamp(0.05, 0.95),
         apart: [0.; DEPTH],
         luck: Default::default(),
@@ -1237,8 +1284,11 @@ pub fn solve(kwg: &Kwg, klv: &Klv, view: &View, settings: &Settings<'_>, mut on_
     }
     while !settings.endless && !settings.passes.is_some_and(|n| search.passes >= n) {
         let doubt = search.doubt();
-        let settled = if settings.deadline.is_some() { TUNING.settled } else { TUNING.certain };
-        if doubt <= settled && search.passes > 0 {
+        let settled = doubt <= TUNING.settled && search.passes > 0;
+        // In a decided game the points come next, and then the search goes on
+        // until its choice is certain.
+        let wider = if settled && settings.deadline.is_some() { search.wider() } else { Vec::new() };
+        if done(search.passes, doubt, search.answer == search.lead, !wider.is_empty()) {
             finished = true;
             break;
         }
@@ -1257,11 +1307,14 @@ pub fn solve(kwg: &Kwg, klv: &Klv, view: &View, settings: &Settings<'_>, mut on_
         if search.over(until) {
             break;
         }
-        let work = search.plan(allowed);
+        let work = if wider.is_empty() { search.plan(allowed) } else { wider };
+        // Only where more racks say nothing new.
         if work.is_empty() {
             finished = true;
             break;
         }
+        #[cfg(test)]
+        let work = tests::cut(search.passes, work, &mut search.cut);
         search.run(work, until);
         if search.short {
             break;
@@ -1272,15 +1325,20 @@ pub fn solve(kwg: &Kwg, klv: &Klv, view: &View, settings: &Settings<'_>, mut on_
         if search.passes == 1 {
             search.warm = (Instant::now(), search.playouts());
         }
-        search.post();
+        search.post(false);
         search.summing = summing.elapsed();
         if search.cut {
             break;
         }
         on_pass(&search.report(false));
     }
+    if search.passes > 0 && settles(finished, settings.deadline.is_some() && !search.short, search.doubt(), search.answer == search.lead) {
+        search.post(true);
+    }
     let report = search.report(finished);
-    job.halt.store(true, Relaxed);
+    if report.short {
+        ahead.no_answer();
+    }
     // Nothing is freed on the caller's clock.
     let arms = std::mem::take(&mut search.arms);
     drop(search);

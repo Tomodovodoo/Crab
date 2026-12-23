@@ -305,7 +305,8 @@ pub enum StopReason {
     RoundLimit,
     OnlyCandidate,
     Separated,
-    /// More worlds would not pay: see [`prior::STAKE`].
+    /// More worlds would not pay: see [`prior::STAKE`]. Not in a turn that
+    /// can play its last moves on.
     Settled,
     /// The last moves are played on: see [`super::finalists`].
     HandedOver,
@@ -661,6 +662,9 @@ fn race<T: Send>(
     rollouts.ends_empty = (native && state_weights.is_none() || both_judge) && bag_size >= 8;
     rollouts.history = valuation.is_some();
     rollouts.public_afterboard = public_afterboard;
+    if native && allocator.is_none() && pipeline.is_none() {
+        rollouts.share(view);
+    }
     let mut rows = Vec::with_capacity(batch_size);
     let mut slots = Vec::with_capacity(batch_size);
     let mut mp = Vec::with_capacity(batch_size);
@@ -669,10 +673,11 @@ fn race<T: Send>(
     };
     // Plays move `i` in world `number`. None once the time is up.
     let play_deal = |deal: &greedy::Deal, number: u64, i: usize, until: Instant, replies: Option<&mut Replies>| {
-        let end = rollouts.play(deal, number, None, i, until, || Instant::now() >= until, replies)?;
+        let hand = replies.map_or(rollout::Lent::Nothing, rollout::Lent::Racks);
+        let end = rollouts.play(deal, number, None, i, until, || Instant::now() >= until, hand)?;
         let native_mp = rollouts.value(&end);
         let use_model = deal.3;
-        let rollout::End { state, kept, mut draws, history, last, base } = end;
+        let rollout::End { state, kept, mut draws, history, last, base, .. } = end;
         let native_mp = match valuation {
             Some(greedy::Valuation::NativeReference { total_plies }) if total_plies > plies => {
                 state.clone().finish_rollout(klv, kept, &mut draws, total_plies - plies,
@@ -1052,12 +1057,16 @@ fn race<T: Send>(
             } else {
                 live.max_by(|&i, &j| value(i).total_cmp(&value(j)))
             }.unwrap();
+            // A turn that can play its last moves on keeps some for that.
+            let mut spared: Vec<usize> = (0..k).filter(|&i| active[i] && i != leader).collect();
+            spared.sort_by(|&a, &b| value(b).total_cmp(&value(a)));
+            spared.truncate(if trace.as_deref().is_some_and(|t| t.turn.is_some()) { super::finalists::FEWEST - 1 } else { 0 });
             for (i, on) in active.iter_mut().enumerate() {
                 let look = (rounds / 24).ilog2();
                 let offset = root_offset(leader) - root_offset(i);
                 let snis = weigher.as_ref().map(|_| (&book, weighted.as_slice()));
                 let separated = |i: usize| super::race_separated(k, snis, &pairs, leader, i, look, offset);
-                if *on && i != leader && separated(i) {
+                if *on && i != leader && !spared.contains(&i) && separated(i) {
                     *on = false;
                 }
             }
@@ -1099,7 +1108,8 @@ fn race<T: Send>(
                     let (_, _, se) = pairs.gap(leader, i);
                     prior::at_stake(value(leader) - value(i), se / trust.sqrt())
                 }).sum();
-                if rounds >= prior::SETTLING_WORLDS && stake < prior::STAKE {
+                let played_on = trace.as_deref().is_some_and(|t| t.turn.is_some());
+                if !played_on && rounds >= prior::SETTLING_WORLDS && stake < prior::STAKE {
                     if let Some(trace) = trace.as_deref_mut() {
                         trace.stop = StopReason::Settled;
                     }

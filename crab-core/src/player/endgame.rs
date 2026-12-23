@@ -811,15 +811,6 @@ pub fn solve_capped(kwg: &Kwg, view: &View, deadline: Instant, nodes: u64) -> Ou
     run::<true>(kwg, view, deadline, nodes)
 }
 
-/// `solve_capped` that also ends as soon as `cancel` is set, returning the
-/// last completed depth as a timed-out search does.
-pub fn solve_capped_cancellable(kwg: &Kwg, view: &View, deadline: Instant, nodes: u64, cancel: &AtomicBool) -> Outcome {
-    assert!(nodes > 0);
-    let mut search = Search::new(kwg, deadline);
-    search.cancel_on(cancel);
-    search.iterations::<true>(view, nodes, false).0
-}
-
 pub(super) fn run<const CAPPED: bool>(
     kwg: &Kwg,
     view: &View,

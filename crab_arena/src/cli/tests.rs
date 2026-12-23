@@ -78,6 +78,7 @@ impl Drop for Serial {
         super::RETURN_DELAY_MS.store(0, Ordering::Relaxed);
         super::HOLD_SEARCH.store(false, Ordering::Release);
         super::HOLD_ANALYSIS.store(false, Ordering::Release);
+        super::FAIL.store(false, Ordering::Release);
         *MOCK_SEARCH.lock().unwrap_or_else(|p| p.into_inner()) = None;
         *hybrid_analysis::DEVICE.lock().unwrap_or_else(|p| p.into_inner()) = None;
         crate::crab::GPU_FAILED.store(false, Ordering::Relaxed);
@@ -259,7 +260,10 @@ fn macondo_shell_endgame_answers_and_stops() {
     // Blocker 2: Macondo's shell sends `go endgame depth 6 movetime 10000 id`.
     let out = siu(&[&format!("position cgp {T23}"), "go endgame depth 6 movetime 10000 id"]);
     assert_eq!(count(&out, "bestmove"), 1, "{out}");
-    assert!(out.contains("bestmove 15E.SNORED"), "{out}");
+    // Two moves are the best, each worth 10: the search may name either.
+    let best = ["15E.SNORED", "15E.SOLDER"].into_iter().find(|m| out.contains(&format!("bestmove {m}"))).unwrap_or_else(|| panic!("{out}"));
+    let last = out.lines().rev().find(|l| l.starts_with("info endgame ")).unwrap();
+    assert!(last.contains(&format!(" move {best} spread 10 exact 1 ")) && last.contains(" x-crab-ranking proved "), "{out}");
     assert!(out.contains("info string ignored depth") && out.contains("info string ignored id"), "{out}");
     // And stop ends it at once mid-search.
     let Some(dir) = data_dir() else { return };
@@ -319,7 +323,7 @@ fn an_endgame_ranks_every_legal_move() {
     let ranked: Vec<&str> = out.lines().filter(|l| l.starts_with("info endgame rank")).collect();
     assert_eq!(ranked.len(), 100, "{out}");
     assert!(ranked.iter().all(|l| l.contains("x-crab-field all")), "{out}");
-    assert!(ranked[0].contains("exact 1"), "{out}");
+    assert!(ranked[0].contains(" exact 1"), "{out}");
 }
 
 #[test]
@@ -602,9 +606,11 @@ fn a_long_session_leaks_no_threads() {
 fn over_when_answered(live: &Live, name: &str, cgp: &str, search: &str, limits: &[u64]) {
     // Beside other work a search may wait long for a processor to end on.
     let gate = std::env::var("CRAB_TIMING_GATE").is_ok_and(|v| v == "1");
+    // Counted before it is asked for: the answer can be there at once.
+    let ready = count(&live.buf.text(), "readyok") + 1;
     live.send(&format!("position cgp {cgp}"));
     live.send("isready");
-    live.wait_for("readyok", count(&live.buf.text(), "readyok") + 1, Duration::from_secs(60));
+    live.wait_for("readyok", ready, Duration::from_secs(60));
     let from = live.buf.len();
     let go = |line: &str, stop: Option<u64>| {
         let answers = count(&live.buf.text(), "bestmove");
@@ -701,6 +707,92 @@ fn an_endgame_that_ends_late_is_answered_with_the_level_it_finished() {
     let text = live.buf.text();
     let told = text.lines().rfind(|l| l.starts_with("info endgame depth ")).expect("an endgame line");
     assert!(told.contains("x-crab-stop movetime") && !told.contains(" depth 0 "), "{text}");
+}
+
+/// In every phase and however short the time, a search whose end comes too
+/// late is answered with what it had finished, and with the best static move
+/// only if that was nothing.
+#[test]
+#[ignore = "needs CRAB_TEST_DATA"]
+fn what_a_late_search_had_finished_is_its_answer() {
+    let _serial = serial();
+    let Some(dir) = data_dir() else { return };
+    const BAG11: &str = "15/9CHINTZ/9R5/9I1G3/9M1E3/7MOP1O3/6FEU1GI3/5TATTlED3/6Q2AR1A2/2V2YIN1XU1UH1/F1INJERA2NORIA/A1TOONS3DEETS/D1A1E7I1K/GULLY9O/E13I BBEEIOW/ 344/327 0 -lex NWL23";
+    const BAG6: &str = "15/8UH5/8NA5/2OVIDUCT2I3/4FEM1R2M3/7KI2P3/2R3BAE2H3/VIEW2RIDS1E2G/2T2OOF1EWE2L/2R2C3NO3O/2A2U1X1SO3Z/2cALLEE1O1T2E/2E2I1NARRATEd/7O1Y1BID1/7N3U3 AGJLNQT/ 333/347 0 -lex NWL23";
+    let bag3 = T22.replace("DELNORS", "");
+    let mut e = Engine::new(&opts(&dir));
+    // What is worked out: worlds, racks or solves, and the depth of those.
+    let sum = |r: &super::Report| r.lines.iter().map(|l| l.worlds + l.depth as u64).sum::<u64>();
+    let mut lost = Vec::new();
+    for cgp in [T7, BAG11, BAG6, &bag3, T23] {
+        e.set_cgp(cgp).unwrap();
+        e.warm();
+        e.resolve_racknet();
+        let bag = e.position().unwrap().bag().unwrap();
+        for movetime in [100, 300, 900] {
+            *super::HELD_REPORT.lock().unwrap() = None;
+            super::HOLD_ANALYSIS.store(true, Ordering::Release);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let req = super::Request { movetime: Some(movetime), interval_ms: 1000, start: Instant::now(), ..Default::default() };
+            e.analyse(req, move |r, _, _| {
+                if r.stop.is_some() {
+                    let _ = tx.send(r.clone());
+                }
+            })
+            .unwrap();
+            let told = rx.recv_timeout(Duration::from_secs(20)).expect("an answer");
+            let late = Instant::now() + Duration::from_secs(60);
+            let had = loop {
+                if let Some(r) = super::HELD_REPORT.lock().unwrap().take() {
+                    break r;
+                }
+                assert!(Instant::now() < late, "the search never ended");
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            super::HOLD_ANALYSIS.store(false, Ordering::Release);
+            e.stop();
+            let line = format!("bag {bag}, {movetime} ms: told {} of {}, level {} of {}, after {:?}", sum(&told), sum(&had), told.level, had.level, told.elapsed);
+            eprintln!("{line}");
+            if told.lines[0].worlds == 0 && had.lines[0].worlds > 0 || sum(&told) * 2 < sum(&had) {
+                lost.push(line);
+            }
+        }
+    }
+    assert!(lost.is_empty(), "{lost:#?}");
+}
+
+/// A search that panics, in an analysis or a turn, answers with what it had.
+#[test]
+#[ignore = "needs CRAB_TEST_DATA"]
+fn a_search_that_fails_answers_with_what_it_had() {
+    let _serial = serial();
+    let Some(dir) = data_dir() else { return };
+    let bag3 = T22.replace("DELNORS", "");
+    let mut e = Engine::new(&opts(&dir));
+    for cgp in [T7, &bag3, T23] {
+        e.set_cgp(cgp).unwrap();
+        e.warm();
+        e.resolve_racknet();
+        super::FAIL.store(true, Ordering::Release);
+        let failed = super::FAILED.load(Ordering::Acquire);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let req = super::Request { movetime: Some(5_000), start: Instant::now(), ..Default::default() };
+        e.analyse(req, move |r, _, _| {
+            if r.stop.is_some() {
+                let _ = tx.send(r.clone());
+            }
+        })
+        .unwrap();
+        let told = rx.recv_timeout(Duration::from_secs(20)).expect("an answer");
+        assert!(super::FAILED.load(Ordering::Acquire) > failed, "it did not fail: {:?}", told.stop);
+        assert!(told.lines[0].worlds > 0 && told.stop == Some("error"), "{:?} {:?}", told.stop, told.lines[0]);
+        e.stop();
+        let time = super::clock::Stated { movetime: Some(1_500), ..Default::default() };
+        let turn = super::TurnRequest { time, default_ms: 0, arrived: Instant::now(), seed: 1, threads: None, rack_model: None, conditional: false };
+        let played = e.play(turn).unwrap();
+        super::FAIL.store(false, Ordering::Release);
+        assert!(played.error.is_some() && !played.fallback && played.trace.starts_with("the turn failed: the search's leader so far"), "{}", played.trace);
+    }
 }
 
 #[test]
@@ -979,19 +1071,68 @@ fn a_stopped_turn_never_blocks_the_reader() {
 #[ignore = "needs CRAB_TEST_DATA"]
 fn a_timed_endgame_claims_only_what_it_proved() {
     let _serial = serial();
-    // Stopped before every move is solved, no line says exact
-    // and the field is not claimed whole.
-    // `exact` is each move's own proof; the ranking is
-    // claimed proved only with every legal move exact.
-    let out = siu(&[&format!("position cgp {T23}"), "go endgame top 200 movetime 1500 x-crab-interval 50"]);
-    let lines: Vec<&str> = out.lines().filter(|l| l.starts_with("info endgame rank")).collect();
-    assert_eq!(lines.len(), 200, "{out}");
-    assert!(lines.iter().any(|l| !l.contains("exact 1")), "1.5 s solves only some of 798 moves:\n{out}");
-    assert!(!out.contains("x-crab-ranking proved"), "{out}");
-    // A move no round finished shows depth 0 and its static fallback.
-    for l in lines.iter().filter(|l| l.contains(" depth 0 ")) {
-        assert!(l.contains("exact 0"), "{l}");
+    // A line of the final list: the move, the change in spread, whether a
+    // search valued it (else the spread is its static fallback), whether the
+    // win, the spread and all of it are called solved, the ranking, and
+    // whether the search is said to have ended with everything solved.
+    struct Said { action: String, spread: i64, valued: bool, won: bool, solved: bool, exact: bool, ranked: bool, ended: bool }
+    let said = |out: &str| -> Vec<Said> {
+        out.lines().filter(|l| l.starts_with("info endgame rank")).map(|l| {
+            let words: Vec<&str> = l.split(" line ").next().unwrap().split(' ').skip(2).collect();
+            let get = |key: &str| words.chunks(2).find(|w| w[0] == key).map(|w| w[1]);
+            let number = |key: &str| get(key).unwrap().parse().unwrap();
+            Said {
+                action: get("move").unwrap().into(), spread: number("spread"), valued: number("depth") > 0, exact: get("exact") == Some("1"),
+                won: get("x-crab-winexact") == Some("1"), solved: get("x-crab-spreadexact") == Some("1"), ranked: get("x-crab-ranking") == Some("proved"),
+                ended: get("x-crab-stop") == Some("exact"),
+            }
+        }).collect()
+    };
+    // Every one of the 798 moves solved: the search ends by itself.
+    let full = siu(&[&format!("position cgp {T23}"), "go endgame top 1000 movetime 600000"]);
+    let truth: std::collections::HashMap<String, i64> = said(&full).into_iter().map(|l| {
+        assert!(l.exact && l.solved && l.won && l.ranked && l.ended, "{} is not solved", l.action);
+        (l.action, l.spread)
+    }).collect();
+    assert_eq!(truth.len(), 798);
+    let most = *truth.values().max().unwrap();
+    // The spread before the move.
+    let now = 327 - 362;
+    let mut early = false;
+    // Cut off, whatever it says is proved is so, and the rest is not marked.
+    for ms in [100, 400, 1500] {
+        let out = siu(&[&format!("position cgp {T23}"), "isready", &format!("go endgame top 1000 movetime {ms} x-crab-interval 50")]);
+        let lines = said(&out);
+        // Before a move has a value there is no list; then all are in it.
+        let Some(first) = lines.first() else {
+            assert!(![" exact 1", "x-crab-winexact", "x-crab-spreadexact", "x-crab-ranking proved"].iter().any(|k| out.contains(k)), "{out}");
+            eprintln!("{ms} ms: nothing valued");
+            continue;
+        };
+        for l in &lines {
+            let right = truth[&l.action];
+            assert!(l.exact == l.solved && (l.won || !l.solved), "{} after {ms} ms: win {}, spread {}, both {}", l.action, l.won, l.solved, l.exact);
+            assert!(!l.solved || l.spread == right, "{} after {ms} ms: {} for {right}", l.action, l.spread);
+            assert!(!l.won || (now + l.spread).signum() == (now + right).signum(), "{} after {ms} ms: a win proved wrong", l.action);
+            assert!(l.valued || !l.won, "{} after {ms} ms: a win proved of a move without a value", l.action);
+            // All lines say the same of the ranking and of the end.
+            assert_eq!((l.ranked, l.ended), (first.ranked, first.ended));
+            // Behind the move proved the best no search's value is higher.
+            assert!(!l.ranked || !l.valued || l.spread <= first.spread, "{} after {ms} ms: {} above the best's {}", l.action, l.spread, first.spread);
+        }
+        assert_eq!(lines.len(), 798);
+        let open = lines.iter().filter(|l| !l.exact).count();
+        assert_eq!(first.ended, open == 0, "after {ms} ms: {open} moves open");
+        early |= first.ranked && open > 0;
+        // The best move is proved with its margin, and is the best.
+        assert!(!first.ranked || first.solved && truth[&first.action] == most, "after {ms} ms: {} for the best", first.action);
+        eprintln!("{ms} ms: {} of 798 valued, {} solved, {} won or lost for certain, best proved {}", lines.iter().filter(|l| l.valued).count(), lines.iter().filter(|l| l.solved).count(), lines.iter().filter(|l| l.won).count(), first.ranked);
     }
+    // The clock decides whether a run is cut between the two, so it is told
+    // and not asked for.
+    eprintln!("{}", if early { "SHOWN: the best move proved with other moves open" } else { "NOT SHOWN: no run was cut with the best move proved and other moves open" });
+    let out = siu(&[&format!("position cgp {T23}"), "go endgame top 200 movetime 1500 x-crab-interval 50"]);
+    assert_eq!(said(&out).len(), 200, "{out}");
     // Progress comes on the interval even while a round runs long.
     let progress = out.lines().filter(|l| l.starts_with("info progress")).count();
     assert!(progress >= 15, "{progress} progress lines in 1.5 s at 50 ms:\n{out}");
@@ -1230,8 +1371,8 @@ fn one_player_per_lexicon_whatever_the_threads() {
 fn a_cold_turn_answers_on_time_and_says_what_loading_took() {
     let _serial = serial();
     // Time counts from the command. A build that outlasts the turn is
-    // answered at its deadline with the best static move, and one that leaves
-    // time to search is searched; both turns say what loading took.
+    // answered at its deadline with what the analyser found meanwhile, and one
+    // that leaves time to search is searched; both turns say what loading took.
     let tiny = Tiny::new();
     let o = Options { lexicon: "TINY".into(), rack_model: RackBelief::Uniform, ..opts(tiny.data()) };
     let mut e = Engine::new(&o);
@@ -1241,18 +1382,71 @@ fn a_cold_turn_answers_on_time_and_says_what_loading_took() {
         let arrived = Instant::now();
         e.play(super::TurnRequest { time: super::clock::Stated::per_move(ms), default_ms: 0, arrived, seed: 1, threads: None, rack_model: None, conditional: false }).unwrap()
     };
-    let cold = play(300);
-    assert!(cold.fallback && cold.trace.contains("still loading"), "{}", cold.trace);
+    let cold = play(1_000);
+    assert!(!cold.fallback && cold.player.0 == super::ANALYSER && cold.trace.contains("still loading"), "{}", cold.trace);
     assert_eq!(cold.clock.stop, "loading");
-    assert!(cold.clock.elapsed < Duration::from_millis(600) && cold.clock.loading >= Duration::from_millis(280), "{:?}", cold.clock);
+    assert!(cold.clock.elapsed < Duration::from_millis(1_300) && cold.clock.loading >= Duration::from_millis(900), "{:?}", cold.clock);
     let release = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(600));
         drop(hold);
     });
     let warm = play(3_000);
     release.join().unwrap();
-    assert!(!warm.fallback, "{}", warm.trace);
+    assert!(!warm.fallback && warm.player.0 == CHAMPION, "{}", warm.trace);
     assert!(warm.clock.loading >= Duration::from_millis(550) && warm.clock.loading < Duration::from_millis(3_000), "{:?}", warm.clock);
+}
+
+/// The record of a load names its steps in order, with times from the turn's
+/// arrival, and those of a build that began before it.
+#[test]
+fn a_loading_turn_tells_what_was_done() {
+    let _serial = serial();
+    super::steps::step("test: before the turn");
+    std::thread::sleep(Duration::from_millis(20));
+    let arrived = Instant::now();
+    let tiny = Tiny::new();
+    let o = Options { lexicon: "TINY".into(), rack_model: RackBelief::Uniform, ..opts(tiny.data()) };
+    let mut e = Engine::new(&o);
+    e.set_cgp("15/15/15/15/15/15/15/15/15/15/15/15/15/15/15 ACSTVVW/ 0/0 0 -lex TINY").unwrap();
+    let hold = Hold::builds();
+    let turn = super::TurnRequest { time: super::clock::Stated::per_move(400), default_ms: 0, arrived: Instant::now(), seed: 1, threads: None, rack_model: None, conditional: false };
+    let played = e.play(turn).unwrap();
+    drop(hold);
+    assert_eq!(played.clock.stop, "loading", "{}", played.trace);
+    let text = super::steps::text(arrived, Instant::now());
+    let at = |what: &str| text.find(what).unwrap_or_else(|| panic!("no {what:?} in {text}"));
+    let before = text.lines().find(|l| l.ends_with("test: before the turn")).unwrap();
+    assert!(before.trim_start().starts_with('-'), "{text}");
+    assert!(at("a player is asked for") < at("builder: takes the request"), "{text}");
+    assert!(at("turn: its search starts") < at("analysis: begins"), "{text}");
+}
+
+/// What the analyser found while the player was loading is not given up for a
+/// move the player hardly looked at.
+#[test]
+fn a_player_that_comes_late_and_finds_little_leaves_the_leader() {
+    fn hardly_looks(_: Instant) -> Result<(crab_core::player::Choice, String, usize)> {
+        let choice = crab_core::player::Choice { action: Action::Pass, score: 0, candidates: Vec::new(), rounds: 1, challenge: None, belief: None };
+        Ok((choice, "a mock with one world".into(), 0))
+    }
+    let _serial = serial();
+    let tiny = Tiny::new();
+    let o = mocked_hybrid(&tiny, hardly_looks);
+    let mut e = Engine::new(&o);
+    e.set_cgp(&tiny_cgp(83)).unwrap();
+    let hold = Hold::builds();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(600));
+        drop(hold);
+    });
+    let turn = |arrived| super::TurnRequest { time: super::clock::Stated::per_move(3_000), default_ms: 0, arrived, seed: 1, threads: None, rack_model: None, conditional: false };
+    let cold = e.play(turn(Instant::now())).unwrap();
+    release.join().unwrap();
+    assert!(cold.trace.contains("a mock with one world"), "the player was not asked: {}", cold.trace);
+    assert!(cold.action != Action::Pass && !cold.fallback && cold.player.0 == super::ANALYSER, "{}", cold.trace);
+    // With nothing to overrule it plays its move.
+    let warm = e.play(turn(Instant::now())).unwrap();
+    assert!(warm.action == Action::Pass && !warm.fallback && warm.player.0 != super::ANALYSER, "{}", warm.trace);
 }
 
 /// CAT across the centre of a TINY board, ACSTVVW to play, and enough of the
@@ -1332,6 +1526,103 @@ fn a_gpu_failure_leaves_the_turn_and_the_session_to_crab_deep_v2() {
     let rebuilt = answer(&live, 83, "go auto movetime 3000");
     assert!(by_v2(&rebuilt), "{rebuilt}");
     assert_eq!(ASKED.load(Ordering::Relaxed), 1);
+}
+
+/// The root of [`fails_late`].
+static ROOT: std::sync::Mutex<Option<crab_core::player::View>> = std::sync::Mutex::new(None);
+
+/// A net that finds a pass best, which no other search would, and whose GPU
+/// fails near the end.
+fn fails_late(until: Instant) -> Result<(crab_core::player::Choice, String, usize)> {
+    use crab_core::player::published::{Leader, post};
+    let leader = Leader { action: Action::Pass, score: 0, source: "reply-halving", rounds: 4000, samples: 4000, mean: 0.6, proven: false };
+    post(ROOT.lock().unwrap().as_ref().unwrap(), leader);
+    fails_silently(until)
+}
+
+/// A turn whose player comes late knows of it at once, however many ordinary
+/// threads want a processor.
+#[test]
+fn a_turn_knows_at_once_that_its_player_is_there() {
+    let _serial = serial();
+    let tiny = Tiny::new();
+    let o = mocked_hybrid(&tiny, fails_silently);
+    let mut e = Engine::new(&o);
+    e.set_cgp(&tiny_cgp(83)).unwrap();
+    *ROOT.lock().unwrap() = Some(e.position().unwrap().view().unwrap());
+    let hold = Hold::builds();
+    let busy = Arc::new(AtomicBool::new(true));
+    let threads: Vec<_> = (0..2 * std::thread::available_parallelism().unwrap().get()).map(|_| {
+        let busy = busy.clone();
+        std::thread::spawn(move || while busy.load(Ordering::Relaxed) { std::hint::spin_loop() })
+    }).collect();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(hold);
+    });
+    let arrived = Instant::now();
+    let turn = super::TurnRequest { time: super::clock::Stated::per_move(3_000), default_ms: 0, arrived, seed: 1, threads: None, rack_model: None, conditional: false };
+    let played = e.play(turn).unwrap();
+    busy.store(false, Ordering::Relaxed);
+    threads.into_iter().for_each(|t| t.join().unwrap());
+    release.join().unwrap();
+    let text = super::steps::text(arrived, Instant::now());
+    let took = super::steps::between("builder: has the player", "turn: sees the player", arrived);
+    eprintln!("the turn knew of its player after {took:?}");
+    assert!(took.is_some_and(|t| t < Duration::from_millis(250)), "{took:?}, {}\n{text}", played.trace);
+    #[cfg(windows)]
+    assert!(super::WAITED_AT.load(Ordering::Relaxed) > 0, "an ordinary thread waited for the player");
+}
+
+/// The same without a leader of its own.
+fn fails_silently(until: Instant) -> Result<(crab_core::player::Choice, String, usize)> {
+    std::thread::sleep(until.saturating_duration_since(Instant::now() + Duration::from_millis(5)));
+    gpu_down(until)
+}
+
+/// The player loads late and its GPU fails: the leader that stands is named
+/// once, and as whose it is.
+#[test]
+fn a_gpu_that_fails_after_a_late_load_leaves_one_leader() {
+    let tiny = Tiny::new();
+    let play = |mock: MockSearch| {
+        // Its end also mends the GPU.
+        let _serial = serial();
+        let o = mocked_hybrid(&tiny, mock);
+        let mut e = Engine::new(&o);
+        e.set_cgp(&tiny_cgp(83)).unwrap();
+        *ROOT.lock().unwrap() = Some(e.position().unwrap().view().unwrap());
+        let hold = Hold::builds();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            drop(hold);
+        });
+        let turn = super::TurnRequest { time: super::clock::Stated::per_move(3_000), default_ms: 0, arrived: Instant::now(), seed: 1, threads: None, rack_model: None, conditional: false };
+        let played = e.play(turn).unwrap();
+        release.join().unwrap();
+        assert!(!played.fallback && played.error.is_none() && played.trace.contains(super::GPU_FAILED), "{}", played.trace);
+        assert_eq!(played.trace.matches("source=").count(), 1, "{}", played.trace);
+        played
+    };
+    let net = play(fails_late);
+    assert!(net.action == Action::Pass && net.player.0 != super::ANALYSER && net.trace.contains("source=reply-halving"), "{}", net.trace);
+    let analysis = play(fails_silently);
+    assert!(analysis.action != Action::Pass && analysis.player.0 == super::ANALYSER && analysis.trace.contains("source=analysis"), "{}", analysis.trace);
+}
+
+/// The net's leader is not given up for the few worlds the CPU has time for.
+#[test]
+fn a_gpu_that_fails_late_leaves_its_leader() {
+    let _serial = serial();
+    let tiny = Tiny::new();
+    let o = mocked_hybrid(&tiny, fails_late);
+    let mut e = Engine::new(&o);
+    e.set_cgp(&tiny_cgp(83)).unwrap();
+    *ROOT.lock().unwrap() = Some(e.position().unwrap().view().unwrap());
+    e.warm();
+    let time = super::clock::Stated { movetime: Some(500), ..Default::default() };
+    let played = e.play(super::TurnRequest { time, default_ms: 0, arrived: Instant::now(), seed: 1, threads: None, rack_model: None, conditional: true }).unwrap();
+    assert!(played.action == Action::Pass && !played.fallback && played.error.is_none(), "{}", played.trace);
 }
 
 #[test]
@@ -1584,7 +1875,7 @@ fn the_hybrid_runs_only_what_it_honours() {
     let pos = Position::from_cgp(T7, &e.data().unwrap().kwg).unwrap();
     let line = crab_core::player::analysis::Line {
         action: crab_core::movegen::Action::Pass, score: 0, leave: pos.racks()[0], equity: 0., worlds: 9, win: 0.4, win_se: f64::NAN,
-        gap_se: f64::NAN, spread: f64::NAN, spread_se: f64::NAN, endgames: 0, proved: 0, exact: false, depth: 0, pv: Vec::new(), plies: Vec::new(),
+        gap_se: f64::NAN, spread: f64::NAN, spread_se: f64::NAN, endgames: 0, proved: 0, exact: false, win_exact: false, spread_exact: false, no_better: false, depth: 0, pv: Vec::new(), plies: Vec::new(),
     };
     let r = static_report_among(&e.data().unwrap(), &pos, &[], Instant::now(), "stop");
     let r = crab_core::player::analysis::Report { lines: vec![line], ..r };
@@ -3101,6 +3392,160 @@ fn check_overshoot(report: &str, groups: &[[Duration; 3]]) {
         } else {
             assert!(p50 <= Duration::from_millis(250) && max <= Duration::from_secs(1), "{report}");
         }
+    }
+}
+
+/// From games of Crab against itself: the tiles in the bag, the position, and
+/// the opponent's last move.
+const TOLD: [(usize, &str, &str); 5] = [
+    (37, "15/15/15/15/10T4/8L1OE3/7MY1FA3/R2VOIDER1TUNIC/E1B3UREAS4/PAAN1ZEKS6/ADREnAL8/Y1OW11/I1N12/N14/G14 EIILOT?/ 186/226 0", "L6.EA(U) 10"),
+    (14, "15/13S1/2SETTLED4C1/7FORGIVE1/13P1/I12T1/N6G5R1/D6O5ET/I6T2R3U/EW5HAKU3L/1A1MATRIX1N3L/RHUMBA1C2N3E/1O6JAYGEES/1O2Q10/1sNAILED7 DEEOPRZ/ 305/289 0", "A6.INDIE 23"),
+    (12, "14z/9J3BE/9U3LO/9R3EL/9AT2TI/8L1OE2T/7MY1FA2I/R2VOIDER1TUNIC/E1B3UREAS4/PAAN1ZEKS6/ADREnAL8/Y1OW1I9/I1N2DOGHOUSE2/N4A9/G14 DFITVWX/ 329/321 0", "N2.BLET 26"),
+    (7, "15/13S1/2SETTLED4C1/EPODE2FORGIVE1/13P1/I12T1/N6G5R1/D6O5ET/I6T2R3U/EW5HAKU3L/1A1MATRIX1N3L/RHUMBA1C2N3E/1O6JAYGEES/1O2Q3OY5/1sNAILED7 IIIORWZ/ 333/324 0", "14I.OY 35"),
+    (3, "DOBY9OM/2E2J7BI/2C2OW6Is/2AL1TUM2ARGAL/2PI2DE3U2I/3Q3R3N2G/3U3D3C2H/3I3ESURIENT/1ORDEALS3N3/1KEY6ZA3/7F2AT3/7O2RE3/7V2F4/4INTENTS4/OOLITE1A7 AEHNOVX/ 408/387 0", "1A.DO(B)Y 42"),
+];
+
+/// The read of the opponent's last move has its time from when the search can
+/// begin. It had it from the request: at 8 to 14 tiles 300 ms, long gone when
+/// the CPU's analysis starts beside the net's or takes over from it, and then
+/// every rack was as likely as any other, in silence.
+#[test]
+#[ignore = "needs CRAB_TEST_DATA"]
+fn an_analysis_that_begins_late_reads_the_last_move() {
+    let _serial = serial();
+    let Some(dir) = data_dir() else { return };
+    let data = Data::find(Some(&dir), "NWL23").unwrap();
+    data.kwg.word_map();
+    for (bag, cgp, last) in TOLD {
+        let pos = Position::from_cgp(&format!("{cgp} -lex NWL23 -lm {last}"), &data.kwg).unwrap();
+        assert_eq!(pos.bag().unwrap(), bag);
+        // One thread needs more than 300 ms for the read at 14 tiles.
+        for threads in [1, 4] {
+            DEALT.lock().unwrap().clear();
+            let stop = AtomicBool::new(false);
+            let asked = Instant::now() - Duration::from_secs(2);
+            let mut first = |r: &Report| if r.lines[0].worlds > 0 { stop.store(true, Ordering::Relaxed) };
+            classical(&data, &pos, &Request::default(), Vec::new(), 64, RackBelief::searched_default(), threads, &stop, asked, None, false, &mut first).unwrap();
+            assert_eq!(*DEALT.lock().unwrap(), [true], "{bag} tiles, {threads} threads");
+        }
+    }
+}
+
+/// How often the opponent holds each tile in the worlds an analysis deals: from
+/// racks drawn, and from racks weighed.
+fn tiles_dealt(data: &Data, pos: &Position) -> Vec<[f64; 27]> {
+    let (view, model, by) = (pos.view().unwrap(), RackBelief::searched_default(), Instant::now() + Duration::from_secs(60));
+    let mut all = Vec::new();
+    let held = |racks: Vec<(crab_core::Rack, f64)>| {
+        let total: f64 = racks.iter().map(|r| r.1).sum();
+        std::array::from_fn(|t| racks.iter().filter(|r| r.0[t] > 0).map(|r| r.1).sum::<f64>() / total)
+    };
+    let mut rng = Rng::new(5);
+    let drawn = RootDeals::prepare(data, pos, &view, model, 5, by);
+    all.push(if drawn.informed() {
+        held((1..4000).map(|w| (drawn.sample(w, &mut rng).unwrap().rack, 1.)).collect())
+    } else {
+        // Every unseen tile alike: the chance that seven draws miss a letter.
+        let unseen: f64 = view.unseen.iter().map(|&n| f64::from(n)).sum();
+        view.unseen.map(|n| 1. - (0..7).map(|i| (unseen - f64::from(n) - f64::from(i)).max(0.) / (unseen - f64::from(i))).product::<f64>())
+    });
+    if pos.bag().unwrap() <= crab_core::belief::late::MOST_BAG {
+        all.push(held(weighed(data, &view, model, &pos.opponent_pins(), Duration::from_secs(60), 4).racks()));
+    }
+    all
+}
+
+/// In every band a last move that is given is used, by a turn and by an
+/// analysis, and other tiles are dealt than without it. Without it both say
+/// that they deal at random, once, and that the rack model was `uniform`.
+#[test]
+#[ignore = "needs CRAB_TEST_DATA"]
+fn a_given_last_move_is_used_at_every_number_of_tiles() {
+    let _serial = serial();
+    let Some(dir) = data_dir() else { return };
+    let data = Data::find(Some(&dir), "NWL23").unwrap();
+    for (bag, cgp, last) in TOLD {
+        let [told, bare] = [format!("{cgp} -lex NWL23 -lm {last}"), format!("{cgp} -lex NWL23")];
+        let [with, without] = [&told, &bare].map(|c| tiles_dealt(&data, &Position::from_cgp(c, &data.kwg).unwrap()));
+        for (w, o) in with.iter().zip(&without) {
+            let (tile, moved) = (0..27).map(|t| (t, w[t] - o[t])).max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap();
+            eprintln!("{bag} tiles, {last}: {} is held {:.0}% of the time, not {:.0}%", char::from(position::LETTERS[tile]), w[tile] * 100., o[tile] * 100.);
+            assert!(moved.abs() > 0.05, "{bag} tiles: the same tiles are dealt");
+        }
+        for (cgp, given) in [(&told, true), (&bare, false)] {
+            let position = format!("position cgp {cgp}");
+            let model = if given { "x-crab-rackmodel=bayesian:3 " } else { "x-crab-rackmodel=uniform " };
+            // A turn, by its own account of what it dealt.
+            let out = siu_searched(&[&position, "isready", "go auto movetime 1000"]);
+            let read = out.contains(" belief=bayesian") || out.contains("draws=rack-belief");
+            assert!(read == given && out.contains("draws=every-draw-alike") == (!given && bag <= 7), "{bag} tiles:\n{out}");
+            assert!(out.contains(model) && count(&out, &format!("info string {NO_LAST_MOVE} ")) == usize::from(!given), "{bag} tiles:\n{out}");
+            // An analysis.
+            DEALT.lock().unwrap().clear();
+            let out = siu(&[&position, "isready", "go sim movetime 700"]);
+            assert_eq!(*DEALT.lock().unwrap(), [given], "{bag} tiles");
+            assert!(out.contains(model) && count(&out, &format!("info string {NO_LAST_MOVE} ")) == usize::from(!given), "{bag} tiles:\n{out}");
+        }
+    }
+}
+
+/// The same for an analysis on the GPU without an end: the net's worlds, and
+/// those of the CPU's own analysis, which begins beside it later.
+#[test]
+#[ignore = "needs CRAB_TEST_DATA"]
+fn a_given_last_move_is_used_by_the_net_and_by_the_cpu_beside_it() {
+    let _serial = serial();
+    let Some(dir) = data_dir() else { return };
+    for (_, cgp, last) in TOLD.into_iter().filter(|t| t.0 >= 12) {
+        for (last, given) in [(format!(" -lm {last}"), true), (String::new(), false)] {
+            let live = Live::on(hybrid_analysis::session(&dir, hybrid_analysis::FAST));
+            live.send(&format!("position cgp {cgp} -lex NWL23{last}"));
+            live.send("isready");
+            live.wait_for("readyok", 1, Duration::from_secs(120));
+            DEALT.lock().unwrap().clear();
+            live.send("go sim");
+            let began = Instant::now();
+            while DEALT.lock().unwrap().len() < 2 {
+                assert!(began.elapsed() < Duration::from_secs(120), "no analysis beside the net's:\n{}", live.buf.text());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            live.send("stop");
+            live.wait_for("bestmove", 1, Duration::from_secs(120));
+            assert_eq!(*DEALT.lock().unwrap(), [given, given], "{cgp}{last}");
+        }
+    }
+}
+
+/// Where there is nothing to say of a last move nothing is said, and JSON says
+/// it where there is.
+#[test]
+#[ignore = "needs CRAB_TEST_DATA"]
+fn a_last_move_is_missed_only_where_it_would_be_read() {
+    let _serial = serial();
+    let Some(dir) = data_dir() else { return };
+    let data = Data::find(Some(&dir), "NWL23").unwrap();
+    let at = |cgp: &str| Position::from_cgp(cgp, &data.kwg).unwrap();
+    let (model, uniform) = (RackBelief::searched_default(), RackBelief::Uniform);
+    let bingo = "15/13S1/2SETTLED4C1/7FORGIVE1/13P1/13T1/7G5R1/7O5ET/7T2R3U/1W5HAKU3L/1A1MATRIX1N3L/RHUMBA1C2N3E/1O6JAYGEES/1O2Q10/1sNAILED7 AAIIORU/ 305/266 0 -lex NWL23";
+    let known = T7.replace("AENRTVY/", "AENRTVY/Z");
+    assert_ne!(known, T7);
+    // (position, whether it is said, what deals the tiles)
+    for (cgp, said, dealt) in [
+        (T7, true, uniform), (T7_LM, false, model), (T23, false, uniform), (known.as_str(), false, uniform), (bingo, true, uniform),
+        (&format!("{bingo} -lm 3C.SETTLED 82"), false, uniform), ("15/15/15/15/15/15/15/15/15/15/15/15/15/15/15 AEINRST/ 0/0 0 -lex NWL23", false, uniform),
+        ("15/15/15/15/15/15/15/15/15/15/15/15/15/15/15 AEINRST/ 0/0 1 -lex NWL23 -lm ex.3 0", false, model),
+    ] {
+        assert_eq!((last_move_missing(&at(cgp), model), rack_model_used(&at(cgp), model)), (said, dealt), "{cgp}");
+        assert!(!last_move_missing(&at(cgp), uniform) && rack_model_used(&at(cgp), uniform) == uniform, "{cgp}");
+    }
+    for (cgp, given) in [(T7_LM, true), (T7, false)] {
+        let msgs = ndjson(&opts(&dir), &[&format!(r#"{{"cmd":"position","cgp":"{cgp}"}}"#), r#"{"cmd":"isready"}"#, r#"{"cmd":"go","movetime":300}"#]);
+        let turn = ndjson(&opts(&dir), &[&format!(r#"{{"cmd":"position","cgp":"{cgp}"}}"#), r#"{"cmd":"isready"}"#, r#"{"cmd":"play","movetime":300}"#]);
+        for answer in [of_type(&msgs, "bestmove")[0], of_type(&turn, "turn")[0]] {
+            assert_eq!(answer["rack_model"], if given { "bayesian:3" } else { "uniform" }, "{answer}");
+            assert_eq!(answer["notice"].as_str().unwrap_or("").starts_with(NO_LAST_MOVE), !given, "{answer}");
+        }
+        assert!(of_type(&msgs, "info").iter().all(|m| m["notice"].is_null()), "{msgs:?}");
     }
 }
 

@@ -45,7 +45,7 @@ const OPENING_WORLDS: u64 = 192;
 const LONGEST_OPENING: Duration = Duration::from_secs(1);
 /// Without a GPU, or after it fails, the table so far is the answer until the
 /// classical analysis has this many worlds for its leader.
-const TAKES_OVER_AT: u64 = 512;
+pub(crate) const TAKES_OVER_AT: u64 = 512;
 
 type Who = (String, String);
 
@@ -70,7 +70,7 @@ fn unvalued(pos: &Position, action: Action, score: i32, equity: f32) -> Line {
     Line {
         action, score, leave, equity, worlds: 0, win: 0.5, win_se: 0., gap_se: 0.,
         spread: f64::from(pos.scores[0] - pos.scores[1]) + f64::from(equity), spread_se: 0.,
-        endgames: 0, proved: 0, exact: false, depth: 0, pv: Vec::new(), plies: Vec::new(),
+        endgames: 0, proved: 0, exact: false, win_exact: false, spread_exact: false, no_better: false, depth: 0, pv: Vec::new(), plies: Vec::new(),
     }
 }
 
@@ -137,6 +137,8 @@ impl Search {
         }
         let view = self.pos.view()?;
         let deals = RootDeals::prepare(data, &self.pos, &view, self.model, req.seed, until.unwrap_or(req.start + Duration::from_secs(60)));
+        #[cfg(test)]
+        super::DEALT.lock().unwrap_or_else(|p| p.into_inner()).push(deals.informed());
         let weigher = deals.weigher(data);
         let field = match (self.moves.is_empty(), req.width) {
             (false, _) => self.moves.clone(),
@@ -347,9 +349,9 @@ pub fn start(e: &mut Engine, req: Request, moves: Vec<(Action, i32)>, source: So
         data: data.clone(), pos: pos.clone(), moves: moves.clone(), model, threads: req.threads.unwrap_or(e.threads),
         stop: stop.clone(), shown: shown.clone(), req: req.clone(),
     };
-    let handle = std::thread::spawn(move || {
+    let handle = super::clock::Prompt::spawn_ordinary(move || {
         let (tx, rx) = mpsc::channel();
-        let searcher = std::thread::spawn(move || {
+        let searcher = super::clock::Prompt::spawn_ordinary(move || {
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| search.run(source)))
                 .unwrap_or_else(|p| Err(anyhow::anyhow!("x-crab-internal {}", super::panic_text(&*p))));
             let _ = tx.send(ran.unwrap_or_else(|err| {
@@ -391,11 +393,7 @@ pub fn start(e: &mut Engine, req: Request, moves: Vec<(Action, i32)>, source: So
         finished.store(true, Ordering::Release);
         sink(&Report { stop: Some(reason), ..r }, &pos, &who);
         // It ends within a wave of a stop. The player is its until then.
-        if searcher.is_finished() {
-            let _ = searcher.join();
-        } else {
-            orphans.lock().expect("orphans").push(searcher);
-        }
+        orphans.lock().expect("orphans").push(searcher);
     });
     e.running = Some(super::Running { stop, done, handle, limited });
     Ok(())

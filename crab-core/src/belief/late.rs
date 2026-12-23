@@ -45,7 +45,10 @@ use crate::{
 };
 use std::{
     collections::HashMap,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    },
     time::Instant,
 };
 
@@ -120,17 +123,21 @@ impl RackWeights {
             return physical;
         };
         let spread = v.scores[1] - v.scores[0] - racknet::points(last);
-        let (law, learned): (Box<dyn LeaveModel>, bool) = match racknet_choice(lex, klv) {
+        let (law, learned): (Arc<dyn LeaveModel>, bool) = match racknet_choice(lex, klv) {
             multiset::Choice::V2 => match multiset::Law::predict(lex, klv, last, spread, None) {
-                Some(law) => (Box::new(law), true),
+                Some(law) => (Arc::new(law), true),
                 None => return physical,
             },
-            multiset::Choice::V1 => (Box::new(racknet::Law::predict(lex, klv, last, spread)), true),
-            multiset::Choice::Uniform => (Box::new(snis::Uniform { pool: v.unseen, k: 7 - last.draws() }), false),
+            multiset::Choice::V1 => (Arc::new(racknet::Law::predict(lex, klv, last, spread)), true),
+            multiset::Choice::Uniform => (Arc::new(snis::Uniform { pool: v.unseen, k: 7 - last.draws() }), false),
         };
-        let kept = leaves(&v.unseen, law.kept_size());
+        let kept = Arc::new(leaves(&v.unseen, law.kept_size()));
         let chunks = kept.len().div_ceil(CHUNK);
-        let log_p = in_parallel(chunks, threads, Some(until), |i| law.log_p_many(&kept[i * CHUNK..kept.len().min((i + 1) * CHUNK)]));
+        let log_p = in_parallel(chunks, threads, Some(until), (law.clone(), kept.clone()), |(law, kept), next, put| {
+            while let Some(i) = next() {
+                put(i, law.log_p_many(&kept[i * CHUNK..kept.len().min((i + 1) * CHUNK)]));
+            }
+        });
         if log_p.len() < chunks {
             return physical;
         }
@@ -151,26 +158,30 @@ impl RackWeights {
             // Nothing but the physical prior reads this move.
             return physical;
         }
-        let ratio: HashMap<Rack, f64> = kept.into_iter().zip(ratio).collect();
-        Self::from_leaves(v, pins, law.kept_size(), basis, threads, |l| ratio[l])
+        let ratio: HashMap<Rack, f64> = kept.iter().copied().zip(ratio).collect();
+        Self::from_leaves(v, pins, law.kept_size(), basis, threads, move |l| ratio[l])
     }
 
     /// The weights of `r(L)`, the relative likelihood of each kept leave
     /// against a uniform draw, on any scale.
-    fn from_leaves(v: &View, pins: &Pins, k: usize, basis: Basis, threads: usize, r: impl Fn(&Rack) -> f64 + Sync) -> Self {
+    fn from_leaves(v: &View, pins: &Pins, k: usize, basis: Basis, threads: usize, r: impl Fn(&Rack) -> f64 + Send + Sync + 'static) -> Self {
         let mut w = Self::physical_with(v, &pins.total());
         let free = minus(&v.unseen, &w.pinned).expect("pins are unseen");
         // The other kept tiles come from the rack without its kept and drawn
         // pins; a tile pinned as only known may be either.
         let either = k - count(&pins.kept);
         let rests = leaves(&free, w.size - count(&w.pinned));
-        let mut racks: Vec<(Rack, f64, f64)> = in_parallel(rests.len().div_ceil(CHUNK), threads, None, |i| {
-            rests[i * CHUNK..rests.len().min((i + 1) * CHUNK)].iter().map(|rest| {
-                let rack = plus(rest, &w.pinned);
-                let open = plus(rest, &pins.known);
-                let sum: f64 = subsets(&open, either).iter().map(|(l, n)| n * r(&plus(l, &pins.kept))).sum();
-                (rack, ways(&free, rest), sum)
-            }).collect::<Vec<_>>()
+        let chunks = rests.len().div_ceil(CHUNK);
+        let job = (rests, free, w.pinned, (either, pins.known, pins.kept), r);
+        let mut racks: Vec<(Rack, f64, f64)> = in_parallel(chunks, threads, None, job, |(rests, free, pinned, (either, known, kept), r), next, put| {
+            while let Some(i) = next() {
+                put(i, rests[i * CHUNK..rests.len().min((i + 1) * CHUNK)].iter().map(|rest| {
+                    let rack = plus(rest, pinned);
+                    let open = plus(rest, known);
+                    let sum: f64 = subsets(&open, *either).iter().map(|(l, n)| n * r(&plus(l, kept))).sum();
+                    (rack, ways(free, rest), sum)
+                }).collect::<Vec<_>>());
+            }
         }).concat();
         let mass: f64 = racks.iter().map(|(_, n, s)| n * s).sum();
         if !(mass > 0. && mass.is_finite()) {
@@ -190,7 +201,7 @@ impl RackWeights {
     /// Weights proportional to physical count times `r(rack)`, for tests of
     /// the solvers that take them.
     #[cfg(test)]
-    pub(crate) fn given(v: &View, r: impl Fn(&Rack) -> f64 + Sync) -> Self {
+    pub(crate) fn given(v: &View, r: impl Fn(&Rack) -> f64 + Send + Sync + 'static) -> Self {
         Self::from_leaves(v, &Pins::default(), v.opponent_rack_size, Basis::Belief, 1, r)
     }
 
@@ -305,17 +316,23 @@ const CHUNK: usize = 128;
 /// RackNet's ratios. None when no leave looked at could have played the move.
 #[allow(clippy::too_many_arguments)]
 fn static_ratios(
-    lex: &Kwg, klv: &Klv, last: &LastMove, mode: RackBelief, kept: &[Rack], prior: &[f64], learned: &[f64], until: Instant, threads: usize,
+    lex: &Kwg, klv: &Klv, last: &LastMove, mode: RackBelief, kept: &Arc<Vec<Rack>>, prior: &[f64], learned: &[f64], until: Instant, threads: usize,
 ) -> Option<Vec<f64>> {
     let mut policy = Settings::default().policy;
     if let RackBelief::BayesianSnis(t) | RackBelief::Bayesian(t) = mode {
         policy.temperature = t;
     }
-    let likelihood = snis::Likelihood::new(lex, klv, last, policy, false);
     let mut order: Vec<usize> = (0..kept.len()).collect();
     order.sort_by(|&i, &j| (learned[j] * prior[j]).total_cmp(&(learned[i] * prior[i])).then(i.cmp(&j)));
     order.truncate(snis::MOST_SCORED);
-    let scored = in_parallel(order.len(), threads, Some(until), |at| likelihood.log_psi(&kept[order[at]]).exp());
+    let order = Arc::new(order);
+    let job = (lex.clone(), klv.clone(), last.clone(), policy, kept.clone(), order.clone());
+    let scored = in_parallel(order.len(), threads, Some(until), job, |(lex, klv, last, policy, kept, order), next, put| {
+        let likelihood = snis::Likelihood::new(lex, klv, last, *policy, false);
+        while let Some(at) = next() {
+            put(at, likelihood.log_psi(&kept[order[at]]).exp());
+        }
+    });
     let all = scored.len() == kept.len();
     let mut psi = vec![None; kept.len()];
     order.iter().zip(scored).for_each(|(&i, s)| psi[i] = Some(s));
@@ -332,38 +349,65 @@ fn static_ratios(
     (mean > 0.).then(|| psi.iter().map(|s| s.map_or(1., |s| s / mean)).collect())
 }
 
-/// `f` of 0..n in order, on up to `threads` threads. The first few of them
-/// if `until` passed before the last one started.
-fn in_parallel<T: Send>(n: usize, threads: usize, until: Option<Instant>, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let (next, late) = (AtomicUsize::new(0), AtomicBool::new(false));
-    let run = || {
-        let mut out = Vec::new();
-        loop {
-            if late.load(Relaxed) || until.is_some_and(|u| Instant::now() >= u) {
-                late.store(true, Relaxed);
-                return out;
+/// What a thread does for [`in_parallel`]: it asks for places until there are
+/// no more, and hands in the result of each.
+type Work<J, T> = fn(&J, &mut dyn FnMut() -> Option<usize>, &mut dyn FnMut(usize, T));
+
+/// A job and its results, owned by all who work on it.
+struct Shared<J, T> {
+    job: J,
+    work: Work<J, T>,
+    until: Option<Instant>,
+    next: AtomicUsize,
+    late: AtomicBool,
+    done: Box<[OnceLock<T>]>,
+}
+
+impl<J, T> Shared<J, T> {
+    fn run(&self) {
+        let mut claim = || {
+            if self.late.load(Relaxed) || self.until.is_some_and(|u| Instant::now() >= u) {
+                self.late.store(true, Relaxed);
+                return None;
             }
-            let i = next.fetch_add(1, Relaxed);
-            if i >= n {
-                return out;
-            }
-            out.push((i, f(i)));
-        }
-    };
-    let mut parts = std::thread::scope(|scope| {
-        let others: Vec<_> = (1..threads.min(n)).map(|_| scope.spawn(run)).collect();
-        let mut out = run();
-        for h in others {
-            match h.join() {
-                Ok(part) => out.extend(part),
-                Err(panic) => std::panic::resume_unwind(panic),
-            }
-        }
-        out
+            Some(self.next.fetch_add(1, Relaxed)).filter(|&i| i < self.done.len())
+        };
+        (self.work)(&self.job, &mut claim, &mut |i, v| _ = self.done[i].set(v));
+    }
+}
+
+/// Helpers get no processor for two seconds.
+#[cfg(test)]
+static ASLEEP: AtomicBool = AtomicBool::new(false);
+
+/// The results of 0..n in order, by up to `threads` threads. The first few of
+/// them if `until` passed before the last one started. The caller is one of
+/// the threads and waits for none: on a full machine a helper may not run for
+/// seconds. What one has claimed and not handed in, the caller does again.
+fn in_parallel<J: Send + Sync + 'static, T: Clone + Send + Sync + 'static>(
+    n: usize, threads: usize, until: Option<Instant>, job: J, work: Work<J, T>,
+) -> Vec<T> {
+    let shared = Arc::new(Shared {
+        job, work, until, next: AtomicUsize::new(0), late: AtomicBool::new(false), done: (0..n).map(|_| OnceLock::new()).collect(),
     });
-    // One claimed is finished, and they are claimed in order.
-    parts.sort_unstable_by_key(|p| p.0);
-    parts.into_iter().map(|p| p.1).collect()
+    for _ in 1..threads.min(n) {
+        let shared = shared.clone();
+        // Without this one the others do.
+        _ = std::thread::Builder::new().spawn(move || {
+            #[cfg(test)]
+            if ASLEEP.load(Relaxed) {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            shared.run();
+        });
+    }
+    shared.run();
+    let claimed = &shared.done[..shared.next.load(Relaxed).min(n)];
+    let mut missing = (0..claimed.len()).filter(|&i| claimed[i].get().is_none()).peekable();
+    if missing.peek().is_some() {
+        work(&shared.job, &mut || missing.next(), &mut |i, v| _ = claimed[i].set(v));
+    }
+    claimed.iter().map(|v| v.get().expect("done by one or the other").clone()).collect()
 }
 
 #[cfg(test)]
@@ -398,6 +442,48 @@ mod tests {
 
     fn skew(l: &Rack) -> f64 {
         0.05 + 1.7 * f64::from(l[26]) + 0.4 * f64::from(l[0]) * f64::from(l[0]) + 0.3 * f64::from(l[18])
+    }
+
+    /// The caller has every result while its helpers do not run, and a late
+    /// one has the first few.
+    #[test]
+    fn a_caller_waits_for_no_helper() {
+        struct Awake;
+        impl Drop for Awake {
+            fn drop(&mut self) {
+                ASLEEP.store(false, Relaxed);
+            }
+        }
+        ASLEEP.store(true, Relaxed);
+        let _awake = Awake;
+        let squares = |until| in_parallel(1000, 4, until, 3usize, |add, next, put| {
+            while let Some(i) = next() {
+                put(i, i * i + add);
+            }
+        });
+        let begun = Instant::now();
+        assert!(squares(None).into_iter().eq((0..1000).map(|i| i * i + 3)));
+        assert!(squares(Some(begun)).is_empty());
+        assert!(begun.elapsed() < std::time::Duration::from_millis(1500), "{:?}", begun.elapsed());
+    }
+
+    /// Whatever a helper has claimed and kept is done again.
+    #[test]
+    fn what_a_helper_keeps_is_done_again() {
+        static KEPT: AtomicUsize = AtomicUsize::new(usize::MAX);
+        let all = in_parallel(64, 2, None, std::thread::current().id(), |caller, next, put| {
+            while let Some(i) = next() {
+                if std::thread::current().id() != *caller {
+                    KEPT.store(i, Relaxed);
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                } else if KEPT.load(Relaxed) == usize::MAX && i < 60 {
+                    // Until the helper has one.
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                put(i, i);
+            }
+        });
+        assert!(all.into_iter().eq(0..64));
     }
 
     #[test]

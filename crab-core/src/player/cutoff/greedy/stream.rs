@@ -196,7 +196,7 @@ pub(in crate::player::cutoff) fn run_top_two<T: Send>(
         let mut ledger = Ledger { arms, field, partial: Vec::with_capacity(arms.len()),
             counts: [0; 4], rounds: 0, evidence: Some(&mut evidence), pairs: None, world: Vec::new(), kept: None };
         if let Some(p) = pipe.as_deref_mut() {
-            p.stage(&mut ledger, n, rounds == 0, batch, false, workers, until, timing, &caches, &mut deal, &rollout)?;
+            p.stage(&mut ledger, n, rounds == 0, batch, false, workers, until, None, timing, &caches, &mut deal, &rollout)?;
         } else {
             let worlds: Vec<_> = (0..n).map(|_| deal()).collect();
             let branches = arms.len() * worlds.len();
@@ -327,6 +327,8 @@ impl<T: Send> InFlight<'_, T> {
             }
         };
         let caches = WorkerCaches::new(workers);
+        // The caller has its answer: a stop. Fixed work is replayed whole.
+        let over = crate::player::published::answered_flag().filter(|_| timed);
         let mut deadline = stage_end(active.iter().filter(|&&on| on).count());
         let mut next_look = 24;
         while rounds < limit && Instant::now() < until && !crate::player::published::answered() {
@@ -367,6 +369,7 @@ impl<T: Send> InFlight<'_, T> {
                 pack,
                 workers,
                 deadline,
+                over.as_deref(),
                 timing,
                 &caches,
                 &mut deal,
@@ -404,8 +407,11 @@ impl<T: Send> InFlight<'_, T> {
                 let old_stages = arms.len().next_power_of_two().ilog2();
                 let k = field.len();
                 let weighted = snis.as_deref().map(|s| (&s.book, s.weighted.as_slice()));
+                // On a clock the nearest rival stays, however far behind: the
+                // rest of the turn would be lost without one.
+                let rival = if timed { prior::best(arms.iter().copied().filter(|&i| i != leader), value) } else { None };
                 arms.retain(|&i| {
-                    active[i] = i == leader || !crate::player::race_separated(k, weighted, evidence, leader, i, look, 0.);
+                    active[i] = i == leader || Some(i) == rival || !crate::player::race_separated(k, weighted, evidence, leader, i, look, 0.);
                     active[i]
                 });
                 if arms.len() == 1 {
@@ -415,7 +421,7 @@ impl<T: Send> InFlight<'_, T> {
                     let (_, _, se) = evidence.gap(leader, i);
                     prior::at_stake(value(leader) - value(i), se * (rounds as f64 / worlds).sqrt())
                 }).sum();
-                if rounds >= prior::SETTLING_WORLDS && stake < prior::STAKE {
+                if !timed && rounds >= prior::SETTLING_WORLDS && stake < prior::STAKE {
                     break;
                 }
                 if arms.len().next_power_of_two().ilog2() < old_stages {
@@ -456,6 +462,7 @@ impl<T: Send> InFlight<'_, T> {
         pack: bool,
         workers: &rayon::ThreadPool,
         deadline: Instant,
+        over: Option<&std::sync::atomic::AtomicBool>,
         timing: &PipelineTiming,
         caches: &WorkerCaches,
         deal: &mut (impl FnMut() -> Deal + Send),
@@ -526,7 +533,9 @@ impl<T: Send> InFlight<'_, T> {
             let mut packets = Packets::new(pack, batch);
             let mut ordered = Ordered::default();
             let mut slot = 0;
-            while Instant::now() < deadline {
+            // The looks lie ever further apart: with two moves left the next
+            // one can be half a turn away.
+            while Instant::now() < deadline && !over.is_some_and(|o| o.load(Relaxed)) {
                 if pending.len() == slot_count
                     && !self.finish(
                         pending.pop_front().unwrap(),

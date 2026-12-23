@@ -378,7 +378,7 @@ fn there_is_always_work_and_it_finds_what_the_plain_way_misses() {
     let unseen_best = 0.56;
     let lines = known_moves.iter().enumerate().map(|(a, &win)| Line {
         action: action(a), score: 0, leave: [0; 27], equity: 0., worlds: 100, win, win_se: 0.03, gap_se: 0.02, spread: 0., spread_se: 5.,
-        endgames: 0, proved: 0, exact: false, depth: 0, pv: Vec::new(), plies: Vec::new(),
+        endgames: 0, proved: 0, exact: false, win_exact: false, spread_exact: false, no_better: false, depth: 0, pv: Vec::new(), plies: Vec::new(),
     }).collect();
     let opening = Report {
         phase: Phase::Midgame, level: 0, plies: 4, node_cap: 0, lines, work: 0, nodes: 0, elapsed: Duration::ZERO, done: false,

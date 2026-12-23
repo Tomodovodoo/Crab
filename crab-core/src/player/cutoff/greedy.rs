@@ -1091,10 +1091,11 @@ mod tests {
     }
 
     #[test]
-    fn timed_spatial_race_stops_on_a_separated_complete_world() {
-        let (rounds, active, _) = race_tied_leaders(2, 1);
-        assert_eq!(rounds, 24);
-        assert_eq!(active, [true, false]);
+    fn timed_spatial_race_drops_separated_moves_and_goes_on_with_the_last_two() {
+        // One clear leader: its nearest rival stays to the end of the turn.
+        let (rounds, active, _) = race_tied_leaders(3, 1);
+        assert_eq!(rounds, 48);
+        assert_eq!(active, [true, true, false]);
 
         // Merged case: two_tied_finalists_keep_the_turn_deadline_and_batch_the_second_look
         {
@@ -1110,8 +1111,48 @@ mod tests {
     }
 
     fn race_tied_leaders(k: usize, tied: usize) -> (u64, Vec<bool>, u64) {
+        let until = Instant::now() + std::time::Duration::from_secs(30);
+        let (rounds, field, active, pairs, batches) = timed_race(k, until, |world, i, deadline| {
+            if world > 24 {
+                assert_eq!(deadline, until);
+            }
+            // Interrupt the third look without depending on wall-clock timing.
+            (world <= 48).then_some(f32::from(u8::from(i >= tied)))
+        });
+        let on = tied.max(2);
+        assert_eq!(pairs.gap(0, on), (24, 1., 0.));
+        assert!(field[..on].iter().all(|c| c.samples == rounds));
+        assert!(field[on..].iter().all(|c| c.samples == 24));
+        (rounds, active, batches)
+    }
+
+    /// With two moves left the looks lie ever further apart. A caller that
+    /// has its answer, after a stop, is not kept until the next one.
+    #[test]
+    fn a_stopped_race_ends_between_two_looks() {
+        use crate::player::published::{self, Board};
+        let mut unseen = crate::referee::DISTRIBUTION;
+        unseen[0] -= 7;
+        let mut rack = [0; 27];
+        rack[0] = 7;
+        let view = View { board: [0; 225], rack, unseen, opponent_rack_size: 7, scores: [0; 2], scoreless: 0, last: None };
+        let board = std::sync::Arc::new(Board::for_root(&view));
+        let until = Instant::now() + std::time::Duration::from_secs(60);
+        let (rounds, ..) = published::with(&board, || timed_race(2, until, |world, _, _| {
+            if world == 1_600 {
+                board.freeze();
+            }
+            Some(0.5)
+        }));
+        // The looks before and after it are at 1,536 and 3,072 worlds.
+        assert!((1_536..2_400).contains(&rounds), "{rounds}");
+    }
+
+    /// A race on a clock where `rollout` tells the loss of a move in a world,
+    /// from 1 on: the worlds, the field, who is left, the pairs and the
+    /// batches.
+    fn timed_race(k: usize, until: Instant, rollout: impl Fn(u64, usize, Instant) -> Option<f32> + Sync) -> (u64, Vec<Candidate>, Vec<bool>, crate::player::Pairs, u64) {
         use crate::player::{Pairs, cutoff::Branch};
-        use std::time::Duration;
         let mut scorer = Delayed::default();
         let mut busy = [false; 2];
         let mut pipe = InFlight {
@@ -1143,7 +1184,6 @@ mod tests {
             .num_threads(1)
             .build()
             .unwrap();
-        let until = Instant::now() + Duration::from_secs(30);
         let timing = PipelineTiming::default();
         let mut world = 0;
         let rounds = pipe
@@ -1164,26 +1204,11 @@ mod tests {
                     world += 1;
                     ([0; 27], crate::player::DrawBag::new(&[]), world, true)
                 },
-                |deal, i, deadline, _| {
-                    if deal.2 > 24 {
-                        assert_eq!(deadline, until);
-                    }
-                    // Interrupt the third look without depending on wall-clock timing.
-                    let p = f32::from(u8::from(i >= tied));
-                    (deal.2 <= 48).then_some(Branch::Cutoff(p, 1. - f64::from(p)))
-                },
+                |deal, i, deadline, _| rollout(deal.2, i, deadline).map(|p| Branch::Cutoff(p, 1. - f64::from(p))),
             )
             .unwrap();
-        assert_eq!(pairs.gap(0, tied), (24, 1., 0.));
-        assert!(field[..tied].iter().all(|c| c.samples == rounds));
-        assert!(field[tied..].iter().all(|c| c.samples == 24));
-        (
-            rounds,
-            active,
-            timing
-                .submitted_batches
-                .load(std::sync::atomic::Ordering::Relaxed),
-        )
+        let batches = timing.submitted_batches.load(std::sync::atomic::Ordering::Relaxed);
+        (rounds, field, active, pairs, batches)
     }
 
     #[test]

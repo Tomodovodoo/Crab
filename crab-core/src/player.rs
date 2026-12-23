@@ -15,6 +15,7 @@ pub mod depletion;
 pub mod depletion_tree;
 pub mod finite;
 pub mod endgame;
+pub mod even;
 #[cfg(feature = "joint-leaf")]
 pub mod finalists;
 pub mod last_draw;
@@ -426,9 +427,13 @@ impl State<'_> {
     /// mover's best static move and, if known, the root seat's chance by
     /// static play to the end.
     fn first_empty(&self, klv: &Klv, played: Option<f64>) -> f64 {
+        self.first_empty_by(best(self.kwg, klv, self), played)
+    }
+
+    /// `first_empty` with that move known. The board is not read.
+    fn first_empty_by(&self, (action, score): (Action, i32), played: Option<f64>) -> f64 {
         let (me, them) = (self.turn, 1 - self.turn);
         let seen = |p: f64| if me == 0 { p } else { 1. - p };
-        let (action, score) = best(self.kwg, klv, self);
         let used = action.consumed();
         let left = std::array::from_fn(|t| self.racks[me][t] - used[t]);
         let lead = self.scores[me] - self.scores[them] + score;
@@ -1771,6 +1776,9 @@ mod rollout_tests {
                             }
                         };
                         same(words::top_k(&state.prepared, map, &rack, bag, &term, k), &want);
+                        let all = words::top_k(&state.prepared, map, &rack, bag, &term, usize::MAX);
+                        assert_eq!(all.len(), want.len());
+                        assert!(all.iter().zip(&want).all(|(g, w)| bits(g) == (w.0, w.1, w.2.to_bits())), "seed {seed} bag {bag}");
                         // Any pool of the right size gives a view of this bag.
                         unseen[0] = bag as u8 + 7;
                         let view = View {

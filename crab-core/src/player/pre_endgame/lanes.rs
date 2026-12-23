@@ -245,6 +245,10 @@ pub(super) struct Lanes {
     memory: Memory,
     /// The root's.
     board: [u8; 225],
+    /// A lane is listed when it was asked for two to this many times: for
+    /// racks without a blank, and for those with one, where a list is about
+    /// ten times as long.
+    pub first: [u32; 2],
 }
 
 /// What a turn's lanes live in, kept for the next turn.
@@ -254,16 +258,23 @@ struct Memory {
     slots: Box<[(AtomicU64, AtomicUsize)]>,
     /// Chunks in use and free ones.
     chunks: std::sync::Mutex<[Vec<Chunk>; 2]>,
-    /// What to add to `Lanes::FIRST`: more the less memory is left, and the
+    /// What to add to `Lanes::first`: more the less memory is left, and the
     /// most without any.
     later: AtomicU32,
 }
 
-/// Memory that is handed on from turn to turn and never returned: its start
-/// and its length in words.
+/// Memory that is handed on from turn to turn: its start and its length in
+/// words.
 struct Chunk(std::ptr::NonNull<u64>, usize);
 // SAFETY: a plain allocation; `Lanes` decides who uses it.
 unsafe impl Send for Chunk {}
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        // SAFETY: a boxed slice of this length from `Lanes::chunk`. It goes
+        // with its `Memory`, after the lanes that lie in it.
+        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.0.as_ptr(), self.1)) });
+    }
+}
 static IDLE: std::sync::Mutex<Vec<Memory>> = std::sync::Mutex::new(Vec::new());
 
 impl Drop for Lanes {
@@ -271,7 +282,10 @@ impl Drop for Lanes {
         let mut memory = std::mem::take(&mut self.memory);
         let [used, free] = memory.chunks.get_mut().unwrap_or_else(|p| p.into_inner());
         free.append(used);
-        IDLE.lock().unwrap_or_else(|p| p.into_inner()).push(memory);
+        // One long list needs more than a chunk, seldom twice. Of the others a
+        // turn makes no more than it can use.
+        free.retain(|c| c.1 == Self::CHUNK);
+        super::state::keep(&IDLE, memory);
     }
 }
 
@@ -287,10 +301,11 @@ impl Lanes {
     const CHUNK: usize = 1 << 15;
     /// The most chunks of a turn: 96 MB.
     const CHUNKS: usize = 384;
-    /// A lane is listed when it was asked for two to this many times: for
-    /// racks without a blank, and for those with one, where a list is about
-    /// ten times as long.
-    const FIRST: [u32; 2] = [1, 4];
+    /// `first`, but for whole games from bag 5 up: earlier lists cost the
+    /// race and the pre-endgame more than they save.
+    const FIRST: [u32; 2] = [5, 6];
+    /// `first` for those.
+    pub const SOON: [u32; 2] = [1, 4];
 
     pub fn new(view: &View) -> Self {
         let mut memory = IDLE.lock().unwrap_or_else(|p| p.into_inner()).pop().unwrap_or_default();
@@ -306,6 +321,7 @@ impl Lanes {
             numbers: Numbers::new(view),
             memory,
             board: view.board,
+            first: Self::FIRST,
         }
     }
 
@@ -329,7 +345,7 @@ impl Lanes {
             Some(i) => chunks[1].swap_remove(i),
             None => {
                 let new = Box::leak(vec![0u64; room.max(Self::CHUNK)].into_boxed_slice());
-                Chunk(std::ptr::NonNull::from(&mut new[0]), new.len())
+                Chunk(std::ptr::NonNull::from(&mut *new).cast(), new.len())
             }
         };
         let whole = (chunk.0, chunk.1);
@@ -394,7 +410,7 @@ impl Lanes {
                 continue;
             }
             let count = state + 1;
-            if !count.is_power_of_two() || count.trailing_zeros() < Self::FIRST[usize::from(wild)] + self.memory.later.load(Relaxed) {
+            if !count.is_power_of_two() || count.trailing_zeros() < self.first[usize::from(wild)] + self.memory.later.load(Relaxed) {
                 return None;
             }
             let made = build()?;

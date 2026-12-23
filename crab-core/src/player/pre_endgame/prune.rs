@@ -4,8 +4,8 @@
 //! is certain of. So the two sides need different work. The move to play
 //! must be shown to hold its own on every rack ([`Search::contend`]). A rival
 //! only needs enough losses, and those are taken where they are likeliest
-//! and cheapest ([`Search::cut`]): one good reply of the opponent settles a
-//! rack.
+//! and cheapest ([`Search::cut`], and [`Search::cheapest`] for moves that
+//! leave tiles in the bag): one good reply of the opponent settles a rack.
 //!
 //! Where a move leaves tiles in the bag, the opponent picks one reply for all
 //! the splits they think possible, and only some of those splits agree with
@@ -19,7 +19,7 @@
 //! whole round, so fixed work does not depend on the number of threads.
 use super::*;
 pub(super) use crate::player::endgame::OutWitness;
-use std::cmp::Reverse;
+use std::{cmp::Reverse, collections::HashMap};
 
 /// The solves that one narrowing may take at each level, to show that the
 /// chooser gets much. One reply can do that; the opposite needs them all, and
@@ -33,6 +33,114 @@ pub(super) enum Want {
     Low,
     /// That they get much there.
     High,
+}
+
+/// What narrowing found out about one rack.
+#[derive(Clone, Copy)]
+pub(super) struct Found {
+    pub bounds: [i64; 2],
+    spent: i64,
+    /// The opponent's reply that did best, by its place in the static order.
+    first: Option<u16>,
+    /// What we get if that reply is the best one.
+    likely: Option<i64>,
+}
+
+/// What tries to show a loss found and cost, by the tiles the move leaves, how
+/// near to lost the rack was priced and the level, and what they said about
+/// single racks. Read between rounds only, so the order they came in is
+/// nothing.
+#[derive(Default)]
+pub(super) struct Tries {
+    sums: [[[[Tried; LEVELS.len()]; 2]; 4]; 4],
+    /// By move, then by rack.
+    hints: HashMap<usize, HashMap<usize, Hint>>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Tried {
+    n: i64,
+    /// How much of what they were after the tries got, in all, in
+    /// thousandths: the sum may not hang on the order they came in.
+    got: i64,
+    solves: i64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Hint {
+    first: Option<u16>,
+    likely: Option<i64>,
+}
+
+/// The part of a cell's best case that a try takes off, and its thousands of
+/// nodes and its solves as `narrow` counts them, by tiles left (1, more), the
+/// estimate (0, up to 0.1, above, above but by level 0 or 1 only: a guess),
+/// whether an earlier try took some already, and level from 3 on. From 1,000
+/// tries on racks and moves drawn at random on one board at bag 3. Levels 6
+/// and 7 are guesses.
+const TRIED: [[[[(f64, f64, f64); 5]; 2]; 4]; 2] = {
+    const L6: (f64, f64, f64) = (0.2, 8000., 60000.);
+    const L7: (f64, f64, f64) = (0.8, 60000., 500000.);
+    [
+        [
+            [[(0.81, 1., 10.), (0.46, 124., 666.), (0.2, 350., 3000.), L6, L7], [(0.81, 1., 10.), (0.65, 103., 392.), (0.16, 388., 3413.), L6, L7]],
+            [[(0.53, 8., 26.), (0.33, 319., 626.), (0.4, 450., 1200.), L6, L7], [(0.53, 8., 26.), (0.55, 108., 213.), (0.45, 491., 1229.), L6, L7]],
+            [[(0.23, 3., 14.), (0.23, 107., 407.), (0.15, 515., 2938.), L6, L7], [(0.23, 3., 14.), (0.3, 46., 290.), (0.08, 192., 1368.), L6, L7]],
+            [[(0.4, 5., 20.), (0.28, 200., 500.), (0.25, 480., 2000.), L6, L7], [(0.4, 5., 20.), (0.4, 75., 250.), (0.25, 340., 1300.), L6, L7]],
+        ],
+        [
+            [[(0.34, 11., 33.), (0.16, 150., 1032.), (0.05, 481., 5367.), L6, L7], [(0.34, 11., 33.), (0.57, 42., 390.), (0.22, 535., 5632.), L6, L7]],
+            [[(0.08, 14., 43.), (0.2, 152., 959.), (0.18, 621., 4546.), L6, L7], [(0.08, 14., 43.), (0.44, 36., 558.), (0.31, 607., 4998.), L6, L7]],
+            [[(0.02, 6., 16.), (0.01, 160., 1014.), (0.02, 355., 3528.), L6, L7], [(0.02, 6., 16.), (0.02, 237., 1069.), (0.01, 1150., 8226.), L6, L7]],
+            [[(0.06, 10., 30.), (0.1, 155., 1000.), (0.1, 490., 4000.), L6, L7], [(0.06, 10., 30.), (0.3, 80., 700.), (0.2, 700., 5000.), L6, L7]],
+        ],
+    ]
+};
+
+impl Tries {
+    /// What tries said about each rack of a move.
+    fn hints(&self, arm: usize) -> impl Fn(usize) -> Hint {
+        let of = self.hints.get(&arm);
+        move |c| of.and_then(|h| h.get(&c)).copied().unwrap_or_default()
+    }
+
+    /// The class of a cell: how near to lost it looks, and whether a try took
+    /// a part of it.
+    fn class(hint: Hint, cell: &Cell, full: i64) -> (usize, usize) {
+        let est = hint.likely.map_or(cell.value.est, |l| l * PART);
+        let near = match est as f64 / (full * PART) as f64 {
+            e if e < 0.0005 => 0,
+            e if e <= 0.1 => 1,
+            _ if cell.level > 1 || hint.likely.is_some() => 2,
+            _ => 3,
+        };
+        (near, usize::from(cell.value.hi < full))
+    }
+
+    /// Of one cell, as it was before the try.
+    pub(super) fn add(&mut self, (arm, c): (usize, usize), left: usize, level: usize, cell: &Cell, found: &Found, full: i64) {
+        let hint = self.hints.entry(arm).or_default().entry(c).or_default();
+        // Those priced as wins were tried for the opposite.
+        if 2 * cell.value.est <= full * PART {
+            let (near, part) = Self::class(*hint, cell, full);
+            let t = &mut self.sums[left.min(3)][near][part][level];
+            let hi = cell.value.hi.max(1);
+            (t.n, t.got, t.solves) = (t.n + 1, t.got + 1000 * (hi - found.bounds[1].min(hi)) / hi, t.solves + found.spent);
+        }
+        *hint = Hint { first: found.first.or(hint.first), likely: found.likely.or(hint.likely) };
+    }
+
+    /// The nodes a try at a level from 3 on is expected to take, and the half
+    /// points it is expected to take off the cell's best case.
+    fn price(&self, hint: Hint, left: usize, level: usize, cell: &Cell, full: i64) -> (f64, f64) {
+        /// Tries the table above counts for.
+        const FIRM: f64 = 6.;
+        let (near, part) = Self::class(hint, cell, full);
+        let (share, nodes, solves) = TRIED[usize::from(left > 1)][near][part][level - 3];
+        let t = self.sums[left.min(3)][near][part][level];
+        let n = FIRM + t.n as f64;
+        (1e3 * nodes * (FIRM + t.solves as f64 / solves) / n, (FIRM * share + t.got as f64 / 1e3) / n * cell.value.hi as f64)
+    }
 }
 
 /// The splits that agree with the hidden tiles, which the chooser of a reply
@@ -51,14 +159,20 @@ enum Real<'x> {
 pub(super) struct Known {
     bounds: [i64; 2],
     spent: i64,
+    /// The chooser's best reply so far, by its place in the static order.
+    best: Option<u16>,
+    /// What it gets in the real splits, where that is certain. Not stored.
+    real: Option<i64>,
 }
 
 impl Known {
     fn pack(self) -> u128 {
-        1 << 127 | self.bounds[0] as u128 | (self.bounds[1] as u128) << 4 | (self.spent as u128) << 32
+        let best = self.best.unwrap_or(u16::MAX);
+        1 << 127 | self.bounds[0] as u128 | (self.bounds[1] as u128) << 4 | u128::from(best) << 8 | (self.spent as u128) << 32
     }
     fn unpack(v: u128) -> Self {
-        Self { bounds: [(v & 15) as i64, (v >> 4 & 15) as i64], spent: (v >> 32) as u64 as i64 }
+        let best = Some((v >> 8) as u16).filter(|&b| b != u16::MAX);
+        Self { bounds: [(v & 15) as i64, (v >> 4 & 15) as i64], spent: (v >> 32) as u64 as i64, best, real: None }
     }
 }
 
@@ -102,9 +216,27 @@ impl<'a> Worker<'a> {
             return Some([v.lo, v.hi]);
         }
         if s.left == 0 {
-            *fuel -= 1;
-            let v = self.ended(s, LEVELS[level].cap, WIDE)?;
-            return Some([v.lo, v.hi]);
+            let cap = LEVELS[level].cap;
+            let v = self.bounded(s, cap)?;
+            // One that runs out of nodes takes as many as hundreds of others.
+            *fuel -= if v[0] < v[1] { 1 + (cap / 1_000) as i64 } else { 1 };
+            return Some(v);
+        }
+        let [lo, hi] = self.asked(s, level, fuel)?.bounds;
+        Some(if s.me() == 0 { [lo, hi] } else { [2 - hi, 2 - lo] })
+    }
+
+    /// The same with tiles in the bag, for the mover. What is stored hangs on
+    /// the position and the level alone.
+    fn asked(&mut self, s: &Stand, level: usize, fuel: &mut i64) -> Option<Known> {
+        let mut before = None;
+        if level > 3 {
+            // Most of these are settled for much less.
+            let known = self.asked(s, level - 1, fuel)?;
+            if known.bounds[0] == known.bounds[1] {
+                return Some(known);
+            }
+            before = known.best;
         }
         let me = s.me();
         let mut draw = [0; MOST];
@@ -115,8 +247,8 @@ impl<'a> Worker<'a> {
         let draw = &draw[..left];
         let code = draw.iter().fold(1, |c, &t| c * 32 + i32::from(t));
         let key = name(self.ground.name(), [s.racks[me], s.racks[1 - me]], [s.margin(), s.scoreless.into(), code, level as i32]);
-        let known = match self.shared.tables().known.get(key) {
-            Some(known) => Known::unpack(known),
+        let known = match self.shared.tables().known.get(key).map(Known::unpack) {
+            Some(known) => known,
             None => {
                 let guess = self.value(*s, 0, 0)?;
                 let ahead = if me == 0 { guess.spread > 0 } else { guess.spread < 0 };
@@ -124,14 +256,19 @@ impl<'a> Worker<'a> {
                 let seat = Seat { rack: s.racks[me], scores: [s.scores[me], s.scores[1 - me]], scoreless: s.scoreless };
                 let want = if ahead { Want::High } else { Want::Low };
                 let guess = if want == Want::High { Some(self.reply(s, 1)?.row.0) } else { None };
-                let known = self.narrow(&seat, pool, left, Real::Draw(draw), want, level, guess, FUEL[level] / 8)?;
+                // To show that they get nothing takes one solve a reply.
+                let budget = FUEL[level] / if want == Want::Low { 2 } else { 8 };
+                // It pays for all it asks, whoever asked before.
+                let outer = std::mem::take(&mut self.paid);
+                let known = self.narrow(&seat, pool, left, Real::Draw(draw), want, level, (guess, before), budget)?;
+                self.paid = outer;
                 self.shared.tables().known.put(key, known.pack(), |_| 0);
                 known
             }
         };
-        *fuel -= known.spent;
-        let [lo, hi] = known.bounds;
-        Some(if me == 0 { [lo, hi] } else { [2 - hi, 2 - lo] })
+        // Asked again by the same narrowing it costs nothing.
+        *fuel -= if self.paid.insert(key) { known.spent } else { 1 };
+        Some(known)
     }
 
     /// Adds split `i` to a row whose move is on the board.
@@ -139,22 +276,29 @@ impl<'a> Worker<'a> {
         if let Some(got) = row.got[i] {
             return Some(got);
         }
+        self.look_at(ask, row, i, ask.level, fuel)
+    }
+
+    /// The same at a level of its own, which may add to what a lower one found.
+    fn look_at(&mut self, ask: &Ask<'_>, row: &mut Row, i: usize, level: usize, fuel: &mut i64) -> Option<[i64; 2]> {
+        let old = row.got[i].unwrap_or([0, ask.turn]);
         let played = ask.field[row.rank];
         let (held, ways) = ask.splits[i];
         let theirs = Tiles::of(&minus(&ask.pool, &held));
         let mut v = [0, 0];
         for (order, n) in orders(&held, takes(played.0)).iter() {
             let s = ask.seat.after(played, theirs, &order[..ask.left]);
-            let [lo, hi] = self.certain(&s, ask.level, fuel)?;
+            let [lo, hi] = self.certain(&s, level, fuel)?;
             v[0] += n * lo;
             v[1] += n * hi;
         }
+        v = [v[0].max(old[0]), v[1].min(old[1])];
         row.got[i] = Some(v);
-        row.all[0] += ways * v[0];
-        row.all[1] -= ways * (ask.turn - v[1]);
+        row.all[0] += ways * (v[0] - old[0]);
+        row.all[1] -= ways * (old[1] - v[1]);
         if ask.draw.is_none() {
-            row.real[0] += ask.real[i] * v[0];
-            row.real[1] -= ask.real[i] * (ask.turn - v[1]);
+            row.real[0] += ask.real[i] * (v[0] - old[0]);
+            row.real[1] -= ask.real[i] * (old[1] - v[1]);
         }
         Some(v)
     }
@@ -196,10 +340,12 @@ impl<'a> Worker<'a> {
     /// Bounds on what the player in `seat` gets in the real splits with the
     /// reply the definition names, in half points summed over them, and the
     /// solves spent. None when time ran out, which leaves the board in play.
+    /// `guess` is the reply that seems best and the place of the one that did
+    /// best at a lower level.
     #[allow(clippy::too_many_arguments)]
     fn narrow(
-        &mut self, seat: &Seat, pool: Rack, left: usize, real: Real<'_>, want: Want, level: usize, guess: Option<Action>,
-        budget: i64,
+        &mut self, seat: &Seat, pool: Rack, left: usize, real: Real<'_>, want: Want, level: usize,
+        (guess, before): (Option<Action>, Option<u16>), budget: i64,
     ) -> Option<Known> {
         let mut fuel = budget;
         let field: Vec<(Action, i32)> =
@@ -216,7 +362,9 @@ impl<'a> Worker<'a> {
         };
         let share = if draw.is_some() { 2 } else { turn * ways.iter().sum::<i64>() };
         let ask = Ask { seat, pool, left, field, splits, real: ways, draw, turn, level };
-        let answer = |bounds: [i64; 2], fuel: i64| Some(Known { bounds, spent: budget - fuel });
+        let answer = |bounds: [i64; 2], fuel: i64, best: Option<usize>| {
+            Some(Known { bounds, spent: budget - fuel, best: best.map(|r| r as u16).or(before), real: None })
+        };
         let fresh = |rank| Row { rank, got: vec![None; ask.splits.len()], all: [0, whole], real: [0, share] };
         // How often each split was not won, to try the hardest first.
         let mut hard = vec![0i64; ask.splits.len()];
@@ -226,17 +374,28 @@ impl<'a> Worker<'a> {
         // The guess first, then the static order. Passing hands the same
         // question to the other player, so it comes last.
         let mut order: Vec<usize> = (0..ask.field.len()).collect();
-        order.sort_by_key(|&r| (Some(ask.field[r].0) != guess, ask.field[r].0 == Action::Pass, r));
+        // One that leaves a tile asks a question of its own in every split,
+        // hundreds of solves each: those wait until the rest is settled and
+        // the bar for them is as high as it gets.
+        let late = |r: usize| want == Want::High && draw.is_none() && takes(ask.field[r].0) < left;
+        let front = |r: usize| before.map_or(Some(ask.field[r].0) == guess, |b| usize::from(b) == r);
+        order.sort_by_key(|&r| (late(r), !front(r), ask.field[r].0 == Action::Pass, r));
         // Replies never looked at, and ones that get nothing here.
         let (mut unseen, mut tame) = (false, false);
         let mut rows: Vec<Row> = Vec::new();
         if want == Want::Low {
             let each = if draw.is_some() { 1 } else { ask.real.iter().filter(|&&w| w > 0).count() };
             if (each * order.len()) as i64 > fuel {
-                return answer([0, share], fuel);
+                return answer([0, share], fuel, None);
             }
             for &rank in &order {
-                if fuel <= 0 || rows.len() >= 6 && level < 6 {
+                // What is known already is found without a look at the clock.
+                if self.over() {
+                    return None;
+                }
+                // Those that stand are looked at in every split.
+                let most = if draw.is_some() { 2 } else { 6 };
+                if fuel <= 0 || rows.len() >= most && level < 6 {
                     unseen = true;
                     break;
                 }
@@ -258,19 +417,29 @@ impl<'a> Worker<'a> {
                 }
             }
             if rows.is_empty() && !unseen {
-                return answer([0, 0], fuel);
+                return answer([0, 0], fuel, None);
             }
             if unseen {
                 // Nothing to gain below without every reply.
-                return answer([0, share], fuel);
+                return answer([0, share], fuel, None);
             }
         }
         // The best certain sum over all splits, and its reply.
         let mut floor: Option<(i64, usize)> = None;
         let beaten = |all: i64, rank: usize, floor: Option<(i64, usize)>| floor.is_some_and(|(f, best)| all < f || all == f && rank > best);
         let high = want == Want::High;
+        // To rule out the others the first replies have to be looked at in full.
+        let whole_look = draw.is_none();
+        let reals = ask.real.iter().filter(|&&w| w > 0).count() as i64;
         let most = if high { order.len() } else { rows.len() };
+        // How each split goes after a late reply, played out.
+        let mut own: HashMap<usize, Vec<i64>> = HashMap::new();
+        // What a reply has to get in the real splits to do no harm.
+        let mut goal = share;
         for n in 0..most {
+            if self.over() {
+                return None;
+            }
             if fuel <= 0 {
                 unseen |= high;
                 break;
@@ -283,10 +452,50 @@ impl<'a> Worker<'a> {
                     // Ruling out the rest takes some lost splits of each.
                     let (sure, _) = floor.expect("three replies looked at");
                     let common = ask.splits.iter().map(|s| s.1).max().unwrap_or(1) * turn;
-                    if level < 5 || ((whole - sure) / common + 1).saturating_mul(order.len() as i64) > fuel {
+                    if whole_look {
+                        // One that wins every real split does no harm, however
+                        // it does elsewhere: most need no more than those.
+                        if level < 6 {
+                            // What one of them may lose there the rest may too.
+                            goal = rows.iter().filter(|r| !beaten(r.all[1], r.rank, floor)).map(|r| r.real[0]).min().unwrap_or(share);
+                        }
+                        if level < 4 || goal == 0 || (reals + 1).saturating_mul(order.len() as i64) > fuel {
+                            unseen = true;
+                            break;
+                        }
+                    } else if level < 5 || ((whole - sure) / common + 1).saturating_mul(order.len() as i64) > fuel {
                         unseen = true;
                         break;
                     }
+                }
+                // A late reply is worth a play-out of its own in every split.
+                let few = left == 2 && n == 3;
+                let look: Vec<usize> = match few {
+                    true => order[n..].iter().copied().filter(|&r| late(r)).collect(),
+                    false => order[n..=n].iter().copied().filter(|&r| late(r) && !own.contains_key(&r)).collect(),
+                };
+                for &rank in &look {
+                    if self.over() {
+                        return None;
+                    }
+                    let played = ask.field[rank];
+                    self.ground.push(played.0);
+                    let mut spreads = Vec::with_capacity(ask.splits.len());
+                    for (held, _) in &ask.splits {
+                        spreads.push(self.split(seat, played, &ask.pool, held, 0, 0)?.spread);
+                    }
+                    self.ground.pop();
+                    own.insert(rank, spreads);
+                }
+                if few {
+                    // The likeliest to stand come before all the rest: if one
+                    // does, the others need no look.
+                    const AHEAD: usize = 2;
+                    let won = |r: usize| own[&r].iter().zip(&ask.splits).filter(|o| *o.0 > 0).map(|o| o.1.1).sum::<i64>();
+                    order[n..].sort_by_key(|&r| (late(r), if late(r) { Reverse(won(r)) } else { Reverse(0) }));
+                    let at = order.len() - look.len();
+                    let ahead = look.len().min(AHEAD);
+                    order[n..at + ahead].rotate_right(ahead);
                 }
                 rows.push(fresh(order[n]));
             }
@@ -299,24 +508,68 @@ impl<'a> Worker<'a> {
                 }
                 // Too many splits look lost to say anything by itself.
                 let short: i64 = weak.iter().zip(&ask.splits).filter(|w| *w.0 < -15 * turn / 2).map(|w| w.1.1 * turn).sum();
-                if level < 5 && ask.lost(short) >= share {
+                if level < if whole_look { 4 } else { 5 } && ask.lost(short) >= share {
                     self.ground.pop();
-                    return answer([0, share], fuel);
+                    return answer([0, share], fuel, None);
                 }
             }
             if high && n > 0 && draw.is_some() {
                 self.look_draw(&ask, row, &mut fuel)?;
             }
-            let harmless = |row: &Row| high && n > 0 && row.real[0] == share;
-            trial.sort_by_key(|&i| (Reverse(hard[i]), weak[i], i));
+            let least = goal;
+            let harmless = |row: &Row| high && n > 0 && row.real[0] >= least;
+            let mut settled = false;
+            let first = n > 2 && whole_look;
+            trial.sort_by_key(|&i| (first && ask.real[i] == 0, Reverse(hard[i]), weak[i], i));
+            if let Some(own) = own.get(&row.rank) && let Some((sure, _)) = floor {
+                // If enough splits look lost to it, those rule it out; if not,
+                // it has to win all that can be real.
+                let looks = |spread: i64| own.iter().zip(&ask.splits).filter(|o| 2 * *o.0 < spread * turn).map(|o| o.1.1 * turn).sum::<i64>();
+                let beat = looks(-5) > whole - sure;
+                // Losses are looked for where they are likely only.
+                const LIKELY: i64 = 10;
+                trial.sort_by_key(|&i| (own[i], i));
+                let lossy: Vec<usize> = trial.iter().copied().filter(|&i| 2 * own[i] < LIKELY * turn).collect();
+                let real: Vec<usize> = trial.iter().copied().filter(|&i| ask.real[i] > 0).collect();
+                let open = |row: &Row, i: usize| row.got[i].map_or(turn, |v| v[1] - v[0]);
+                let hope = |row: &Row| row.all[1] - lossy.iter().map(|&i| ask.splits[i].1 * open(row, i)).sum::<i64>() <= sure;
+                // What level 4 settles takes a few thousand nodes, what
+                // it does not a million at level 5, mostly for nothing.
+                let top = if level == 5 && left > 1 { 4 } else { level };
+                'plans: for beat in [beat, !beat] {
+                    for at in 3..=top {
+                        for &i in if beat { &lossy } else { &real } {
+                            if beaten(row.all[1], row.rank, floor) || harmless(&*row) || fuel <= 0 {
+                                break 'plans;
+                            }
+                            let vain = if beat { !hope(&*row) } else { row.real[1] < least };
+                            if vain {
+                                continue 'plans;
+                            }
+                            if open(&*row, i) > 0 {
+                                self.look_at(&ask, row, i, at, &mut fuel)?;
+                            }
+                        }
+                    }
+                }
+                if level < 6 && !beaten(row.all[1], row.rank, floor) && !harmless(&*row) {
+                    // It may be the best one, and hurts us less than all.
+                    for &i in &real {
+                        if fuel > 0 && open(&*row, i) > 0 {
+                            self.look_at(&ask, row, i, top, &mut fuel)?;
+                        }
+                    }
+                    settled = true;
+                }
+            }
             for &i in &trial {
-                if beaten(row.all[1], row.rank, floor) || harmless(&*row) || fuel <= 0 {
+                if settled || beaten(row.all[1], row.rank, floor) || harmless(&*row) || fuel <= 0 {
                     break;
                 }
-                if row.got[i].is_none() {
-                    hard[i] += turn - self.look(&ask, row, i, &mut fuel)?[0];
+                if row.got[i].is_none_or(|v| own.contains_key(&row.rank) && v[0] < v[1]) {
+                    hard[i] += turn - self.look_at(&ask, row, i, level, &mut fuel)?[0];
                     // Too few wins to say anything by itself.
-                    if high && level < 6 && ask.lost(whole - row.all[1]) >= share {
+                    if high && level < if whole_look { 4 } else { 6 } && ask.lost(whole - row.all[1]) >= share {
                         break;
                     }
                 }
@@ -325,12 +578,20 @@ impl<'a> Worker<'a> {
                 self.look_draw(&ask, row, &mut fuel)?;
             }
             self.ground.pop();
-            if row.all[0] == whole {
-                return answer([share, share], fuel);
-            }
-            row.got = Vec::new();
             if floor.is_none_or(|(f, best)| (row.all[0], Reverse(row.rank)) > (f, Reverse(best))) {
                 floor = Some((row.all[0], row.rank));
+            }
+            if row.all[0] == whole {
+                return answer([share, share], fuel, Some(row.rank));
+            }
+            row.got = Vec::new();
+            if high && whole_look && n > 2 && level < 6 && !beaten(row.all[1], row.rank, floor) && row.real[0] < goal {
+                // It may be the best one, so more than this cannot be shown.
+                goal = row.real[0];
+                if goal == 0 {
+                    unseen = true;
+                    break;
+                }
             }
         }
         let mut bounds = if unseen { [0, share] } else { [if tame { 0 } else { share }, 0] };
@@ -341,12 +602,15 @@ impl<'a> Worker<'a> {
             bounds[0] = bounds[0].max(share - ask.lost(whole - sure));
         }
         debug_assert!(bounds[0] <= bounds[1], "no reply left");
-        answer(bounds, fuel)
+        let best = floor.map(|f| f.1).filter(|_| high);
+        let real = rows.iter().find(|r| Some(r.rank) == best).map(|r| r.real).filter(|r| r[0] == r[1]).map(|r| r[0]);
+        answer(bounds, fuel, best).map(|known| Known { real, ..known })
     }
 
     /// Bounds in half points on a root move that leaves tiles in the bag,
-    /// against one rack. The move is on the board.
-    fn narrow_cell(&mut self, root: &Root, row: (Action, i32), world: &World, want: Want, level: usize) -> Option<[i64; 2]> {
+    /// against one rack. The move is on the board. `first` is the reply that
+    /// did best at a lower level.
+    fn narrow_cell(&mut self, root: &Root, row: (Action, i32), world: &World, want: Want, level: usize, first: Option<u16>) -> Option<Found> {
         let (bag, takes) = (root.bag, takes(row.0));
         let full = 2 * factorial(bag);
         let s = root.seat.after(row, Tiles::of(&world.theirs), &tiles_of(&world.bag));
@@ -355,17 +619,24 @@ impl<'a> Worker<'a> {
         let seat = Seat { rack: s.racks[1], scores: [s.scores[1], s.scores[0]], scoreless: s.scoreless };
         // Our own draw comes in any order.
         let scale = factorial(takes);
-        let mut bounds = [0, full];
+        self.paid.clear();
+        let mut found = Found { bounds: [0, full], spent: 0, first, likely: None };
         for want in [want, if want == Want::Low { Want::High } else { Want::Low }] {
             let budget = if want == Want::Low { FUEL[level].saturating_mul(4) } else { FUEL[level] };
             let guess = if want == Want::High { Some(self.reply(&s, 1)?.row.0) } else { None };
-            let known = self.narrow(&seat, pool, bag - takes, Real::Bag(&world.bag), want, level, guess, budget)?.bounds;
-            bounds = [bounds[0].max(full - scale * known[1]), bounds[1].min(full - scale * known[0])];
-            if bounds[0] == bounds[1] || level < 6 {
+            let known = self.narrow(&seat, pool, bag - takes, Real::Bag(&world.bag), want, level, (guess, found.first), budget)?;
+            let [lo, hi] = known.bounds;
+            found = Found {
+                bounds: [found.bounds[0].max(full - scale * hi), found.bounds[1].min(full - scale * lo)],
+                spent: found.spent + known.spent,
+                first: known.best.or(found.first),
+                likely: known.real.map(|r| full - scale * r).or(found.likely),
+            };
+            if found.bounds[0] == found.bounds[1] || level < 6 {
                 break;
             }
         }
-        Some(bounds)
+        Some(found)
     }
 
     /// Solves a move that empties the bag against some racks.
@@ -375,6 +646,8 @@ impl<'a> Worker<'a> {
         let ways = factorial(root.bag);
         let mut cells = Vec::with_capacity(task.cells.len());
         for &i in &task.cells {
+            #[cfg(test)]
+            let since = tests::begin();
             let world = &root.worlds[i];
             let mut tiles = [0; 4];
             for (to, from) in tiles.iter_mut().zip(tiles_of(&world.bag)) {
@@ -386,10 +659,12 @@ impl<'a> Worker<'a> {
                 self.ground.back_to(0);
                 return None;
             };
+            #[cfg(test)]
+            tests::count_cell(root.bag, row.0, task.level, [v.lo, v.hi], 2, since);
             let mut value = Value::default();
             value.add(v, ways);
             let order = Order { tiles, ways: ways as u8, outcome: if v.lo == v.hi { v.lo as u8 } else { 2 * u8::from(v.est > PART) }, proved: v.lo == v.hi };
-            cells.push((i, Cell { value, level: if v.lo == v.hi { EXACT } else { task.level }, tried: task.level, orders: if root.draws { vec![order] } else { Vec::new() } }));
+            cells.push((i, Cell { value, level: if v.lo == v.hi { EXACT } else { task.level }, tried: task.level, answered: true, orders: if root.draws { vec![order] } else { Vec::new() } }));
         }
         self.ground.back_to(0);
         Some(cells)
@@ -403,10 +678,18 @@ impl<'a> Worker<'a> {
     }
 
     /// Narrows a move's cells; a level that finds nothing leaves the bounds.
-    pub(super) fn narrow_task(&mut self, root: &Root, task: &Task, want: Want) -> Option<Vec<(usize, [i64; 2])>> {
+    pub(super) fn narrow_task(&mut self, root: &Root, task: &Task, want: Want) -> Option<Vec<(usize, Found)>> {
         let row = root.rows[task.arm];
         self.ground.push(row.0);
-        let cells = task.cells.iter().map(|&i| Some((i, self.narrow_cell(root, row, &root.worlds[i], want, task.level)?))).collect();
+        let mut one = |i: usize| {
+            #[cfg(test)]
+            let since = tests::begin();
+            let found = self.narrow_cell(root, row, &root.worlds[i], want, task.level, task.first)?;
+            #[cfg(test)]
+            tests::count_cell(root.bag, row.0, task.level, found.bounds, 2 * factorial(root.bag), since);
+            Some((i, found))
+        };
+        let cells: Option<Vec<_>> = task.cells.iter().map(|&i| one(i)).collect();
         self.ground.back_to(0);
         cells
     }
@@ -476,6 +759,7 @@ fn lost_to(outs: &[OutWitness], root: &Root, row: (Action, i32), world: &World) 
             value: Value { spread: ways * i64::from(spread), ..Value::default() },
             level: EXACT,
             tried: EXACT,
+            answered: true,
             orders: if root.draws { vec![Order { tiles, ways: ways as u8, outcome: 0, proved: true }] } else { Vec::new() },
         }
     })
@@ -500,7 +784,7 @@ impl Search<'_> {
     pub(super) fn losses(&mut self) {
         let root = &self.job.root;
         let racks: Vec<usize> = (0..root.worlds.len()).collect();
-        let tasks = racks.chunks(8).map(|c| Task { arm: 0, cells: c.to_vec(), level: 0, want: None, proof: false, outs: true }).collect();
+        let tasks = racks.chunks(8).map(|c| Task { arm: 0, cells: c.to_vec(), level: 0, want: None, proof: false, outs: true, first: None }).collect();
         let mut outs: Vec<Vec<OutWitness>> = racks.iter().map(|_| Vec::new()).collect();
         self.each(tasks, |search, _, answer| match answer {
             Answer::Outs(found) => found.into_iter().for_each(|(i, found)| outs[i] = found),
@@ -509,7 +793,13 @@ impl Search<'_> {
         if self.cut {
             return;
         }
-        for arm in self.arms.iter_mut().filter(|a| a.takes >= root.bag) {
+        for i in (0..self.arms.len()).filter(|&i| self.arms[i].takes >= root.bag).collect::<Vec<_>>() {
+            // Thousands of moves against hundreds of racks take a while.
+            if self.over() {
+                self.cut = true;
+                return;
+            }
+            let arm = &mut self.arms[i];
             for ((cell, world), outs) in arm.cells.iter_mut().zip(&root.worlds).zip(&outs) {
                 if !outs.is_empty()
                     && cell.as_ref().is_none_or(|c| c.value.lo < c.value.hi)
@@ -557,16 +847,69 @@ impl Search<'_> {
             let contenders: Vec<usize> = tasks.iter().map(|t| t.arm).collect();
             let mut bar = self.floor.0;
             if level < 6 || !contenders.is_empty() {
-                bar = (0..self.arms.len()).map(|i| self.hoped(i)).fold(bar, i128::max);
+                bar = bar.max(self.bar());
             }
             let mut field: Vec<usize> =
                 (0..self.arms.len()).filter(|&i| !self.done(i) && i != self.floor.1 && !contenders.contains(&i) && self.arms[i].sum.hi > bar).collect();
             field.sort_by(|&i, &j| self.arms[j].sum.win.total_cmp(&self.arms[i].sum.win).then(i.cmp(&j)));
-            tasks.extend(field.into_iter().flat_map(|i| self.cut(i, level, bar)));
+            let (keep, drain): (Vec<usize>, Vec<usize>) = field.into_iter().partition(|&i| self.arms[i].takes < self.job.root.bag);
+            tasks.extend(drain.into_iter().take_while(|_| !self.over()).flat_map(|i| self.cut(i, level, bar)));
+            tasks.extend(self.cheapest(&keep, level, bar));
+            // On a wide board the choice alone takes a while, and it ends early
+            // when the time is up.
+            if self.over() {
+                self.cut = true;
+                return;
+            }
             if tasks.is_empty() {
                 return;
             }
             self.run_all(tasks);
+            #[cfg(test)]
+            self.show_progress(level, true);
+        }
+    }
+
+    /// How far the proof is: what is certain, what is still open by the tiles
+    /// a move leaves, and the racks its proof still wants at least.
+    #[cfg(test)]
+    fn show_progress(&self, level: usize, round: bool) {
+        static LAST: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
+        let Some(every) = std::env::var("PROGRESS").ok().and_then(|s| s.parse::<u64>().ok()) else { return };
+        let at = self.start.elapsed().as_secs();
+        let mut last = LAST.lock().unwrap();
+        if at < last.0 {
+            *last = (0, 0);
+        }
+        // At the end of a round every five seconds, within one every PROGRESS;
+        // the counts each minute.
+        if at < last.0 + if round { 5 } else { every } {
+            return;
+        }
+        last.0 = at;
+        let minute = at / 60 > last.1;
+        last.1 = at / 60;
+        drop(last);
+        let bag = self.job.root.bag;
+        let mass: i128 = self.job.root.worlds.iter().map(|w| i128::from(w.weight)).sum::<i128>() * i128::from(self.full);
+        let part = |x: i128| x as f64 / mass as f64;
+        let best = self.pick();
+        let s = &self.arms[best].sum;
+        let bar = self.bar();
+        let racks = self.job.root.worlds.len() as f64;
+        let mut text = format!(
+            "at {:.1} s level {level}: best {} leaves {} {:.3} [{:.3} {:.3}], sure of {:.3}, bar {:.3};",
+            self.start.elapsed().as_secs_f64(), super::tests::text(self.arms[best].row), bag.saturating_sub(self.arms[best].takes), s.win, part(s.lo), part(s.hi), part(self.floor.0), part(bar)
+        );
+        for left in 0..=bag {
+            let class = || self.arms.iter().enumerate().filter(move |(i, a)| *i != best && bag.saturating_sub(a.takes) == left);
+            let open = class().filter(|(i, _)| !self.done(*i));
+            let (n, need) = open.fold((0, 0.), |(n, need), (_, a)| (n + 1, need + (part(a.sum.hi - bar).max(0.) * racks).ceil()));
+            text += &format!(" leaving {left}: {n} of {} open, {need} racks to lose;", class().count());
+        }
+        println!("{text} nodes {}", self.job.shared.nodes.load(Relaxed));
+        if minute {
+            tests::show_counts();
         }
     }
 
@@ -583,6 +926,87 @@ impl Search<'_> {
         }
     }
 
+    /// The game is won against every rack and draw, or lost with every move:
+    /// no later turn can be contested, so what is left until `until` goes to
+    /// moves that may do the same with more points. A rival is priced on every
+    /// rack against searched replies, as the move it competes with, and then
+    /// has to be proved.
+    pub(super) fn points(&mut self, until: Instant) {
+        if self.cut || Instant::now() >= until {
+            return;
+        }
+        self.until = self.until.min(until);
+        if let Hands::Alone(worker) = &mut self.hands {
+            worker.hard = self.until;
+        }
+        self.last_hope();
+        let mut best = self.play();
+        let sum = &self.arms[best].sum;
+        let decided = sum.lo == sum.hi && (sum.hi == 0 || sum.hi == self.mass());
+        if self.cut || !decided {
+            return;
+        }
+        let racks = self.job.root.worlds.len();
+        self.answer_all(best);
+        let mut tried = vec![false; self.arms.len()];
+        while !self.cut && let Some(rival) = even::rivals(&self.stakes(), best, racks).into_iter().find(|&i| !tried[i]) {
+            tried[rival] = true;
+            self.answer_all(rival);
+            if !self.cut && even::rivals(&self.stakes(), best, racks).contains(&rival) {
+                self.hold(rival);
+            }
+            best = self.play();
+        }
+    }
+
+    /// Prices the cells of a move that saw static replies only.
+    fn answer_all(&mut self, arm: usize) {
+        let cells = self.arms[arm].cells.iter().enumerate();
+        let cells: Vec<usize> = cells.filter(|(_, c)| c.as_ref().is_none_or(|c| !c.answered)).map(|(i, _)| i).collect();
+        self.run_all(cells.into_iter().map(|c| Task { arm, cells: vec![c], level: 1, want: None, proof: false, outs: false, first: None }).collect());
+    }
+
+    /// Where every other move is lost, the best one is certain with draws of
+    /// its own still open. They are solved, the likeliest win first, until one
+    /// of them is not lost. If all are, it is one of the lost moves.
+    pub(super) fn last_hope(&mut self) {
+        const EACH: usize = 16;
+        let arm = self.play();
+        if self.arms[arm].sum.lo > 0 || !self.certain(arm) {
+            return;
+        }
+        for level in 2..LEVELS.len() {
+            let mut cells: Vec<usize> = (0..self.arms[arm].cells.len()).filter(|&c| self.open_at(arm, c, level)).collect();
+            cells.sort_by_key(|&c| (std::cmp::Reverse(self.arms[arm].cells[c].as_ref().map(|c| c.value.est)), c));
+            for some in cells.chunks(EACH) {
+                if self.cut || self.arms[arm].sum.lo > 0 || self.arms[arm].sum.hi == 0 {
+                    return;
+                }
+                let tasks = some.iter().map(|&c| self.task(arm, vec![c], level)).collect();
+                self.run_all(tasks);
+            }
+        }
+    }
+
+    /// Tries to prove that a move wins against every rack, on those that look
+    /// worst for it first. It is out at the first that is no certain win.
+    fn hold(&mut self, arm: usize) {
+        const EACH: usize = 16;
+        let mass = self.mass();
+        for level in 2..5 {
+            while !self.cut && self.arms[arm].sum.lo != mass && self.arms[arm].sum.hi == mass {
+                let mut cells: Vec<usize> = (0..self.arms[arm].cells.len()).filter(|&c| self.open_at(arm, c, level)).collect();
+                if cells.is_empty() {
+                    break;
+                }
+                cells.sort_by_key(|&c| (self.arms[arm].cells[c].as_ref().map(|c| c.value.spread), c));
+                cells.truncate(EACH);
+                let tasks = cells.into_iter().map(|c| self.task(arm, vec![c], level)).collect();
+                self.run_all(tasks);
+            }
+        }
+    }
+
     fn task(&self, arm: usize, cells: Vec<usize>, level: usize) -> Task {
         let a = &self.arms[arm];
         // One cell a task where it is narrowed or solved.
@@ -590,7 +1014,9 @@ impl Search<'_> {
             let cell = a.cells[cells[0]].as_ref().expect("a cell priced before");
             if 2 * cell.value.est > self.full * PART { Want::Low } else { Want::High }
         });
-        Task { arm, cells, level, want, proof: level > 0, outs: false }
+        // One cell a task where a reply was noted.
+        let first = self.tries.hints(arm)(cells[0]).first;
+        Task { arm, cells, level, want, proof: level > 0, outs: false, first }
     }
 
     /// Work on the moves that may be the best one. The leader goes through all
@@ -616,7 +1042,7 @@ impl Search<'_> {
         let stuck = |i: usize| self.arms[i].cells.iter().flatten().any(|c| c.value.lo < c.value.hi && c.tried >= level);
         let top = best(&field);
         if sweep {
-            let mass: i128 = self.job.root.worlds.iter().map(|w| i128::from(w.weight)).sum::<i128>() * i128::from(self.full);
+            let mass = self.mass();
             field.retain(|&i| self.arms[i].sum.win >= SWEEPS && self.arms[i].sum.hi == mass);
         }
         field.sort_by(|&i, &j| {
@@ -687,18 +1113,128 @@ impl Search<'_> {
         blank.chunks(8).map(|c| self.task(arm, c.to_vec(), 0)).collect()
     }
 
+    /// What the best move is expected to be certain of in the end, by the
+    /// moves whose replies were searched on every rack.
+    pub(super) fn bar(&self) -> i128 {
+        let searched = |i: &usize| self.arms[*i].sum.level >= 1 && self.arms[*i].sum.priced == 1.;
+        (0..self.arms.len()).filter(searched).map(|i| self.hoped(i)).fold(self.floor.0, i128::max)
+    }
+
+    /// For moves that keep tiles, the racks each has to lose to get under the
+    /// bar, where and at the level a loss is cheapest: the nodes of a try
+    /// over the share of a rack it is expected to show lost. Of all those
+    /// tries the cheapest make a round.
+    fn cheapest(&self, field: &[usize], level: usize, bar: i128) -> Vec<Task> {
+        /// The most nodes a lost rack may be expected to cost, by step.
+        const LIMIT: [f64; LEVELS.len()] = [0., 0., 0., 1e5, 6e5, 4e6, 5e7, f64::INFINITY];
+        const ROUND: usize = 96;
+        // Each round looks at every move, so wide boards get longer ones.
+        let round = ROUND.max(field.len() / 2);
+        const REACH: f64 = 2.;
+        // With one or two tiles in the bag prices follow each step, so no try
+        // runs ahead of it.
+        let top = match self.job.root.bag {
+            _ if level < 3 => return Vec::new(),
+            1..=2 => level + 1,
+            _ => LEVELS.len(),
+        };
+        let mut tries: Vec<(f64, usize, usize, usize, f64)> = Vec::new();
+        let mut tasks = Vec::new();
+        for &arm in field {
+            if self.over() {
+                return Vec::new();
+            }
+            let a = &self.arms[arm];
+            let left = self.job.root.bag - a.takes;
+            let hints = self.tries.hints(arm);
+            let mut need = a.sum.hi - bar;
+            let mut cells: Vec<(f64, f64, usize, usize, f64)> = (0..a.cells.len())
+                .filter_map(|c| {
+                    let cell = a.cells[c].as_ref()?;
+                    let hint = hints(c);
+                    // Level 3 costs next to nothing and comes first.
+                    let best = (3..if cell.tried < 3 { 4 } else { top }).filter(|&l| self.open_at(arm, c, l)).map(|l| {
+                        let (nodes, gain) = self.tries.price(hint, left, l, cell, self.full);
+                        (nodes / gain, l, nodes)
+                    });
+                    let (price, l, nodes) = best.min_by(|x, y| x.0.total_cmp(&y.0))?;
+                    Some((price / self.job.root.worlds[c].weight as f64, price * self.full as f64, c, l, nodes))
+                })
+                .collect();
+            cells.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.2.cmp(&y.2)));
+            for (_, price, c, l, nodes) in cells {
+                if need <= 0 {
+                    break;
+                }
+                need -= i128::from(self.job.root.worlds[c].weight) * i128::from(a.cells[c].as_ref().expect("an open cell").value.hi);
+                tries.push((price, arm, c, l, nodes));
+            }
+            if need > 0 {
+                // Not enough of them yet: look at more racks.
+                let blank: Vec<usize> = (0..a.cells.len()).filter(|&c| a.cells[c].is_none()).take(32).collect();
+                tasks.extend(blank.chunks(8).map(|c| self.task(arm, c.to_vec(), 0)));
+            }
+        }
+        tries.retain(|t| t.3 == 3 || t.0 <= LIMIT[level]);
+        tries.sort_by(|x, y| x.0.total_cmp(&y.0).then((x.1, x.2).cmp(&(y.1, y.2))));
+        let Some(first) = tries.first().map(|t| t.0) else { return tasks };
+        tries.truncate(tries.partition_point(|t| t.0 <= REACH * first).max(round));
+        // The dear ones start first, so that nobody waits long at the end.
+        tries.sort_by(|x, y| y.4.total_cmp(&x.4).then((x.1, x.2).cmp(&(y.1, y.2))));
+        tasks.extend(tries.iter().map(|&(_, arm, c, l, _)| Task { want: Some(Want::High), ..self.task(arm, vec![c], l) }));
+        tasks
+    }
+
     /// Tasks that do not depend on each other's answers, merged as they come.
     fn run_all(&mut self, tasks: Vec<Task>) {
         let arms: Vec<usize> = tasks.iter().map(|t| t.arm).collect();
-        self.each(tasks, |search, i, answer| search.merge(arms[i], answer));
+        self.each(tasks, |search, i, answer| {
+            search.merge(arms[i], answer);
+            #[cfg(test)]
+            search.show_progress(0, false);
+        });
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::tests::{cgp, lexicon, worker};
     use super::*;
     use std::sync::Mutex;
+
+    /// Cells of proofs by the tiles the move leaves, level and outcome (0 lost,
+    /// 1 won, 2 closed in between, 3 bounded, 4 open), and their microseconds.
+    type Counts = std::collections::BTreeMap<(usize, usize, u8), (u64, u64, u64, u64)>;
+    static COUNTS: Mutex<Counts> = Mutex::new(Counts::new());
+    thread_local! {
+        /// Of the empty-bag solver on this thread.
+        pub(in crate::player::pre_endgame) static NODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn begin() -> (Instant, u64) {
+        (Instant::now(), NODES.get())
+    }
+
+    pub(super) fn show_counts() {
+        for ((left, level, end), (n, us, most, nodes)) in COUNTS.lock().unwrap().iter() {
+            let end = ["lost", "won", "between", "bounded", "open"][*end as usize];
+            println!("  proof cells leaving {left} level {level} {end}: {n}, nodes {nodes}, {} each, {:.1} s in all, {:.1} ms each, {:.1} ms at most", nodes / n, *us as f64 / 1e6, *us as f64 / 1e3 / *n as f64, *most as f64 / 1e3);
+        }
+    }
+
+    pub(super) fn count_cell(bag: usize, action: Action, level: usize, [lo, hi]: [i64; 2], full: i64, (since, before): (Instant, u64)) {
+        let end = match (lo, hi) {
+            (_, 0) => 0,
+            _ if lo == full => 1,
+            _ if lo == hi => 2,
+            _ if lo > 0 || hi < full => 3,
+            _ => 4,
+        };
+        let us = since.elapsed().as_micros() as u64;
+        let mut counts = COUNTS.lock().unwrap();
+        let c = counts.entry((bag.saturating_sub(takes(action)), level, end)).or_default();
+        *c = (c.0 + 1, c.1 + us, c.2.max(us), c.3 + NODES.get() - before);
+    }
 
     /// Positions by line: `bag` and `cgp`, or the bench's fields.
     fn load(path: &str) -> Vec<(usize, View)> {
@@ -781,7 +1317,7 @@ mod tests {
                                 }
                                 for (w, want) in [Want::Low, Want::High].into_iter().enumerate() {
                                     for (l, level) in [2, 3, 5, 7].into_iter().enumerate() {
-                                        let [lo, hi] = b.narrow_cell(&root, row, world, want, level).unwrap();
+                                        let [lo, hi] = b.narrow_cell(&root, row, world, want, level, None).unwrap().bounds;
                                         assert!(lo <= exact && exact <= hi, "position {at} move {arm} {want:?} level {level}: {exact} not in {lo}..{hi} of {full}");
                                         tally.lock().unwrap()[w][l] += usize::from(lo == hi);
                                     }
@@ -794,7 +1330,11 @@ mod tests {
                         let mut last: Option<String> = None;
                         for threads in [1, 3] {
                             let r = solve(&kwg, &klv, v, &Settings { threads, ..Default::default() }, |_| {});
-                            assert!(r.proved || r.lines.len() == 1, "position {at}: no proof");
+                            // Where all others are lost, narrowing may leave the
+                            // best move open to the end: then it is not told as
+                            // proved, and is the best all the same (below).
+                            let hope = r.best().bounds[0] == 0. && r.best().bounds[1] > 0. && r.lines[1..].iter().all(|l| l.bounds[1] == 0.);
+                            assert!(r.proved != hope || r.lines.len() == 1, "position {at}: proved {}, last hope {hope}", r.proved);
                             for l in &r.lines {
                                 let exact = sums.iter().find(|s| s.0 == l.action).unwrap().1 as f64 / mass as f64;
                                 assert!(l.bounds[0] - 1e-9 <= exact && exact <= l.bounds[1] + 1e-9, "position {at}: {l:?} is worth {exact}");
@@ -834,7 +1374,7 @@ mod tests {
                     let open = r.lines.iter().filter(|l| l.bounds[1] > floor).count();
                     log += &format!("    {:2} {:6} ms best {:.3} [{:.3}, {:.3}] bar {floor:.3} open {open} solves {} nodes {}\n", r.passes, r.elapsed.as_millis(), r.best().win, r.best().bounds[0], r.best().bounds[1], r.solves, r.nodes);
                 };
-                let r = solve(&kwg, &klv, v, &Settings { threads, deadline, ..Default::default() }, &mut trace);
+                let r = solve(&kwg, &klv, v, &Settings { threads, deadline, news: Some(Duration::from_secs(1)), ..Default::default() }, &mut trace);
                 trace(&r);
                 proved += usize::from(r.proved);
                 total[0] += r.solves;
@@ -844,9 +1384,76 @@ mod tests {
                 if get("LOG", 0) > 0 {
                     print!("{log}");
                 }
+                show_counts();
+                COUNTS.lock().unwrap().clear();
             }
             println!("BAG {bag} proved {proved} of {n}, solves {} nodes {} ms {}", total[0], total[1], total[2]);
         }
+    }
+
+    /// What a try to show that a rack is lost finds and costs, for moves that
+    /// keep tiles: cells of a board drawn at random, each priced at levels 1
+    /// and 2 and then tried at 3 to 6 until it is lost. A line a try goes to
+    /// OUT. SEED draws other cells; a cell ends after CELL_MS, all after LIMIT.
+    #[test]
+    #[ignore = "set CRAB_KWG, CRAB_KLV, POSITIONS and OUT"]
+    fn tries_at_a_loss() {
+        use std::io::Write;
+        let (kwg, klv) = lexicon();
+        kwg.word_map();
+        let get = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (threads, bag, skip, left, last) = (get("THREADS", 4), get("BAG", 3), get("SKIP", 0), get("LEFT", 2), get("LAST", 6));
+        let until = Instant::now() + Duration::from_millis(get("LIMIT", 100_000) as u64);
+        let views = load(&std::env::var("POSITIONS").unwrap());
+        let out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(std::env::var("OUT").unwrap()).unwrap());
+        let (i, (_, v)) = views.iter().enumerate().filter(|(_, (b, v))| *b == bag && (v.scores[0] - v.scores[1]).abs() <= 60).nth(skip).unwrap();
+        let root = root(&kwg, &klv, v, bag);
+        let arms: Vec<usize> = (0..root.rows.len()).filter(|&a| bag.saturating_sub(takes(root.rows[a].0)) == left).collect();
+        let mut rng = Rng::new(get("SEED", 1) as u64);
+        let cells: Vec<(usize, usize)> = (0..4000).map(|_| (arms[rng.below(arms.len())], rng.below(root.worlds.len()))).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let prepared = Prepared::new(&kwg, &v.board);
+        let shared = Shared::new(Statics::new(v));
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    let mut w = worker(&kwg, &klv, &shared, v, &prepared);
+                    while let Some(&(arm, c)) = cells.get(next.fetch_add(1, Relaxed)).filter(|_| Instant::now() < until) {
+                        let (row, world, full) = (root.rows[arm], &root.worlds[c], 2 * factorial(bag));
+                        w.hard = until.min(Instant::now() + Duration::from_millis(get("CELL_MS", 30_000) as u64));
+                        w.ground.back_to(0);
+                        w.ground.push(row.0);
+                        let mut text = format!("{i} {arm} {left} {c} {}", world.weight);
+                        let mut priced = Vec::new();
+                        for level in 0..=2 {
+                            priced.extend(w.cell(&root, row, world, level).map(|x| x.value));
+                        }
+                        if priced.len() < 3 {
+                            continue;
+                        }
+                        for p in &priced {
+                            text += &format!(" | {:.4} {:.1}", p.est as f64 / (full * PART) as f64, 2. * p.spread as f64 / full as f64);
+                        }
+                        // As the search asks: a loss where the price says so.
+                        let (mut hi, mut first) = (full, None);
+                        for level in 3..=last {
+                            let (since, before) = begin();
+                            let Some(Found { bounds: [lo, top], spent, first: next, .. }) = w.narrow_cell(&root, row, world, Want::High, level, first) else {
+                                text += &format!(" | {level} - - 0 {} {}", NODES.get() - before, since.elapsed().as_millis());
+                                break;
+                            };
+                            hi = hi.min(top);
+                            first = next;
+                            text += &format!(" | {level} {lo} {hi} {spent} {} {}", NODES.get() - before, since.elapsed().as_millis());
+                            if hi == 0 || lo == hi {
+                                break;
+                            }
+                        }
+                        writeln!(out.lock().unwrap(), "{text}").unwrap();
+                    }
+                });
+            }
+        });
     }
 
     /// Prices of the same cells at rising levels, for trying schedules on

@@ -165,80 +165,6 @@ impl<'k> Plate<'k> {
         (lanes, squares)
     }
 
-    /// The cells of a lane, once settled.
-    #[inline(always)]
-    pub(super) fn line(&self, lane: usize) -> [Cell; 15] {
-        let cells = &self.prepared.cells[lane / 15];
-        std::array::from_fn(|p| cells[crate::lanes::lane_square(lane, p)])
-    }
-
-    /// The lanes that `play` changes and that `matters` keeps. It sees the
-    /// cells after `play`, with any letter allowed where a cross word
-    /// changed, and which squares changed. `play` is on the tiles, the cells
-    /// are from just before it.
-    #[inline(always)]
-    pub(super) fn loosely(&self, play: Play, mut matters: impl FnMut(usize, &[Cell; 15], u16) -> bool) -> u32 {
-        debug_assert_eq!(self.settled + 1, self.placed.len());
-        let value = |q: usize| crate::movegen::value(self.tiles[q]) as u8;
-        // The sum of the tiles that follow a square, and the empty one after.
-        let run = |from: usize, vertical: bool, forward: bool| {
-            let (mut at, mut sum) = (from, 0);
-            loop {
-                match crate::movegen::step(at, vertical, forward) {
-                    Some(next) if self.tiles[next] != 0 => {
-                        at = next;
-                        sum += value(next);
-                    }
-                    end => return (sum, end),
-                }
-            }
-        };
-        let lane = play.lane();
-        let down = lane >= 15;
-        let place = |axis: usize, q: usize| (crate::lanes::lane_of(axis, q), if axis == 0 { q % 15 } else { q / 15 });
-        // By lane, position and score: a cross word ends there.
-        let (mut ends, mut n) = ([(0usize, 0usize, 0u8); 16], 0);
-        let mut word = |first: usize, vertical: bool| {
-            let (back, start) = run(first, vertical, false);
-            let (on, end) = run(first, vertical, true);
-            for (end, forward) in [(start, false), (end, true)] {
-                if let Some(q) = end {
-                    let (lane, position) = place(usize::from(!vertical), q);
-                    ends[n] = (lane, position, back + value(first) + on + run(q, vertical, forward).0);
-                    n += 1;
-                }
-            }
-        };
-        let mut open = 0;
-        let mut look = |lane: usize, line: &[Cell; 15], changed: u16| open |= u32::from(matters(lane, line, changed)) << lane;
-        let mut line = self.line(lane);
-        for (q, t) in play.placed() {
-            line[place(lane / 15, q).1] = Cell { tile: t, ..Cell::default() };
-            let (across, position) = place(usize::from(!down), q);
-            let mut other = self.line(across);
-            other[position] = Cell { tile: t, ..Cell::default() };
-            look(across, &other, 1 << position);
-            word(q, !down);
-        }
-        look(lane, &line, play.squares() as u16);
-        word(play.placed().next().expect("a tile").0, down);
-        let mut done = 0u32;
-        for i in 0..n {
-            let lane = ends[i].0;
-            if done >> lane & 1 != 0 {
-                continue;
-            }
-            done |= 1 << lane;
-            let (mut line, mut changed) = (self.line(lane), 0);
-            for &(_, position, score) in ends[i..n].iter().filter(|e| e.0 == lane) {
-                line[position] = Cell { cross: true, cross_score: score, mask: u32::MAX, ..line[position] };
-                changed |= 1 << position;
-            }
-            look(lane, &line, changed);
-        }
-        open
-    }
-
     /// The board's name after `play`, without playing it.
     #[inline(always)]
     pub(super) fn name_after(&self, play: Play) -> [u64; 2] {
@@ -468,6 +394,11 @@ impl Witness {
         self.needed[lane] & squares == 0
     }
 
+    /// Whether no square matters to both.
+    pub(super) fn apart(&self, other: &Self) -> bool {
+        self.needed.iter().zip(&other.needed).all(|(a, b)| a & b == 0)
+    }
+
     /// The same squares, so the same plays leave it standing.
     pub(super) fn same_squares(&self, other: &Self) -> bool {
         self.needed == other.needed
@@ -506,31 +437,8 @@ mod tests {
                     let play = Play::of(&slots);
                     assert_eq!(play.slots(), slots);
                     let named = plate.name_after(play);
-                    plate.settle();
                     let mark = plate.push(play);
                     assert_eq!(named, plate.name());
-                    // What is seen of the lanes before the cells follow.
-                    let mut seen = vec![None; 30];
-                    plate.loosely(play, |lane, cells, changed| {
-                        assert!(seen[lane].replace((*cells, changed)).is_none(), "a lane seen twice");
-                        true
-                    });
-                    plate.settle();
-                    let (lanes, squares) = plate.since(&mark);
-                    for lane in 0..30 {
-                        let now = plate.line(lane);
-                        let Some((cells, changed)) = seen[lane] else {
-                            assert!(lanes >> lane & 1 == 0, "a changed lane not seen");
-                            continue;
-                        };
-                        for (p, (loose, now)) in cells.iter().zip(&now).enumerate() {
-                            assert_eq!((loose.tile, loose.cross, loose.cross_score), (now.tile, now.cross, now.cross_score));
-                            assert_eq!(now.mask & !loose.mask, 0);
-                            // A square may change without a new letter or
-                            // score only by where a play is anchored.
-                            assert!(changed >> p & 1 != 0 || squares[lane] >> p & 1 == 0 || loose.mask == now.mask);
-                        }
-                    }
                     line.push((play, mark));
                 }
                 if step % 3 == 1 {

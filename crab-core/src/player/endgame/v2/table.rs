@@ -141,12 +141,16 @@ impl SharedTable {
 /// positions (each draw and move of a last-draw search) share one, from any
 /// number of threads. Entries are keyed by full positions, so they are
 /// valid for every root.
-pub struct Table(pub(super) SharedTable);
+///
+/// Searchers hold it as well: one that got no processor may still be at its
+/// last position when the call it helped has long answered. What it writes
+/// then is as true as before.
+pub struct Table(pub(super) std::sync::Arc<SharedTable>);
 
 impl Table {
     /// `buckets` is rounded up to a power of two; two entries per bucket.
     pub fn new(buckets: usize) -> Self {
-        Self(SharedTable::new(buckets.next_power_of_two().max(1 << 12)))
+        Self(std::sync::Arc::new(SharedTable::new(buckets.next_power_of_two().max(1 << 12))))
     }
 
     /// Forget every entry. Entries stay valid across roots, but a table kept

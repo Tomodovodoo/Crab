@@ -260,11 +260,6 @@ impl Worlds<'_> {
 /// The spread of a close gap in one of the CPU's worlds.
 const WORLD_NOISE: f64 = 0.2;
 
-/// Waves of the last two, 64 worlds each, after which the hybrid may stop on
-/// [`prior::STAKE`]. In a 60-second game they reach a median 740 worlds at bags
-/// 31+ and 1,536 at 15 to 30, so this acts on longer turns alone.
-const SETTLING_WAVES: u64 = 64;
-
 pub enum ReplyBudget {
     /// The hybrid at bags 15 and up: a screen by the CPU's rollouts, which
     /// then go on beside the net's, and a D4 control for the net. A replay
@@ -955,18 +950,6 @@ pub fn search_reply_halving<T: Send, S: Scorer<T>>(
                         Some(Arc::new(move || { held.gate.go(); })));
                     let top = arms.iter().map(|&i| worlds.cpu[i].mean).fold(0., f64::max);
                     worlds.deeper = Some(Deeper { going, arms: arms.clone(), values: vec![None; field.len()], noise: 0., open: finalists::open(bag, top), worlds: 0 });
-                }
-            }
-            // Looks at 4,096 worlds of the last two and at each doubling.
-            if clocked && pair.n >= SETTLING_WAVES && pair.n.is_power_of_two() && worlds.gap.n >= 8 {
-                let [(a, _, part), (b, ..)] = [arms[0], arms[1]].map(|i| worlds.both(bag, i, &field[i]));
-                let cpu = match &worlds.deeper {
-                    Some(d) if d.worlds > 0 => d.noise.sqrt(),
-                    _ => worlds.gap.standard_error() / worlds.trust.sqrt(),
-                };
-                let se = (part * pair.standard_error() / worlds.trust.sqrt()).hypot((1. - part) * cpu);
-                if prior::at_stake((a - b).abs(), se) < prior::STAKE {
-                    break 'stages;
                 }
             }
         }
@@ -2278,6 +2261,42 @@ mod tests {
         let ended = asked.elapsed();
         assert!(ended < Duration::from_millis(1500) + 2 * slack, "{ended:?}");
         assert!(caller.join().unwrap().is_some_and(|l| (0. ..=1.).contains(&l.mean)));
+    }
+
+    /// Two moves far apart are no reason to end a turn early. A stop on the
+    /// lead of both judges, had it come back, would show in a turn where the
+    /// CPU has had eight batches by the middle and has not gone over to its
+    /// better worlds. How long that is depends on the machine.
+    #[test]
+    #[ignore = "requires CRAB_KWG and CRAB_KLV English NWL23"]
+    fn a_clear_lead_of_both_judges_does_not_end_the_turn() {
+        use crate::{Seat, player::cutoff, referee::Referee};
+        use std::time::Duration;
+        let read = |key| std::fs::read(std::env::var(key).unwrap()).unwrap();
+        let lex = Kwg::from_bytes(&read("CRAB_KWG")).unwrap();
+        let klv = Klv::from_bytes(&read("CRAB_KLV")).unwrap();
+        let workers = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let settings = ReplySearch { k: 4, later_k: 2, plies: reply::ReplyPlies::Every, ..ReplySearch::default() };
+        let view = View::of(&Referee::new(7401).observation(Seat::First));
+        let best = cutoff::deep_candidates(&lex, &klv, &view).swap_remove(0);
+        let pass = Candidate { action: crate::movegen::Action::Pass, score: 0, prior: best.prior - 40., ..best.clone() };
+        for time in [6, 12, 24, 48].map(Duration::from_secs) {
+            let mut slots = Slots::with_slots(super::super::sim_device::SimDevice::new(200), 2, true).unwrap();
+            let from = Instant::now();
+            search_reply_halving(
+                &lex, &klv, &view, vec![best.clone(), pass.clone()], 17, from + time,
+                ReplyBudget::Controlled { waves_per_cut: None }, &workers, Horizon::FourFromBag(0), 128,
+                Valuation::ModelWithEmptyLeaves, &mut slots, &PipelineTiming::default(), |r| r.native_mp, settings,
+            ).unwrap();
+            let (took, stats) = (from.elapsed(), &slots.control);
+            eprintln!("{} CPU worlds, {} better ones, {} waves, {took:?}", stats.cpu_worlds, stats.deeper_worlds, stats.waves);
+            assert!(took > time - Duration::from_millis(500), "{took:?} of {time:?}");
+            // 256 worlds a batch for two moves.
+            if stats.deeper_worlds == 0 && stats.cpu_worlds >= 2 * 8 * 256 {
+                return;
+            }
+        }
+        eprintln!("no turn that can tell: the machine is too busy");
     }
 
     /// A fixed-wave hybrid replay under live SNIS does not depend on when

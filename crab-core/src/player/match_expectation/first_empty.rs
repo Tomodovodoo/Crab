@@ -185,7 +185,7 @@ mod tests {
                     row.extend([ply, me].map(|x| x as f32));
                     row.extend([s.scores[me] - s.scores[1 - me], score, count(&used) as i32].map(|x| x as f32));
                     row.extend(s.racks[me].iter().chain(&s.racks[1 - me]).chain(&used).map(|&n| f32::from(n)));
-                    let (played, spread, _) = ending::played(&kwg, &klv, &s);
+                    let ending::Played { p: played, spread, .. } = ending::played(&kwg, &klv, &s);
                     row.extend([played, ending::solved(&kwg, &s, (played, spread), 4_000, [Some(&halt), None, None], hard).unwrap().p].map(|p| p as f32));
                 }
                 row.resize(93, 0.);
