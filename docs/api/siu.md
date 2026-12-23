@@ -14,7 +14,7 @@ adds starts with `x-crab-` (`X-Crab-` for options).
 
 ```
 > siu
-< id name Crab 0.2.0
+< id name Crab 0.2.1
 < id author Crab authors
 < id protocol siu 0.3
 < capability gen sim infer endgame peg auto stream stop seed top

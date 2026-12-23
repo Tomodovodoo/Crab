@@ -648,7 +648,7 @@ impl<'k> Solver<'k> {
         }
         self.nodes += 1;
         let points = i32::from(state.racks[1 - state.turn].points);
-        let most = wait.most(&mut self.lists, self.pool, board, list + 2, m, points, alpha - next.spread);
+        let most = wait.most(&mut self.lists, self.pool, board, list + 2, m, points, alpha.saturating_sub(next.spread));
         self.waits[list - 1] = wait;
         let value = next.spread + most?;
         #[cfg(test)]
@@ -1550,6 +1550,45 @@ mod tests {
                 assert!(capped.exhausted || capped.wdl.is_some());
             }
             checked += 1;
+        }
+    }
+
+    /// A side ahead waits with two tiles for a last one that has no square,
+    /// searched with an open window: the exact spread is minimax's, whatever
+    /// the score.
+    #[test]
+    #[ignore = "requires CRAB_KWG"]
+    fn a_stuck_last_tile_leaves_the_exact_spread() {
+        let lex = Kwg::from_bytes(&std::fs::read(std::env::var("CRAB_KWG").unwrap()).unwrap()).unwrap();
+        for (board, rack, last) in [
+            ("15/13T1/13R1/12JAM/13P1/5Q1ALP3E1/2YOGA1GIE3Z1/S4TOILED2ES/E1W3BOO1E3A/ANAgOGES2t3V/F1N1WO4I3I/ALIEN2VULNS2O/R1E7U1KIR/E1ROUX3FETID1/R3MUCH3ID2", "SRLT", 'Q'),
+            ("1N5E4FIB/1O5R1CZARS1/1N4BE4I2/GLED2IT2UNCUT/1I4OH4o1E/1N4GI4T1A/1E5s1AYES1T/JATO3MIAOW1RE/1RADIOES2L1PAD/10KAIN1/9EYE1DO/9N2MIX/9U2AE1/9F2ER1/15", "NTAU", 'V'),
+            ("M14/IF13/TA13/EX1C3W7/REVOKE1O7/1S1R1WUD7/3N3G4B2/OBEY3ENTREATY/4UNIS4N2/1ELITE4J1T2/2I7A1E2/COQUIS1FLAGON2/O1U1DIALERS1G2/E1O3VAT6/D1RIPRAP7", "UENE", 'V'),
+            ("EJIDO10/1E13/1ZEDS10/VARA2AW7/1I1HARPISTs4/1L4ODA1T2V1/1SIN2GOX1O2E1/6EW2MOTEY/2C2FA3P2R1/2H2EN2KIN1Y1/2E2R3NEE3/2BLING2ORT3/2E6L1T3/1ACINI3L5/5FRUGS5", "NDTO", 'Q'),
+        ] {
+            let (mut cells, mut q, mut gap) = ([0; 225], 0, 0);
+            for c in board.chars().chain(['/']) {
+                if let Some(d) = c.to_digit(10) {
+                    gap = gap * 10 + d as usize;
+                    continue;
+                }
+                q += std::mem::take(&mut gap);
+                if c != '/' {
+                    cells[q] = c.to_ascii_uppercase() as u8 - 64 | if c.is_ascii_lowercase() { 128 } else { 0 };
+                    q += 1;
+                }
+            }
+            assert_eq!(q, 225);
+            let mut held = [[0; 27]; 2];
+            rack.bytes().for_each(|c| held[0][usize::from(c - 65)] += 1);
+            held[1][last as usize - 65] = 1;
+            let mut view = View { board: cells, rack: held[0], unseen: held[1], opponent_rack_size: 1, scores: [0, 0], scoreless: 0, last: None };
+            let gain = future(&state(&lex, &view), &mut Memo::new());
+            for lead in [-100, 0, 1, 2, 100] {
+                view.scores = [300 + lead, 300];
+                let s = solve_spread(&lex, &view, Instant::now() + Duration::from_secs(30), u64::MAX);
+                assert_eq!(s.spread, Some(lead + gain), "{rack} against {last}, {lead} ahead");
+            }
         }
     }
 }

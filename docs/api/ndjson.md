@@ -44,7 +44,7 @@ silently ignored it.
 When it starts, Crab writes `hello` before it reads anything:
 
 ```json
-{"type":"hello","protocol_version":1,"engine":"crab","version":"0.2.0","champion":"crab-deep-v2","lexicon":"NWL23","engines":["crab-deep-v2","crab-deep-hybrid"],"commands":["isready","set","position","gen","go","play","stop","quit"]}
+{"type":"hello","protocol_version":1,"engine":"crab","version":"0.2.1","champion":"crab-deep-v2","lexicon":"NWL23","engines":["crab-deep-v2","crab-deep-hybrid"],"commands":["isready","set","position","gen","go","play","stop","quit"]}
 ```
 
 `crab json` loads no word lists before `hello`. A lexicon is loaded the first

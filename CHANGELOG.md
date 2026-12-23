@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.1
+
+One fix, for a fault that came with 0.2.0. If you use Crab for endgames, take this version.
+
+- **A proved endgame margin is right again.** With the bag empty, one player stuck with a last tile
+  and the other holding on to two, 0.2.0 could call a margin proved that was too high. We tried 899
+  made-up endings of that kind, and about one in seven came out wrong, those we looked at closely by
+  14 to 29 points. In a game Crab could lose points by it; we know of no game that it lost. In 471
+  endings of our match between 0.2.0 and 0.1.0 it changed nothing. 0.1.1 does not have the fault.
+- `crab bench` prints the same signature as 0.2.0.
+
 ## 0.2.0
 
 Crab plays better. With the GPU engine and 60 seconds a side, 0.2.0 scored 55.7% (standard error
