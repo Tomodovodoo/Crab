@@ -1,74 +1,23 @@
 //! Dictionary feasibility for a rack submultiset and at most one board letter.
-use super::VALUE;
+use crate::klv::{OFFSET, STEP};
 
-const fn choose(n: usize, k: usize) -> usize {
-    if k > n {
-        return 0;
-    }
-    let mut ways = 1;
-    let mut i = 0;
-    while i < k {
-        ways = ways * (n - i) / (i + 1);
-        i += 1;
-    }
-    ways
+/// Place of a machine letter among tiles in `klv::ORDER`.
+fn place(letter: u8) -> u32 {
+    STEP[usize::from(letter) - 1][0]
 }
 
-// For sorted letter indices x, sum C(x[j]+j,j+1) is the multiset's
-// colexicographic rank. The hand builder orders letters by descending face
-// value and then by ascending letter. Use the same indices in the dictionary.
-const EXTENSION: [[usize; 26]; 7] = {
-    let mut table = [[0; 26]; 7];
-    let mut t = 0;
-    while t < 26 {
-        let mut rank = 0;
-        let mut other = 0;
-        while other < 26 {
-            if VALUE[other + 1] > VALUE[t + 1] || VALUE[other + 1] == VALUE[t + 1] && other < t {
-                rank += 1;
-            }
-            other += 1;
-        }
-        let mut i = 0;
-        while i < 7 {
-            table[i][t] = choose(rank + i, i + 1);
-            i += 1;
-        }
-        t += 1;
-    }
-    table
-};
+/// The physical blank comes last in `klv::ORDER`.
+const BLANK: usize = 26;
 
-const OFFSET: [usize; 9] = {
-    let mut offsets = [0; 9];
-    let mut n = 0;
-    while n < 8 {
-        offsets[n + 1] = offsets[n] + choose(25 + n, n);
-        n += 1;
-    }
-    offsets
-};
-
-#[inline]
-pub(super) fn extension(previous: usize, tile: u8) -> usize {
-    EXTENSION[previous][usize::from(tile)]
-}
-
-pub(super) struct Stems {
-    masks: [Vec<u32>; 3],
-}
+/// For every multiset of up to seven physical tiles, by size and rank: bit c
+/// says that they and a through letter c spell a word, bit 0 that they do so
+/// alone.
+pub(super) struct Stems(Vec<u32>);
 
 impl Stems {
-    pub(super) fn new(classes: &[(u128, u32, u8)], letters: &[u8]) -> Self {
-        let longest = classes
-            .iter()
-            .map(|c| usize::from(c.2))
-            .filter(|&n| n <= 8)
-            .max()
-            .unwrap_or(0);
-        let mut masks = std::array::from_fn(|blanks| {
-            vec![0; OFFSET[longest.saturating_sub(blanks).min(7 - blanks) + 1]]
-        });
+    pub(super) fn new(classes: &[(u64, u32, u8)], letters: &[u8]) -> Self {
+        let longest = classes.iter().map(|c| usize::from(c.2)).filter(|&n| n <= 8).max().unwrap_or(0);
+        let mut masks = vec![0; OFFSET[longest.min(7) + 1] as usize];
         for class in classes.chunk_by(|a, b| a.0 == b.0) {
             let (_, start, length) = class[0];
             let n = usize::from(length);
@@ -78,44 +27,58 @@ impl Stems {
             let mut word = [0; 8];
             let word = &mut word[..n];
             word.copy_from_slice(&letters[start as usize..start as usize + n]);
-            word.sort_unstable_by_key(|&letter| (-VALUE[usize::from(letter)], letter));
+            word.sort_unstable_by_key(|&letter| place(letter));
             // Each omitted letter is either supplied by a blank or present on the board.
             for removed in 0u32..1 << n {
                 let holes = removed.count_ones() as usize;
                 if holes > 3 || n - holes > 7 {
                     continue;
                 }
-                let mut key = OFFSET[n - holes];
+                let mut rank = 0;
                 let mut kept = 0;
                 let mut omitted = 0;
                 for (i, &letter) in word.iter().enumerate() {
                     if removed & (1 << i) == 0 {
-                        key += extension(kept, letter - 1);
+                        rank += STEP[usize::from(letter) - 1][kept];
                         kept += 1;
                     } else {
                         omitted |= 1 << letter;
                     }
                 }
+                let at = |blanks: usize| {
+                    let blanks = (kept..kept + blanks).map(|j| STEP[BLANK][j]).sum::<u32>();
+                    rank + blanks
+                };
                 if n <= 7 && holes <= 2 {
-                    masks[holes][key] |= 1;
+                    masks[(OFFSET[n] + at(holes)) as usize] |= 1;
                 }
                 if holes > 0 {
-                    masks[holes - 1][key] |= omitted;
+                    masks[(OFFSET[n - 1] + at(holes - 1)) as usize] |= omitted;
                 }
             }
         }
-        Self { masks }
+        Self(masks)
     }
+
+    /// The entry of a multiset at `place`, its size's `OFFSET` plus its rank.
+    #[inline(always)]
+    pub(super) fn at(&self, place: u32) -> u32 {
+        self.0.get(place as usize).copied().unwrap_or(0)
+    }
+
+    /// Letters that complete up to seven physical tiles to a word.
     #[inline]
-    pub(super) fn mask(&self, tiles: usize, blanks: u8, rank: usize) -> u32 {
-        let blanks = usize::from(blanks);
-        let Some(table) = self.masks.get(blanks) else {
-            return u32::MAX;
-        };
-        table
-            .get(OFFSET[tiles - blanks] + rank)
-            .copied()
-            .unwrap_or(0)
+    pub(super) fn completions(&self, tiles: &mut [u8]) -> u32 {
+        // Insertion sort: the tiles arrive sorted but for the last few.
+        for i in 1..tiles.len() {
+            let mut j = i;
+            while j > 0 && place(tiles[j - 1] + 1) > place(tiles[j] + 1) {
+                tiles.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        let rank: u32 = tiles.iter().enumerate().map(|(j, &tile)| STEP[usize::from(tile)][j & 7]).sum();
+        self.at(OFFSET[tiles.len()] + rank)
     }
 }
 
@@ -134,17 +97,19 @@ mod tests {
                         .zip([a, b, c])
                         .flat_map(|(t, n)| std::iter::repeat_n(t, n))
                         .collect::<Vec<_>>();
-                    hand.sort_by_key(|&t| (-VALUE[usize::from(t)], t));
+                    hand.sort_by_key(|&t| place(t));
                     if hand.len() > 7 {
                         continue;
                     }
-                    let rank = hand
+                    let rank: u32 = hand
                         .iter()
                         .enumerate()
-                        .map(|(j, &t)| extension(j, t - 1))
+                        .map(|(j, &t)| STEP[usize::from(t) - 1][j])
                         .sum();
                     for blanks in 0..=2.min(7 - hand.len()) {
-                        let mask = lex.mask(hand.len() + blanks, blanks as u8, rank);
+                        let size = hand.len() + blanks;
+                        let wild = (hand.len()..size).map(|j| STEP[BLANK][j]).sum::<u32>();
+                        let mask = lex.at(OFFSET[size] + rank + wild);
                         for through in 0..=3 {
                             let want = words.iter().any(|word| {
                                 if word.len() != hand.len() + blanks + usize::from(through != 0) {

@@ -82,7 +82,8 @@ pub struct Deals<'a> {
 }
 enum Posterior<'a> {
     Kept(Box<crate::belief::kept::LeaveLaw<'a>>),
-    Root(crate::belief::RootBelief),
+    /// Shared with the thread that plays a turn's last moves on.
+    Root(std::sync::Arc<crate::belief::RootBelief>),
 }
 pub struct Deal {
     pub responder: crate::Rack,
@@ -170,9 +171,9 @@ impl<'a> Deals<'a> {
         lex: &'a Kwg, klv: &Klv, v: &'a View, mode: crate::belief::RackBelief,
         seed: u64, deadline: Instant,
     ) -> Option<Self> {
-        let posterior = Posterior::Root(crate::belief::RootBelief::prepare(
+        let posterior = Posterior::Root(std::sync::Arc::new(crate::belief::RootBelief::prepare(
             lex, klv, v, mode, seed, deadline,
-        )?);
+        )?));
         let mut deals = Self::new(lex, v);
         deals.posterior = Some(posterior);
         Some(deals)
@@ -188,6 +189,15 @@ impl<'a> Deals<'a> {
         let deal = self.sample(seed);
         let t = crate::belief::snis::TracedLeave { rack: deal.responder, leave: [0; 27], log_ratio: 0., scored: false };
         (deal, t)
+    }
+
+    /// The read of the opponent's rack these deals come from, if a rack
+    /// model made one.
+    pub fn belief(&self) -> Option<std::sync::Arc<crate::belief::RootBelief>> {
+        match &self.posterior {
+            Some(Posterior::Root(b)) => Some(b.clone()),
+            _ => None,
+        }
     }
 
     /// The live likelihood scorer when the posterior is weighted.

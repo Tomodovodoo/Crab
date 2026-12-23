@@ -5,8 +5,9 @@
 //! Differences from version 1, each measured separately:
 //! - WDL-first: the terminal-depth (-1, 1) proof receives most of the budget.
 //!   Spread iterations run only for ordering and the fallback move.
-//! - One node per searched position. Horizon and settlement evaluations are
-//!   counted as leaves, not nodes.
+//! - One node per searched position, and one per move that a look at the lanes
+//!   it changes answers. Horizon and settlement evaluations are counted as
+//!   leaves, not nodes.
 //! - The clock is read once per 64 units of work.
 //! - No Pass default: the fallback is the best static placement.
 //! - Board identity is a 128-bit incremental Zobrist pair, independent of
@@ -14,16 +15,41 @@
 //!   full 128-bit position key. Terminal entries are reused at any depth,
 //!   horizon entries at any shallower depth, and cutoffs apply on every
 //!   window. Certified spreads rebuild their line from exact re-searches.
-use super::{Generated, Move, Moves, OutWitness, Position, square_hash};
-use crate::movegen::{Action, Hand, Kwg, Prepared, Supply};
+use crate::movegen::{Action, Kwg, Prepared};
 use crate::player::{View, count};
 use std::{
     cmp::Ordering,
-    collections::HashMap,
-    rc::Rc,
     sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
     time::Instant,
 };
+
+mod board;
+#[cfg(test)]
+mod cost;
+mod last;
+mod leaves;
+mod lists;
+mod look;
+mod replies;
+mod rows;
+mod shelf;
+mod spell;
+mod table;
+mod tiles;
+mod wait;
+mod walk;
+pub(in crate::player) use board::{Mark, Plate};
+use board::{Witness, position_key};
+use last::{Answer, Last};
+pub(in crate::player) use leaves::{Leaves, cool};
+use lists::{Generated, Lists};
+use look::Look;
+use replies::Replies;
+use table::{Hit, SharedTable};
+pub use table::Table;
+pub(in crate::player) use {lists::fast, rows::Rows, spell::Speller, tiles::{BLANKS, Play, Pool, Position}, walk::beside};
+use tiles::{Move, Row, actions};
+use wait::Wait;
 
 #[derive(Debug, Clone)]
 pub struct Solution {
@@ -46,20 +72,39 @@ pub struct Solution {
     pub exhausted: bool,
     /// `pv` replays a certified spread to settlement.
     pub pv_complete: bool,
-    /// Work counters: list cache hits, full generations, generated rows,
-    /// lane walks, lane cache hits, nanoseconds spent generating, table probes,
-    /// table hits that returned a value.
+    /// Work counters: generations cut short, whole generations, their rows,
+    /// lane walks, lanes from the shelf, lanes from the mover's last
+    /// position, table probes, table hits that returned a value.
     pub stats: [u64; 8],
     /// Microseconds (threaded WDL only): the latest search thread's return
     /// past `deadline`, the longest time any thread spent releasing its
     /// solver, the end of the whole call past `deadline`, the latest a thread
     /// noticed the deadline past it, and the longest a thread took from
     /// noticing to returning.
-    pub lag_us: [u64; 6],
+    pub lag_us: [u64; 5],
 }
 
 /// How far above beta the mover must be before placing more tiles comes first.
 const FAST_OUT_MARGIN: i32 = 1;
+/// In a proof also a move that puts the mover this far above beta: its
+/// refutation is smaller than the best-scoring move's.
+const FAST_OUT_LEAD: i32 = 8;
+
+/// Moves a position must still have for a look at what follows a reply.
+const WORTH: usize = 3;
+/// Replies looked at for one position.
+const LOOKS: usize = 2;
+
+/// What a glance at the next moves found.
+enum Glance {
+    Try(Move),
+    Done,
+    Stop,
+}
+
+/// Give a capped proof up when it looks this many times larger than what is
+/// left for it.
+const TOO_LARGE: f64 = 3.;
 
 /// Releases a busy claim when its node returns, including on abort.
 struct Claim<'a>(Option<&'a std::sync::atomic::AtomicU64>);
@@ -71,479 +116,42 @@ impl Drop for Claim<'_> {
     }
 }
 
-/// A board with a 128-bit incremental Zobrist identity.
-pub(crate) struct Plate<'k> {
-    tiles: [u8; 225],
-    prepared: Box<Prepared<'k>>,
-    lane_ids: [[u64; 2]; 30],
-    h: [u64; 2],
-    undo: Vec<(u16, crate::movegen::Cell)>,
-    /// The last placement, whose cells and lane keys are not yet updated. A
-    /// child answered by the table or the move cache never reads them.
-    pending: Option<[u16; 7]>,
+/// When the search must end. Sticky once it has.
+struct Clock<'k> {
+    deadline: Instant,
+    /// Flags that end the search as the deadline does.
+    stops: [Option<&'k AtomicBool>; 3],
+    ticks: u32,
+    out_of_time: bool,
+    /// When the clock or a stop flag ended the search.
+    noticed: Option<Instant>,
 }
 
-struct PlateMark {
-    h: [u64; 2],
-    lanes: [[u64; 2]; 30],
-    changes: usize,
-}
-
-fn square_keys(q: usize, t: u8) -> [u64; 2] {
-    [square_hash(q, t), square_hash(q + 1024, t ^ 0x5a)]
-}
-
-impl Plate<'_> {
-    fn pop(&mut self, slots: &[u16; 7], mark: PlateMark) {
-        for (square, _) in crate::lanes::placed_tiles(slots) {
-            self.tiles[square] = 0;
-        }
-        for (index, cell) in self.undo.drain(mark.changes..) {
-            let i = index as usize;
-            self.prepared.cells[i / 225][i % 225] = cell;
-        }
-        self.h = mark.h;
-        self.lane_ids = mark.lanes;
-        self.pending = None;
-    }
-}
-
-/// Content identity of a lane: the XOR over its 15 cells of a key salted
-/// by lane and position (premium squares differ by lane). Pushes update it
-/// from the changed cells only. Revisits, re-searches and transpositions
-/// share it.
-fn cell_key(lane: usize, position: usize, c: crate::movegen::Cell) -> [u64; 2] {
-    let word = u64::from(c.tile)
-        | u64::from(c.anchor) << 8
-        | u64::from(c.cross) << 9
-        | u64::from(c.cross_score) << 16
-        | u64::from(c.mask) << 32;
-    let salt = (lane * 16 + position + 1) as u64;
-    [
-        fmix(word ^ salt.wrapping_mul(0x9e3779b97f4a7c15)),
-        fmix(word.rotate_left(17) ^ salt.wrapping_mul(0xd6e8feb86659fd93) ^ 0x2545_f491_4f6c_dd1d),
-    ]
-}
-
-fn lane_key(prepared: &Prepared, lane: usize) -> [u64; 2] {
-    let axis = usize::from(lane >= 15);
-    let mut k = [0, 0];
-    for position in 0..15 {
-        let q = if axis == 1 {
-            position * 15 + lane - 15
-        } else {
-            lane * 15 + position
-        };
-        let c = cell_key(lane, position, prepared.cells[axis][q]);
-        k[0] ^= c[0];
-        k[1] ^= c[1];
-    }
-    k
-}
-
-/// Multiplicative hashing for keys that are already well mixed.
-#[derive(Default, Clone, Copy)]
-struct Fast(u64);
-impl std::hash::Hasher for Fast {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(u64::from(b));
-        }
-    }
-    fn write_u8(&mut self, n: u8) {
-        self.write_u64(u64::from(n));
-    }
-    fn write_u32(&mut self, n: u32) {
-        self.write_u64(u64::from(n));
-    }
-    fn write_usize(&mut self, n: usize) {
-        self.write_u64(n as u64);
-    }
-    fn write_u64(&mut self, n: u64) {
-        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517cc1b727220a95);
-    }
-}
-type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<Fast>>;
-
-fn fmix(mut x: u64) -> u64 {
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xff51afd7ed558ccd);
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xc4ceb9fe1a85ec53);
-    x ^ (x >> 33)
-}
-
-/// Board identity, both racks, the mover and the scoreless count.
-fn position_key(h: [u64; 2], s: &Position) -> [u64; 2] {
-    let mut k = h;
-    for i in 0..3 {
-        let p = u64::from(s.racks[0].planes[i]) | u64::from(s.racks[1].planes[i]) << 32;
-        k[0] = fmix(k[0] ^ p.wrapping_add(0x9e3779b97f4a7c15u64.wrapping_mul(i as u64 + 1)));
-        k[1] = fmix(k[1].rotate_left(29) ^ p.wrapping_mul(0xd6e8feb86659fd93) ^ (i as u64 + 7));
-    }
-    let tail = (s.turn as u64) << 8 | u64::from(s.scoreless);
-    [
-        fmix(k[0] ^ tail ^ 0x51ed_270b),
-        fmix(k[1] ^ tail.wrapping_mul(0x94d049bb133111eb) ^ 0x1234_5678),
-    ]
-}
-
-#[derive(Clone, Copy)]
-struct Hit {
-    depth: usize,
-    swing: i32,
-    bound: Ordering, // Less = upper, Equal = exact, Greater = lower
-    first: (Action, i32),
-    horizon: bool,
-}
-
-#[derive(Clone, Copy, Default)]
-struct Slot {
-    key: [u64; 2],
-    swing: i32,
-    score: i32,
-    slots: [u16; 7],
-    depth: u16,
-    // Bits 0-1: 0 empty, 1 upper, 2 exact, 3 lower. Bit 2: horizon.
-    flags: u8,
-}
-
-impl Slot {
-    fn hit(&self) -> Hit {
-        Hit {
-            depth: usize::from(self.depth),
-            swing: self.swing,
-            bound: [
-                Ordering::Less,
-                Ordering::Less,
-                Ordering::Equal,
-                Ordering::Greater,
-            ][usize::from(self.flags & 3)],
-            first: (
-                if self.slots[0] == 0 {
-                    Action::Pass
-                } else {
-                    Action::Place(self.slots)
-                },
-                self.score,
-            ),
-            horizon: self.flags & 4 != 0,
-        }
-    }
-    fn of(key: [u64; 2], hit: Hit) -> Self {
-        Self {
-            key,
-            swing: hit.swing,
-            score: hit.first.1,
-            slots: match hit.first.0 {
-                Action::Place(slots) => slots,
-                _ => [0; 7],
-            },
-            depth: hit.depth.min(usize::from(u16::MAX)) as u16,
-            flags: match hit.bound {
-                Ordering::Less => 1,
-                Ordering::Equal => 2,
-                Ordering::Greater => 3,
-            } | if hit.horizon { 4 } else { 0 },
-        }
-    }
-    /// Terminal entries outrank any horizon entry.
-    fn priority(&self) -> u32 {
-        if self.flags & 4 == 0 {
-            u32::MAX
-        } else {
-            u32::from(self.depth)
-        }
-    }
-}
-
-impl Slot {
-    // Four words: key0 ^ d0 ^ d1, key1, d0, d1. A reader checks both key
-    // words against the data it read, so a slot torn by a concurrent writer
-    // reads as a miss. d0 holds swing (i16), score (u16), depth (u8), flags
-    // and the move's first 16 bits; d1 holds the rest of the move.
-    fn encode(&self) -> Option<[u64; 4]> {
-        let swing = i16::try_from(self.swing).ok()?;
-        let score = u16::try_from(self.score).ok()?;
-        let line = pack_line(&self.slots);
-        let d0 = u64::from(swing as u16)
-            | u64::from(score) << 16
-            | u64::from(self.depth.min(255)) << 32
-            | u64::from(self.flags) << 40
-            | ((line as u64) & 0xffff) << 48;
-        let d1 = (line >> 16) as u64;
-        Some([self.key[0] ^ d0 ^ d1, self.key[1], d0, d1])
-    }
-    fn decode(w: [u64; 4]) -> Option<Self> {
-        let flags = (w[2] >> 40) as u8;
-        (flags & 3 != 0).then(|| Self {
-            key: [w[0] ^ w[2] ^ w[3], w[1]],
-            swing: i32::from(w[2] as u16 as i16),
-            score: i32::from((w[2] >> 16) as u16),
-            slots: unpack_line(u128::from(w[2] >> 48) | u128::from(w[3]) << 16),
-            depth: u16::from((w[2] >> 32) as u8),
-            flags,
-        })
-    }
-}
-
-// A placement's tiles lie on one line in ascending square order. Pack the
-// first square (8 bits), the direction (1), the tile count (3), each tile's
-// low six slot bits (letter and blank) and each later tile's offset along
-// the line (4): at most 78 bits. A pass packs to zero.
-fn pack_line(slots: &[u16; 7]) -> u128 {
-    let n = slots.iter().take_while(|&&s| s != 0).count();
-    if n == 0 {
-        return 0;
-    }
-    let square = |s: u16| usize::from(s >> 6) - 1;
-    let first = square(slots[0]);
-    let vertical = n > 1 && square(slots[1]) - first >= 15;
-    let step = if vertical { 15 } else { 1 };
-    let mut line = first as u128 | u128::from(vertical) << 8 | (n as u128) << 9;
-    for (i, &s) in slots[..n].iter().enumerate() {
-        line |= u128::from(s & 63) << (12 + 6 * i);
-        if i > 0 {
-            line |= (((square(s) - first) / step) as u128) << (54 + 4 * (i - 1));
-        }
-    }
-    line
-}
-
-fn unpack_line(line: u128) -> [u16; 7] {
-    let mut slots = [0; 7];
-    let n = (line >> 9 & 7) as usize;
-    let first = (line & 255) as usize;
-    let step = if line >> 8 & 1 != 0 { 15 } else { 1 };
-    for (i, slot) in slots[..n].iter_mut().enumerate() {
-        let offset = if i == 0 { 0 } else { (line >> (54 + 4 * (i - 1)) & 15) as usize };
-        *slot = ((first + step * offset + 1) << 6) as u16 | (line >> (12 + 6 * i) & 63) as u16;
-    }
-    slots
-}
-
-/// Lock-free two-way buckets shared by the search threads. The first way
-/// keeps the deeper or terminal entry, the second takes the newcomer. A hit
-/// compares the full 128-bit key, so a torn or foreign slot is a miss.
-/// Two 32-byte ways in one cache line.
-#[repr(align(64))]
-struct Bucket([std::sync::atomic::AtomicU64; 8]);
-
-pub(crate) struct SharedTable {
-    buckets: Box<[Bucket]>,
-    mask: usize,
-    /// Move-list caches of finished solvers, reused by the next ones. Their
-    /// keys are full positions and lane contents, so they stay valid for any
-    /// root. Freeing them instead cost up to 0.9 s on 12 threads after a
-    /// clock-limited solve on the 60-second series, all on the turn clock.
-    parked: std::sync::Mutex<Vec<Parked>>,
-}
-
-/// A solver's move-list caches, between solvers.
-struct Caches {
-    moves: FastMap<([u64; 2], Hand, u8), Moves>,
-    move_order: std::collections::VecDeque<([u64; 2], Hand, u8)>,
-    cached_rows: usize,
-    lane_moves: FastMap<([u64; 2], Hand), std::ops::Range<usize>>,
-    lane_rows: Vec<(Action, i32, Hand)>,
-}
-
-struct Parked(Caches);
-// SAFETY: the only non-Send content is the `Rc` move lists. A solver parks
-// its caches when it is dropped, after its search has returned, so the cache
-// map holds every remaining clone of each list. The whole set then moves to
-// the next solver (possibly on another thread) and is never shared.
-unsafe impl Send for Parked {}
-
-/// Parked caches beyond this are freed.
-const MAX_PARKED: usize = 32;
-
-impl SharedTable {
-    /// Sized to the expected number of searched positions; zeroed pages are
-    /// mapped lazily, so an unused table costs nothing.
-    fn for_budget(deadline: Instant, node_cap: u64, threads: usize) -> Self {
-        let ms = deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis() as u64;
-        let expected = node_cap
-            .min(ms.saturating_mul(400))
-            .saturating_mul(threads as u64);
-        Self::new((expected / 2).next_power_of_two().clamp(1 << 12, 1 << 20) as usize)
-    }
-    fn new(buckets: usize) -> Self {
-        let layout = std::alloc::Layout::array::<Bucket>(buckets).expect("table size");
-        // SAFETY: Bucket is a nonzero-size array of atomics, for which all
-        // zero bits are a valid value; the slice owns the whole allocation.
-        let buckets_box = unsafe {
-            let ptr = std::alloc::alloc_zeroed(layout) as *mut Bucket;
-            if ptr.is_null() {
-                std::alloc::handle_alloc_error(layout);
-            }
-            Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, buckets))
-        };
-        Self {
-            buckets: buckets_box,
-            mask: buckets - 1,
-            parked: Default::default(),
-        }
-    }
-    fn load(bucket: &Bucket, way: usize) -> Option<Slot> {
-        let w: [u64; 4] = std::array::from_fn(|i| bucket.0[4 * way + i].load(AtomicOrdering::Relaxed));
-        Slot::decode(w)
-    }
-    fn get(&self, key: [u64; 2]) -> Option<Hit> {
-        let bucket = &self.buckets[key[0] as usize & self.mask];
-        (0..2)
-            .find_map(|way| Self::load(bucket, way).filter(|s| s.key == key))
-            .map(|s| s.hit())
-    }
-    fn insert(&self, key: [u64; 2], hit: Hit) {
-        let slot = Slot::of(key, hit);
-        let bucket = &self.buckets[key[0] as usize & self.mask];
-        let ways = [Self::load(bucket, 0), Self::load(bucket, 1)];
-        let store = |way: usize, slot: &Slot| {
-            // Values outside 16 bits cannot occur in an endgame; such a
-            // slot would simply not be stored.
-            if let Some(words) = slot.encode() {
-                #[cfg(debug_assertions)]
-                {
-                    let back = Slot::decode(words).expect("stored slot is empty");
-                    assert_eq!(
-                        (back.key, back.swing, back.score, back.slots, back.depth, back.flags),
-                        (slot.key, slot.swing, slot.score, slot.slots, slot.depth.min(255), slot.flags),
-                    );
-                }
-                for (i, w) in words.into_iter().enumerate() {
-                    bucket.0[4 * way + i].store(w, AtomicOrdering::Relaxed);
+impl Clock<'_> {
+    /// Sticky once the deadline passes; reads the clock once per 64 calls.
+    fn expired(&mut self) -> bool {
+        if !self.out_of_time {
+            self.ticks = self.ticks.wrapping_add(1);
+            if self.ticks & 63 == 0 {
+                let now = Instant::now();
+                if now >= self.deadline || self.stops.iter().flatten().any(|f| f.load(AtomicOrdering::Relaxed)) || crate::player::published::answered() {
+                    self.out_of_time = true;
+                    self.noticed = Some(now);
                 }
             }
-        };
-        if let Some(i) = (0..2).find(|&i| ways[i].is_some_and(|s| s.key == key)) {
-            // Keep a terminal entry over a horizon one, and an exact terminal value always.
-            let old = ways[i].unwrap();
-            if old.flags & 4 == 0 && (slot.flags & 4 != 0 || old.flags & 3 == 2) {
-                return;
-            }
-            store(i, &slot);
-        } else if ways[0].is_none_or(|old| slot.priority() >= old.priority()) {
-            if let Some(old) = ways[0] {
-                store(1, &old);
-            }
-            store(0, &slot);
-        } else {
-            store(1, &slot);
         }
+        self.out_of_time
+    }
+
+    /// Reads the clock at the next `expired` rather than up to 64 later.
+    fn check_next(&mut self) {
+        self.ticks |= 63;
     }
 }
 
-/// A table that outlives single solves: callers solving many related
-/// positions (each draw and move of a last-draw search) share one, from any
-/// number of threads. Entries are keyed by full positions, so they are
-/// valid for every root.
-pub struct Table(SharedTable);
-
-impl Table {
-    /// `buckets` is rounded up to a power of two; two entries per bucket.
-    pub fn new(buckets: usize) -> Self {
-        Self(SharedTable::new(buckets.next_power_of_two().max(1 << 12)))
-    }
-
-    /// Forget every entry. Entries stay valid across roots, but a table kept
-    /// for many games would fill its first ways with old terminal entries.
-    pub fn clear(&self) {
-        for w in self.0.buckets.iter().flat_map(|b| b.0.iter()) {
-            w.store(0, AtomicOrdering::Relaxed);
-        }
-    }
-}
-
-/// One worker's solver for many separate short solves. Each result depends
-/// only on the position and the node cap, never on what this worker solved
-/// before, so a search that spreads its solves over any number of workers
-/// gets the same answers. What is kept between solves holds complete move
-/// lists by lane, which no result depends on.
-pub(in crate::player) struct Leaves<'k> {
-    kwg: &'k Kwg,
-    // Always there until drop, which returns it to `IDLE`.
-    table: Option<SharedTable>,
-    /// The most buckets a solve of this worker used.
-    used: usize,
-}
-
-/// Tables of finished workers with the lexicon their lane lists were made
-/// from, for the next search. One that has grown is freed instead, by a
-/// thread of its own: nothing is freed on a turn's clock, and a long session
-/// keeps at most 10 MB or so a table.
-static IDLE: std::sync::Mutex<Vec<([u8; 32], SharedTable)>> = std::sync::Mutex::new(Vec::new());
-
-impl Drop for Leaves<'_> {
-    fn drop(&mut self) {
-        let Some(mut table) = self.table.take() else { return };
-        let caches = table.parked.get_mut().unwrap_or_else(|p| p.into_inner());
-        if self.used <= Self::KEPT && caches.iter().all(|Parked(c)| c.lane_rows.capacity() <= Self::KEPT) {
-            let mut idle = IDLE.lock().unwrap_or_else(|p| p.into_inner());
-            if idle.len() < MAX_PARKED {
-                idle.push((self.kwg.sha256(), table));
-                return;
-            }
-        }
-        // Without a thread to spare the closure, and the table, end here.
-        let _ = std::thread::Builder::new().spawn(move || drop(table));
-    }
-}
-
-impl<'k> Leaves<'k> {
-    /// The most buckets a solve uses (16 MB; pages are mapped when touched).
-    const BUCKETS: usize = 1 << 18;
-    /// The most buckets, and the most lane rows, of a table that is kept:
-    /// about 4 MB each.
-    const KEPT: usize = 1 << 16;
-    /// Lists and rows of the move and lane caches: about 10 MB each.
-    const ROOM: [usize; 2] = [1 << 14, 1 << 18];
-
-    pub(in crate::player) fn new(kwg: &'k Kwg) -> Self {
-        let mut idle = IDLE.lock().unwrap_or_else(|p| p.into_inner());
-        let table = idle.iter().position(|(sha, _)| *sha == kwg.sha256()).map(|i| idle.swap_remove(i).1);
-        drop(idle);
-        Self { kwg, table: Some(table.unwrap_or_else(|| SharedTable::new(Self::BUCKETS))), used: 0 }
-    }
-
-    fn forget(&mut self, cap: u64) -> &SharedTable {
-        let table = self.table.as_mut().expect("a table until drop");
-        // Two entries a bucket and at most one a node.
-        let buckets = (cap.min(Self::BUCKETS as u64) as usize).next_power_of_two().clamp(1 << 8, Self::BUCKETS);
-        table.mask = buckets - 1;
-        self.used = self.used.max(buckets);
-        for w in table.buckets[..buckets].iter_mut().flat_map(|b| b.0.iter_mut()) {
-            *w.get_mut() = 0;
-        }
-        for Parked(c) in table.parked.get_mut().unwrap_or_else(|p| p.into_inner()) {
-            c.moves.clear();
-            c.move_order.clear();
-            c.cached_rows = 0;
-        }
-        table
-    }
-
-    /// The match result under `cap` nodes, without a principal variation.
-    /// `prepared` holds the view's cells. None when `deadline` or a stop cut
-    /// the solve: only a finished one is a function of its inputs.
-    pub(in crate::player) fn solve(
-        &mut self, view: &View, prepared: &Prepared<'k>, cap: u64, deadline: Instant, stops: [Option<&'k AtomicBool>; 3],
-    ) -> Option<Solution> {
-        let kwg = self.kwg;
-        let mut solver = Solver::new(kwg, deadline, self.forget(cap), None, None);
-        solver.stops = stops;
-        solver.prepared = Some(prepared.clone());
-        solver.room = Self::ROOM;
-        solver.pv_within_deadline = true;
-        solver.pv_node_limit = Some(0);
-        let solution = solver.wdl(view, cap);
-        (!solver.out_of_time).then_some(solution)
-    }
+/// The pool of an empty-bag root: both racks.
+fn pool_of(view: &View) -> Pool {
+    Pool::new(&std::array::from_fn(|t| view.rack[t] + view.unseen[t]))
 }
 
 /// `solve_wdl` on one thread with a caller-owned table.
@@ -554,7 +162,7 @@ pub fn solve_wdl_in(
     deadline: Instant,
     node_cap: u64,
 ) -> Solution {
-    Solver::new(kwg, deadline, &table.0, None, None).wdl(view, node_cap)
+    Solver::new(kwg, &pool_of(view), deadline, &table.0, None, None).wdl(view, node_cap)
 }
 
 /// `solve_wdl_in` that also ends when `stop` is set, as at `deadline`.
@@ -566,7 +174,7 @@ pub fn solve_wdl_stop_in(
     node_cap: u64,
     stop: &AtomicBool,
 ) -> Solution {
-    Solver::new(kwg, deadline, &table.0, Some(stop), None).wdl(view, node_cap)
+    Solver::new(kwg, &pool_of(view), deadline, &table.0, Some(stop), None).wdl(view, node_cap)
 }
 
 /// Certify win, draw or loss. `node_cap` of `u64::MAX` means clock only.
@@ -579,7 +187,8 @@ pub fn solve_wdl(kwg: &Kwg, view: &View, deadline: Instant, node_cap: u64) -> So
 #[cfg(test)]
 pub(crate) fn spread_without_line(kwg: &Kwg, view: &View, until: Instant, nodes: u64) -> Solution {
     let table = Table::new(1 << 16);
-    let mut solver = Solver::new(kwg, until, &table.0, None, None);
+    let pool = pool_of(view);
+    let mut solver = Solver::new(kwg, &pool, until, &table.0, None, None);
     solver.pv_node_limit = Some(0);
     solver.spread(view, nodes)
 }
@@ -591,7 +200,8 @@ pub fn fixed_in(table: &Table, kwg: &Kwg, view: &View, until: Instant, nodes: u6
 
 /// `fixed_in`, which also ends when `stop` is set.
 pub fn fixed_stop_in(table: &Table, kwg: &Kwg, view: &View, until: Instant, nodes: u64, spread: bool, stop: Option<&AtomicBool>) -> Solution {
-    let mut solver = Solver::new(kwg, until, &table.0, stop, None);
+    let pool = pool_of(view);
+    let mut solver = Solver::new(kwg, &pool, until, &table.0, stop, None);
     solver.pv_within_deadline = true;
     solver.pv_node_limit = Some(nodes);
     if spread { solver.spread(view,nodes) } else { solver.wdl(view,nodes) }
@@ -668,21 +278,22 @@ pub fn solve_spread_in(
     deadline: Instant,
     node_cap: u64,
 ) -> Solution {
-    Solver::new(kwg, deadline, &table.0, None, None).spread(view, node_cap)
+    Solver::new(kwg, &pool_of(view), deadline, &table.0, None, None).spread(view, node_cap)
 }
 
 /// One collection budget including PV extraction. A short WDL probe gives
 /// coverage diagnostics even when exact spread cannot finish.
 pub fn solve_training_in(table: &Table, kwg: &Kwg, view: &View, deadline: Instant) -> Solution {
     let wdl_until = deadline.min(Instant::now() + std::time::Duration::from_millis(12));
-    let mut probe = Solver::new(kwg, wdl_until, &table.0, None, None);
+    let pool = pool_of(view);
+    let mut probe = Solver::new(kwg, &pool, wdl_until, &table.0, None, None);
     probe.pv_within_deadline = true;
     let wdl = probe.wdl(view, u64::MAX);
     drop(probe);
     if wdl.pv_complete || Instant::now() >= deadline {
         return wdl;
     }
-    let mut solver = Solver::new(kwg, deadline, &table.0, None, None);
+    let mut solver = Solver::new(kwg, &pool, deadline, &table.0, None, None);
     solver.pv_within_deadline = true;
     let mut exact = solver.spread(view, u64::MAX);
     exact.wdl = exact.wdl.or(wdl.wdl);
@@ -716,8 +327,9 @@ fn wdl_threads(
     node_cap: u64,
     threads: usize,
 ) -> Solution {
+    let pool = &pool_of(view);
     if threads <= 1 {
-        return Solver::new(kwg, deadline, table, None, None).wdl(view, node_cap);
+        return Solver::new(kwg, pool, deadline, table, None, None).wdl(view, node_cap);
     }
     let past = |t: Instant| t.saturating_duration_since(deadline).as_micros() as u64;
     let stop = AtomicBool::new(false);
@@ -725,13 +337,13 @@ fn wdl_threads(
         (0..1 << 16).map(|_| Default::default()).collect();
     // Search, then free the solver; report when each happened.
     let run = |stop: &AtomicBool, busy: &[std::sync::atomic::AtomicU64]| {
-        let mut solver = Solver::new(kwg, deadline, table, Some(stop), Some(busy));
+        let mut solver = Solver::new(kwg, pool, deadline, table, Some(stop), Some(busy));
         let r = solver.wdl(view, node_cap);
         let returned = Instant::now();
         if r.wdl.is_some() || crate::player::published::answered() {
             stop.store(true, AtomicOrdering::Relaxed);
         }
-        let noticed = (solver.noticed, solver.longest_clear);
+        let noticed = solver.clock.noticed;
         drop(solver);
         (r, returned, returned.elapsed(), noticed)
     };
@@ -740,13 +352,12 @@ fn wdl_threads(
         let helpers: Vec<_> = (1..threads)
             .map(|_| scope.spawn(move || run(stop, busy)))
             .collect();
-        let (mut result, mut last, mut free, (noticed, mut clear)) = run(stop, busy);
+        let (mut result, mut last, mut free, noticed) = run(stop, busy);
         let mut late = noticed.map_or(0, past);
         let mut unwind = noticed.map_or(0, |n| last.saturating_duration_since(n).as_micros() as u64);
         let (mut nodes, mut leaves) = (result.nodes, result.leaves);
         for h in helpers {
-            let (r, returned, freed, (noticed, cleared)) = h.join().expect("search thread");
-            clear = clear.max(cleared);
+            let (r, returned, freed, noticed) = h.join().expect("search thread");
             nodes += r.nodes;
             leaves += r.leaves;
             last = last.max(returned);
@@ -759,7 +370,7 @@ fn wdl_threads(
         }
         result.nodes = nodes;
         result.leaves = leaves;
-        result.lag_us = [past(last), free.as_micros() as u64, 0, late, unwind, clear.as_micros() as u64];
+        result.lag_us = [past(last), free.as_micros() as u64, 0, late, unwind];
         result
     });
     result.lag_us[2] = past(Instant::now());
@@ -771,377 +382,122 @@ fn wdl_threads(
 /// Certify the exact final spread (which also certifies WDL).
 pub fn solve_spread(kwg: &Kwg, view: &View, deadline: Instant, node_cap: u64) -> Solution {
     let table = SharedTable::for_budget(deadline, node_cap, 1);
-    Solver::new(kwg, deadline, &table, None, None).spread(view, node_cap)
+    Solver::new(kwg, &pool_of(view), deadline, &table, None, None).spread(view, node_cap)
 }
 
 pub(crate) struct Solver<'k> {
     kwg: &'k Kwg,
+    pool: &'k Pool,
     table: &'k SharedTable,
-    /// Flags that end the search as the deadline does.
-    stops: [Option<&'k AtomicBool>; 3],
-    /// The root's cells, when the caller has them.
-    prepared: Option<Prepared<'k>>,
     // Positions other searchers are expanding, by key; shared with them.
     busy: Option<&'k [std::sync::atomic::AtomicU64]>,
-    order_bufs: Vec<Vec<usize>>,
-    moves: FastMap<([u64; 2], Hand, u8), Moves>,
-    // Keys of `moves` in insertion order, for eviction.
-    move_order: std::collections::VecDeque<([u64; 2], Hand, u8)>,
-    cached_rows: usize,
-    lane_moves: FastMap<([u64; 2], Hand), std::ops::Range<usize>>,
-    lane_rows: Vec<(Action, i32, Hand)>,
-    lane_scratch: Vec<(Action, i32, Hand)>,
-    /// The most lists and rows kept: the lane cache holds twice as
-    /// many lists.
-    room: [usize; 2],
-    deadline: Instant,
+    /// By ply, moves put off because another searcher is in them.
+    order_bufs: Vec<Vec<Move>>,
+    /// By ply, what the other side's last tile can do.
+    lasts: Vec<Last>,
+    /// By ply, what refuted the moves before.
+    replies: Vec<Replies>,
+    /// By ply, what the mover has after some of those.
+    looks: Vec<Vec<Look>>,
+    /// By ply, what the mover has while the last tile waits.
+    waits: Vec<Wait>,
+    /// Looks to use again.
+    spare: Vec<Look>,
+    /// The proof's line: moves done, moves, nodes when the current one began.
+    path: Vec<(u32, u32, u64)>,
+    /// Nodes when this proof attempt began and when its size is next guessed.
+    began: u64,
+    guess_at: u64,
+    hopeless: bool,
+    /// Whether to give up proofs far too large for their cap.
+    guesses: bool,
+    lists: Lists,
+    clock: Clock<'k>,
     pv_within_deadline: bool,
     pv_node_limit: Option<u64>,
-    pv: Vec<Vec<(Action, i32)>>,
+    pv: Vec<Vec<Row>>,
+    /// The line of the last whole iteration, tried first by the next search.
+    hint: Vec<Row>,
     horizon_visits: u64,
     nodes: u64,
     leaves: u64,
     cap: u64,
-    ticks: u32,
-    out_of_time: bool,
-    /// When the clock or the stop flag ended the search.
-    noticed: Option<Instant>,
-    longest_clear: std::time::Duration,
-    stats: [u64; 8],
-    // Reused generation buffers: rows and their sort keys.
-    gen_moves: Vec<Move>,
-    gen_keys: Vec<u64>,
-}
-
-impl Drop for Solver<'_> {
-    fn drop(&mut self) {
-        let caches = Caches {
-            moves: std::mem::take(&mut self.moves),
-            move_order: std::mem::take(&mut self.move_order),
-            cached_rows: self.cached_rows,
-            lane_moves: std::mem::take(&mut self.lane_moves),
-            lane_rows: std::mem::take(&mut self.lane_rows),
-        };
-        if let Ok(mut parked) = self.table.parked.lock()
-            && parked.len() < MAX_PARKED
-        {
-            parked.push(Parked(caches));
-        }
-    }
+    /// Table probes, and hits that returned a value.
+    probes: [u64; 2],
 }
 
 impl<'k> Solver<'k> {
     fn new(
         kwg: &'k Kwg,
+        pool: &'k Pool,
         deadline: Instant,
         table: &'k SharedTable,
         stop: Option<&'k AtomicBool>,
         busy: Option<&'k [std::sync::atomic::AtomicU64]>,
     ) -> Self {
-        let caches = table
-            .parked
-            .lock()
-            .ok()
-            .and_then(|mut p| p.pop())
-            .map_or_else(
-                || Caches {
-                    moves: FastMap::default(),
-                    move_order: Default::default(),
-                    cached_rows: 0,
-                    lane_moves: FastMap::default(),
-                    lane_rows: Vec::new(),
-                },
-                |p| p.0,
-            );
+        Self::with(Lists::new(kwg, pool), kwg, pool, deadline, table, [stop, None, None], busy)
+    }
+
+    /// `new` with the buffers of an earlier solver of this pool.
+    fn with(
+        lists: Lists,
+        kwg: &'k Kwg,
+        pool: &'k Pool,
+        deadline: Instant,
+        table: &'k SharedTable,
+        stops: [Option<&'k AtomicBool>; 3],
+        busy: Option<&'k [std::sync::atomic::AtomicU64]>,
+    ) -> Self {
         Self {
             kwg,
+            pool,
             table,
-            stops: [stop, None, None],
-            prepared: None,
             busy,
             order_bufs: Vec::new(),
-            moves: caches.moves,
-            move_order: caches.move_order,
-            cached_rows: caches.cached_rows,
-            lane_moves: caches.lane_moves,
-            lane_rows: caches.lane_rows,
-            lane_scratch: Vec::new(),
-            room: [1 << 15, 1 << 21],
-            deadline,
+            lasts: Vec::new(),
+            replies: Vec::new(),
+            looks: Vec::new(),
+            waits: Vec::new(),
+            spare: Vec::new(),
+            path: Vec::new(),
+            began: 0,
+            guess_at: u64::MAX,
+            hopeless: false,
+            guesses: false,
+            lists,
+            clock: Clock { deadline, stops, ticks: 0, out_of_time: false, noticed: None },
             pv_within_deadline: false,
             pv_node_limit: None,
             pv: Vec::new(),
+            hint: Vec::new(),
             horizon_visits: 0,
             nodes: 0,
             leaves: 0,
             cap: u64::MAX,
-            ticks: 0,
-            out_of_time: false,
-            noticed: None,
-            longest_clear: Default::default(),
-            stats: [0; 8],
-            gen_moves: Vec::new(),
-            gen_keys: Vec::new(),
+            probes: [0; 2],
         }
-    }
-
-    fn root(&mut self, tiles: [u8; 225]) -> Plate<'k> {
-        let mut h = [0u64; 2];
-        for (q, &t) in tiles.iter().enumerate().filter(|(_, t)| **t != 0) {
-            let k = square_keys(q, t);
-            h[0] ^= k[0];
-            h[1] ^= k[1];
-        }
-        let prepared = Box::new(self.prepared.take().unwrap_or_else(|| Prepared::new(self.kwg, &tiles)));
-        Plate {
-            h,
-            tiles,
-            lane_ids: std::array::from_fn(|lane| lane_key(&prepared, lane)),
-            prepared,
-            undo: Vec::new(),
-            pending: None,
-        }
-    }
-
-    /// Places the tiles and updates the Zobrist identity. Cells and lane
-    /// keys follow in `settle`, only when a generation needs them.
-    fn push(&mut self, board: &mut Plate, slots: &[u16; 7]) -> PlateMark {
-        self.settle(board);
-        let mark = PlateMark {
-            h: board.h,
-            lanes: board.lane_ids,
-            changes: board.undo.len(),
-        };
-        for (q, t) in crate::lanes::placed_tiles(slots) {
-            debug_assert_eq!(board.tiles[q], 0);
-            board.tiles[q] = t;
-            let k = square_keys(q, t);
-            board.h[0] ^= k[0];
-            board.h[1] ^= k[1];
-        }
-        board.pending = Some(*slots);
-        mark
-    }
-
-    /// Brings the cells and lane keys up to date with the last placement.
-    fn settle(&self, board: &mut Plate) {
-        let Some(slots) = board.pending.take() else { return };
-        let slots = &slots;
-        let changes = board.undo.len();
-        let dirty = crate::lanes::update_cells_record(
-            self.kwg,
-            &board.tiles,
-            &mut board.prepared.cells,
-            slots,
-            |axis, q, old| board.undo.push(((axis * 225 + q) as u16, old)),
-        );
-        // Each changed cell is recorded once with its old value.
-        let _ = dirty;
-        for &(index, old) in &board.undo[changes..] {
-            let (axis, q) = (usize::from(index) / 225, usize::from(index) % 225);
-            let lane = crate::lanes::lane_of(axis, q);
-            let position = if axis == 0 { q % 15 } else { q / 15 };
-            let (a, b) = (
-                cell_key(lane, position, old),
-                cell_key(lane, position, board.prepared.cells[axis][q]),
-            );
-            board.lane_ids[lane][0] ^= a[0] ^ b[0];
-            board.lane_ids[lane][1] ^= a[1] ^ b[1];
-        }
-        #[cfg(test)]
-        for lane in 0..30 {
-            assert_eq!(
-                board.lane_ids[lane],
-                lane_key(&board.prepared, lane),
-                "incremental lane key"
-            );
-        }
-    }
-
-    /// Sticky once the deadline passes; reads the clock once per 64 calls.
-    fn expired(&mut self) -> bool {
-        if !self.out_of_time {
-            self.ticks = self.ticks.wrapping_add(1);
-            if self.ticks & 63 == 0 {
-                let now = Instant::now();
-                if now >= self.deadline || self.stops.iter().flatten().any(|f| f.load(AtomicOrdering::Relaxed)) || crate::player::published::answered() {
-                    self.out_of_time = true;
-                    self.noticed = Some(now);
-                }
-            }
-        }
-        self.out_of_time
     }
 
     fn stopped(&mut self) -> bool {
-        self.nodes >= self.cap || self.expired()
+        self.nodes >= self.cap || self.hopeless || self.clock.expired()
     }
 
-    /// `clock: false` generates regardless of the deadline (root fallback).
-    fn moves_for(
-        &mut self,
-        board: &mut Plate,
-        state: Position,
-        beta: i32,
-        leaf: bool,
-        clock: bool,
-    ) -> Option<Generated> {
-        let me = state.turn;
-        let key = (board.h, state.racks[me], state.racks[1 - me].points);
-        if let Some(moves) = self.moves.get(&key) {
-            self.stats[0] += 1;
-            return Some(Generated::Moves(Rc::clone(moves)));
-        }
-        self.stats[1] += 1;
-        self.settle(board);
-        let started = Instant::now();
-        let mut rows = std::mem::take(&mut self.gen_moves);
-        let mut keys = std::mem::take(&mut self.gen_keys);
-        rows.clear();
-        keys.clear();
-        let result = self.generate(board, state, beta, leaf, clock, &mut rows, &mut keys);
-        // A full generation can take milliseconds on a cold cache, so the
-        // next clock check comes right after one rather than 64 ticks later.
-        self.ticks |= 63;
-        if let Some(Generated::Moves(moves)) = &result {
-            self.stats[2] += moves.len() as u64;
-            self.stats[5] += started.elapsed().as_nanos() as u64;
-            // Evict the oldest lists one at a time. Clearing the whole cache
-            // at once freed up to 2M rows in one step and kept a thread off
-            // the clock for up to 0.33 s on the 60-second series.
-            let t = Instant::now();
-            while self.moves.len() >= self.room[0] || self.cached_rows + moves.len() > self.room[1] {
-                let Some(old) = self.move_order.pop_front() else { break };
-                if let Some(list) = self.moves.remove(&old) {
-                    self.cached_rows -= list.len();
-                }
+    /// Whether the proof on the line looks far larger than what is left for
+    /// it. Either the side to move at the root loses, and all moves at every
+    /// other ply have to be answered, or it wins with the move being tried.
+    fn beyond(&self) -> bool {
+        (0..2).all(|class| {
+            let from = if class == 0 { self.began } else { self.path[0].2 };
+            let (mut share, mut done) = (1f64, 0f64);
+            for &(at, of, _) in self.path.iter().skip(class).step_by(2) {
+                let of = f64::from(of.max(1));
+                done += share * f64::from(at) / of;
+                share /= of;
             }
-            self.longest_clear = self.longest_clear.max(t.elapsed());
-            self.cached_rows += moves.len();
-            self.move_order.push_back(key);
-            self.moves.insert(key, Rc::clone(moves));
-        }
-        self.gen_moves = rows;
-        self.gen_keys = keys;
-        result
-    }
-
-    /// Rows sort by settled order (descending), then generation order. Only
-    /// 8-byte keys are sorted; the rows are gathered once.
-    #[allow(clippy::too_many_arguments)]
-    fn generate(
-        &mut self,
-        board: &Plate,
-        state: Position,
-        beta: i32,
-        leaf: bool,
-        clock: bool,
-        moves: &mut Vec<Move>,
-        keys: &mut Vec<u64>,
-    ) -> Option<Generated> {
-        let me = state.turn;
-        let mut push = |order: i32, m: Move| {
-            keys.push(((0x7fff_ffff_i64 - i64::from(order)) as u64) << 32 | moves.len() as u64);
-            moves.push(m);
-        };
-        let prep = &board.prepared;
-        let opponent = i32::from(state.racks[1 - me].points);
-        let pass = Move {
-            row: (Action::Pass, 0),
-            swing: opponent - i32::from(state.racks[me].points),
-            leave: state.racks[me],
-        };
-        let cuts = |m: Move| {
-            (leaf || m.leave.natural_letters() == 0 || state.scoreless == 5 && m.row.1 == 0)
-                && state.spread + m.swing >= beta
-        };
-        if cuts(pass) {
-            return Some(Generated::Cutoff(pass));
-        }
-        push(0, pass);
-        let hand = state.racks[me];
-        if hand.planes[0].is_power_of_two() && hand.planes[1] | hand.planes[2] == 0 {
-            let tile = hand.planes[0].trailing_zeros() as u8 - 1;
-            if let Some(row) = prep.best_single_out(tile) {
-                let swing = row.1 + 2 * opponent;
-                let out = Move {
-                    row,
-                    swing,
-                    leave: Hand {
-                        planes: [0; 3],
-                        points: 0,
-                    },
-                };
-                if cuts(out) {
-                    return Some(Generated::Cutoff(out));
-                }
-                push(swing, out);
-            }
-        } else {
-            let mut best_out: Option<Move> = None;
-            for lane in 0..30 {
-                if clock && self.expired() {
-                    return None;
-                }
-                let rack = state.racks[me];
-                let key = (board.lane_ids[lane], rack);
-                let rows = if let Some(range) = self.lane_moves.get(&key) {
-                    self.stats[4] += 1;
-                    &self.lane_rows[range.clone()]
-                } else {
-                    self.stats[3] += 1;
-                    self.lane_scratch.clear();
-                    prep.walk_lane(lane, rack, |a, s, r| self.lane_scratch.push((a, s, r)));
-                    // A full cache starts over rather than freezing.
-                    if self.lane_moves.len() >= 2 * self.room[0]
-                        || self.lane_rows.len() + self.lane_scratch.len() > self.room[1]
-                    {
-                        let t = Instant::now();
-                        self.lane_moves.clear();
-                        self.lane_rows.clear();
-                        self.longest_clear = self.longest_clear.max(t.elapsed());
-                    }
-                    let start = self.lane_rows.len();
-                    self.lane_rows.extend_from_slice(&self.lane_scratch);
-                    self.lane_moves.insert(key, start..self.lane_rows.len());
-                    &self.lane_scratch[..]
-                };
-                for &(action, score, leave) in rows.iter() {
-                    let out = leave.natural_letters() == 0;
-                    let order = if out {
-                        score + 2 * opponent
-                    } else {
-                        score - i32::from(leave.points)
-                    };
-                    let m = Move {
-                        row: (action, score),
-                        swing: if out { order } else { order + opponent },
-                        leave,
-                    };
-                    if cuts(m) {
-                        return Some(Generated::Cutoff(m));
-                    }
-                    if out {
-                        if best_out.is_none_or(|old| {
-                            score > old.row.1 || score == old.row.1 && action < old.row.0
-                        }) {
-                            best_out = Some(m);
-                        }
-                    } else {
-                        push(order, m);
-                    }
-                }
-            }
-            if let Some(m) = best_out {
-                push(m.swing, m);
-            }
-        }
-        keys.sort_unstable();
-        let moves: Moves = keys
-            .iter()
-            .map(|&k| moves[(k & 0xffff_ffff) as usize])
-            .collect();
-        Some(Generated::Moves(moves))
+            let room = self.cap.saturating_sub(from) as f64;
+            let spent = self.nodes - from;
+            spent > 64 && spent as f64 > TOO_LARGE * room * done
+        })
     }
 
     fn visit<const PROOF: bool>(
@@ -1151,8 +507,8 @@ impl<'k> Solver<'k> {
         depth: usize,
         alpha: i32,
         beta: i32,
-        hint: &[(Action, i32)],
-    ) -> Option<(i32, Vec<(Action, i32)>)> {
+        hint: &[Row],
+    ) -> Option<(i32, Vec<Row>)> {
         let (value, first) = self.node::<PROOF>(board, state, depth, alpha, beta, hint, 0)?;
         let line = if PROOF || alpha + 1 == beta || self.pv[0].is_empty() {
             vec![first]
@@ -1160,6 +516,157 @@ impl<'k> Solver<'k> {
             self.pv[0].clone()
         };
         Some((value, line))
+    }
+
+    /// The next move that needs a position of its own. Those before it are
+    /// answered here: known outs or a known reply that leaves one tile
+    /// refute them, and `best` holds what they are worth at most.
+    #[allow(clippy::too_many_arguments)]
+    fn glance(
+        &mut self,
+        board: &mut Plate,
+        state: &Position,
+        list: usize,
+        alpha: i32,
+        replies: &Replies,
+        outs: &[Option<Witness>; 2],
+        looks: &mut Vec<Look>,
+        best: &mut (i32, Row),
+        index: &mut u32,
+    ) -> Glance {
+        let me = state.turn;
+        // The look whose reply is on the board.
+        let mut on: Option<(usize, Mark)> = None;
+        let found = loop {
+            let Some(m) = self.lists.next(self.pool, list) else { break Glance::Done };
+            if m.leave.is_empty() || (m.score == 0 && state.scoreless == 5) {
+                break Glance::Try(m);
+            }
+            let kept = 2 * i32::from(m.leave.points);
+            if let Some(upper) = outs.iter().flatten().find_map(|out| {
+                let upper = state.spread + m.score - out.score - kept;
+                (upper <= alpha && out.survives(m.play)).then_some(upper)
+            }) {
+                if self.clock.expired() {
+                    break Glance::Stop;
+                }
+                *index += 1;
+                if upper > best.0 {
+                    *best = (upper, m.row());
+                }
+                continue;
+            }
+            let child = state.after(m);
+            let Some(reply) = replies.after(m.play).filter(|r| r.leave.count() == 1 && (r.score != 0 || child.scoreless < 4)) else {
+                break Glance::Try(m);
+            };
+            let k = match looks.iter().position(|l| l.reply == reply.play) {
+                Some(k) => k,
+                None => {
+                    if looks.len() == LOOKS || self.lists.count(list) < WORTH {
+                        break Glance::Try(m);
+                    }
+                    if let Some((k, mark)) = on.take() {
+                        board.pop(looks[k].reply, mark);
+                    }
+                    let mark = board.push(reply.play);
+                    let mut racks = state.racks;
+                    racks[1 - me] = reply.leave;
+                    let here = Position { racks, turn: me, spread: 0, scoreless: 0 };
+                    if self.lists.moves_for(self.pool, board, &here, list + 2, i32::MAX, false, &mut self.clock, true).is_none() {
+                        board.pop(reply.play, mark);
+                        break Glance::Stop;
+                    }
+                    let mut look = self.spare.pop().unwrap_or_else(Look::new);
+                    look.read(self.pool, board, &self.lists, list + 2, &here, reply.play);
+                    looks.push(look);
+                    on = Some((looks.len() - 1, mark));
+                    looks.len() - 1
+                }
+            };
+            if on.as_ref().is_none_or(|o| o.0 != k) {
+                if let Some((k, mark)) = on.take() {
+                    board.pop(looks[k].reply, mark);
+                }
+                let mark = board.push(reply.play);
+                board.settle();
+                on = Some((k, mark));
+            }
+            self.nodes += 1;
+            if self.stopped() {
+                break Glance::Stop;
+            }
+            let so_far = state.spread + m.score - reply.score;
+            let most = looks[k].most(&mut self.lists, self.pool, board, list + 2, &m, i32::from(reply.leave.points), alpha - so_far);
+            let Some(most) = most else { break Glance::Try(m) };
+            self.leaves += 1;
+            *index += 1;
+            let value = so_far + most;
+            #[cfg(test)]
+            {
+                let next = child.after(Move { play: reply.play, score: reply.score, swing: 0, leave: reply.leave });
+                let mark = (!m.play.is_pass()).then(|| board.push(m.play));
+                self.lists.skip(list + 1);
+                let cap = std::mem::replace(&mut self.cap, u64::MAX);
+                let found = self.node::<true>(board, next, next.last_depth(), value, value + 1, &[], list + 1);
+                self.cap = cap;
+                if let Some(mark) = mark {
+                    board.pop(m.play, mark);
+                }
+                assert!(found.is_none_or(|(v, _)| v <= value), "a glance missed a play");
+            }
+            if value > best.0 {
+                *best = (value, m.row());
+            }
+        };
+        if let Some((k, mark)) = on {
+            board.pop(looks[k].reply, mark);
+        }
+        found
+    }
+
+    /// What `m` is worth at most, if that is no more than alpha: it leaves
+    /// two tiles against a last one that had no square.
+    fn wait(&mut self, board: &mut Plate, state: &Position, m: &Move, alpha: i32, list: usize, depth: usize) -> Option<i32> {
+        if m.leave.count() > 2 || depth < 3 {
+            return None;
+        }
+        let child = state.after(*m);
+        if child.scoreless >= 5 {
+            return None;
+        }
+        let next = child.after(Move { play: Play::PASS, score: 0, swing: 0, leave: child.racks[child.turn] });
+        let named = position_key(board.name_after(m.play), self.pool, &next);
+        if let Some(hit) = self.table.get(named).filter(|e| !e.horizon && e.bound != Ordering::Greater)
+            && next.spread + hit.swing <= alpha
+        {
+            return Some(next.spread + hit.swing);
+        }
+        let mut wait = std::mem::take(&mut self.waits[list - 1]);
+        if !wait.ready {
+            wait.read(&self.lists, list, state.racks[state.turn]);
+        }
+        self.nodes += 1;
+        let points = i32::from(state.racks[1 - state.turn].points);
+        let most = wait.most(&mut self.lists, self.pool, board, list + 2, m, points, alpha - next.spread);
+        self.waits[list - 1] = wait;
+        let value = next.spread + most?;
+        #[cfg(test)]
+        {
+            let mark = board.push(m.play);
+            self.lists.skip(list + 1);
+            let cap = std::mem::replace(&mut self.cap, u64::MAX);
+            let found = self.node::<true>(board, next, depth - 2, value, value + 1, &[], list + 1);
+            self.cap = cap;
+            board.pop(m.play, mark);
+            assert!(found.is_none_or(|(v, _)| v <= value), "a wait missed a play");
+        }
+        self.leaves += 1;
+        self.table.insert(
+            named,
+            Hit { depth: depth - 2, swing: value - next.spread, bound: Ordering::Less, first: (Play::PASS, 0), horizon: false },
+        );
+        Some(value)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1170,9 +677,9 @@ impl<'k> Solver<'k> {
         depth: usize,
         mut alpha: i32,
         beta: i32,
-        hint: &[(Action, i32)],
+        hint: &[Row],
         ply: usize,
-    ) -> Option<(i32, (Action, i32))> {
+    ) -> Option<(i32, Row)> {
         if self.stopped() {
             return None;
         }
@@ -1186,9 +693,9 @@ impl<'k> Solver<'k> {
         self.nodes += 1;
         let me = state.turn;
         let spread = state.spread;
-        let key = position_key(board.h, &state);
+        let key = position_key(board.name(), self.pool, &state);
         let entry = self.table.get(key);
-        self.stats[6] += 1;
+        self.probes[0] += 1;
         let original_alpha = alpha;
         let before = self.horizon_visits;
         // Terminal bounds hold at any depth. A horizon bound from an equal or
@@ -1200,80 +707,64 @@ impl<'k> Solver<'k> {
                 || (hit.bound == Greater && value >= beta)
                 || (hit.bound == Less && value <= alpha)
             {
-                self.stats[7] += 1;
+                self.probes[1] += 1;
                 self.horizon_visits += u64::from(hit.horizon);
                 return Some((value, hit.first));
             }
         }
-        let preferred = hint.first().copied().or_else(|| entry.map(|e| e.first));
-        let moves = match self.moves_for(board, state, beta, depth == 1, true)? {
-            Generated::Moves(rows) => rows,
-            Generated::Cutoff(m) => {
-                self.leaves += 1;
-                let horizon =
-                    m.leave.natural_letters() != 0 && !(state.scoreless == 5 && m.row.1 == 0);
-                self.horizon_visits += u64::from(horizon);
-                // Store settlements only: horizon leaf cutoffs are so numerous
-                // that they evict the proof's entries from the two-way table.
-                if !horizon {
-                    self.table.insert(
-                        key,
-                        Hit {
-                            depth,
-                            swing: m.swing,
-                            bound: Ordering::Greater,
-                            first: m.row,
-                            horizon,
-                        },
-                    );
-                }
-                if save_line {
-                    self.pv[ply].push(m.row);
-                }
-                return Some((spread + m.swing, m.row));
-            }
+        let alone = if state.racks[me].count() == 1 {
+            board.settle();
+            last::alone(board, self.pool, &state)
+        } else {
+            None
         };
-        if PROOF
-            && let Some(m) = moves.iter().find(|m| {
-                (m.leave.natural_letters() == 0 || (m.row.1 == 0 && state.scoreless == 5))
-                    && spread + m.swing >= beta
-            })
+        if let Some((value, play, score)) = alone {
+            self.leaves += 1;
+            self.table.insert(key, Hit { depth, swing: value - spread, bound: Ordering::Equal, first: (play, score), horizon: false });
+            if save_line {
+                self.pv[ply].push((play, score));
+            }
+            return Some((value, (play, score)));
+        }
+        let preferred = hint.first().copied().or_else(|| entry.map(|e| e.first));
+        // Ply 0 of the lists belongs to the callers of the search.
+        let list = ply + 1;
+        if let Generated::Cutoff(m) =
+            self.lists.moves_for(self.pool, board, &state, list, beta, depth == 1, &mut self.clock, true)?
         {
-            self.table.insert(
-                key,
-                Hit {
-                    depth,
-                    swing: m.swing,
-                    bound: Ordering::Greater,
-                    first: m.row,
-                    horizon: false,
-                },
-            );
-            return Some((spread + m.swing, m.row));
+            self.leaves += 1;
+            let horizon = !m.leave.is_empty() && !(state.scoreless == 5 && m.score == 0);
+            self.horizon_visits += u64::from(horizon);
+            // Store settlements only: horizon leaf cutoffs are so numerous
+            // that they evict the proof's entries from the two-way table.
+            if !horizon {
+                self.table.insert(
+                    key,
+                    Hit {
+                        depth,
+                        swing: m.swing,
+                        bound: Ordering::Greater,
+                        first: m.row(),
+                        horizon,
+                    },
+                );
+            }
+            if save_line {
+                self.pv[ply].push(m.row());
+            }
+            return Some((spread + m.swing, m.row()));
         }
         // Far above the window, ending the game sooner shrinks the opponent's
         // remaining turns: without a table or hint move, try the move that
         // places the most tiles first. Ordering only.
-        let first = preferred
-            .and_then(|p| moves.iter().position(|m| m.row == p))
-            .or_else(|| {
-                (spread >= beta.saturating_add(FAST_OUT_MARGIN)).then(|| {
-                    (0..moves.len())
-                        .max_by_key(|&i| {
-                            let tiles = match moves[i].row.0 {
-                                Action::Place(slots) => {
-                                    slots.iter().take_while(|&&x| x != 0).count()
-                                }
-                                _ => 0,
-                            };
-                            (tiles, moves[i].swing, std::cmp::Reverse(i))
-                        })
-                        .unwrap()
-                })
-            });
-        let ordered = first
-            .into_iter()
-            .chain((0..moves.len()).filter(|&i| Some(i) != first));
+        let least = if spread >= beta.saturating_add(FAST_OUT_MARGIN) {
+            Some(0)
+        } else if PROOF {
+            Some(beta.saturating_sub(spread).saturating_add(FAST_OUT_LEAD))
+        } else {
+            None
+        };
+        let mut first = self.lists.begin(self.pool, list, preferred, least);
         // Claim this position while it is expanded.
         let _claim = Claim(self.busy.and_then(|b| {
             let slot = &b[key[0] as usize & (b.len() - 1)];
@@ -1286,87 +777,197 @@ impl<'k> Solver<'k> {
             .is_ok()
             .then_some(slot)
         }));
+        let mut best = i32::MIN;
+        let mut first_row = (Play::PASS, 0);
+        if depth == 1 {
+            // Every move settles here, and none reaches beta.
+            let (count, open, top) = self.lists.settled(self.pool, list, state.scoreless == 5);
+            self.leaves += count + u64::from(first.is_some());
+            let ends = |m: &Move| m.leave.is_empty() || (m.score == 0 && state.scoreless == 5);
+            self.horizon_visits += u64::from(open || first.as_ref().is_some_and(|m| !ends(m)));
+            for m in first.take().into_iter().chain(top) {
+                if spread + m.swing > best {
+                    best = spread + m.swing;
+                    first_row = m.row();
+                }
+            }
+            if save_line {
+                self.pv[ply].push(first_row);
+            }
+        }
         if self.order_bufs.len() <= ply {
             self.order_bufs.resize_with(ply + 1, Vec::new);
         }
-        let mut order = std::mem::take(&mut self.order_bufs[ply]);
-        order.clear();
-        order.extend(ordered);
-        let limit = order.len();
-        let mut next = 0;
-        let mut best = i32::MIN;
-        let mut first_row = moves[0].row;
-        let mut outs: [Option<OutWitness>; 2] = [None, None];
-        let opponent_tiles: u32 = state.racks[1 - me]
-            .planes
-            .iter()
-            .enumerate()
-            .map(|(bit, plane)| plane.count_ones() << bit)
-            .sum();
-        while next < order.len() {
-            let (index, i) = (next, order[next]);
-            next += 1;
-            let m = moves[i];
-            let (action, score) = m.row;
-            let terminal = m.leave.natural_letters() == 0 || (score == 0 && state.scoreless == 5);
-            if index > 0
-                && index < limit
-                && !terminal
-                && depth > 1
-                && self.child_busy(board, &state, m)
-            {
-                order.push(i);
+        let mut put_off = std::mem::take(&mut self.order_bufs[ply]);
+        put_off.clear();
+        let mut again = 0;
+        let mut index = 0u32;
+        let mut outs: [Option<Witness>; 2] = [None, None];
+        let opponent_tiles = state.racks[1 - me].count();
+        if self.lasts.len() <= ply {
+            self.lasts.resize_with(ply + 1, Last::default);
+        }
+        let mut last = std::mem::take(&mut self.lasts[ply]);
+        last.clear();
+        if self.replies.len() <= ply {
+            self.replies.resize_with(ply + 1, Replies::default);
+        }
+        let mut replies = std::mem::take(&mut self.replies[ply]);
+        replies.clear();
+        if self.looks.len() <= ply {
+            self.looks.resize_with(ply + 1, Vec::new);
+        }
+        let mut looks = std::mem::take(&mut self.looks[ply]);
+        self.spare.append(&mut looks);
+        if self.waits.len() <= ply {
+            self.waits.resize_with(ply + 1, Wait::default);
+        }
+        self.waits[ply].ready = false;
+        if PROOF && self.guess_at != u64::MAX {
+            let of = self.lists.count(list) as u32 + u32::from(first.is_some());
+            self.path.truncate(ply);
+            self.path.resize(ply, (0, 1, self.nodes));
+            self.path.push((0, of, self.nodes));
+            if self.nodes >= self.guess_at {
+                self.guess_at = self.nodes + 32;
+                if self.beyond() {
+                    self.hopeless = true;
+                    return None;
+                }
+            }
+        }
+        while depth > 1 {
+            if index == 1 && opponent_tiles == 1 {
+                // The first did not do. Put away at once what leaves their
+                // best square standing and falls short by it.
+                let past = last.best(board, self.pool, &state).map(|out| (self.lists.refute(list, out, alpha, spread), out.score));
+                if let Some((Some((net, row)), score)) = past
+                    && spread + net - score > best
+                {
+                    best = spread + net - score;
+                    first_row = row;
+                }
+            }
+            let fresh = if PROOF && index > 0 && opponent_tiles > 1 {
+                let mut top = (best, first_row);
+                let found = self.glance(board, &state, list, alpha, &replies, &outs, &mut looks, &mut top, &mut index);
+                (best, first_row) = top;
+                match found {
+                    Glance::Try(m) => Some(m),
+                    Glance::Done => None,
+                    Glance::Stop => return None,
+                }
+            } else {
+                first.take().or_else(|| self.lists.next(self.pool, list))
+            };
+            let Some(m) = fresh.or_else(|| put_off.get(again).copied()) else { break };
+            again += usize::from(fresh.is_none());
+            index += 1;
+            let (play, score) = m.row();
+            let terminal = m.leave.is_empty() || (score == 0 && state.scoreless == 5);
+            let mut answer = if terminal {
+                Answer::Exact(spread + m.swing)
+            } else if opponent_tiles == 1 {
+                last.answer(board, self.pool, &state, &m, alpha)
+            } else {
+                Answer::Open
+            };
+            if matches!(answer, Answer::Stuck | Answer::Passed) {
+                if let Some(upper) = self.wait(board, &state, &m, alpha, list, depth) {
+                    answer = Answer::AtMost(upper);
+                } else if matches!(answer, Answer::Stuck) {
+                    answer = last.settled(board, self.pool, &state, &m, alpha);
+                }
+            }
+            if let Answer::AtMost(upper) = answer {
+                if self.clock.expired() {
+                    return None;
+                }
+                if upper > best {
+                    best = upper;
+                    first_row = m.row();
+                }
                 continue;
             }
-            let reply = if terminal || depth == 1 {
-                if self.expired() {
+            let known = matches!(answer, Answer::Exact(_));
+            if index > 1 && fresh.is_some() && !known && self.child_busy(board, &state, m) {
+                put_off.push(m);
+                continue;
+            }
+            if PROOF && !known && self.guess_at != u64::MAX {
+                self.path.truncate(ply + 1);
+                self.path[ply] = (index - 1, index + self.lists.count(list) as u32, self.nodes);
+            }
+            let reply = if let Answer::Exact(value) = answer {
+                if self.clock.expired() {
                     return None;
                 }
                 self.leaves += 1;
-                self.horizon_visits += u64::from(!terminal);
-                -(spread + m.swing)
+                -value
+            } else if PROOF
+                && matches!(answer, Answer::Passed)
+                && state.after(m).scoreless < 5
+            {
+                // Their last tile waits: the mover goes on from here.
+                let child = state.after(m);
+                let pass = Move { play: Play::PASS, score: 0, swing: 0, leave: child.racks[child.turn] };
+                let mark = board.push(play);
+                self.lists.skip(list + 1);
+                let found = self.node::<PROOF>(board, child.after(pass), depth - 2, alpha, beta, &[], ply + 2);
+                board.pop(play, mark);
+                -found?.0
             } else {
                 if let Some(upper) = outs.iter().flatten().find_map(|out| {
                     let upper = spread + score - out.score - 2 * i32::from(m.leave.points);
-                    (upper <= alpha && out.survives(action)).then_some(upper)
+                    (upper <= alpha && out.survives(play)).then_some(upper)
                 }) {
-                    if self.expired() {
+                    if self.clock.expired() {
                         return None;
                     }
                     if upper > best {
                         best = upper;
-                        first_row = m.row;
+                        first_row = m.row();
                     }
                     continue;
                 }
-                let undo = match action {
-                    Action::Place(slots) => Some((slots, self.push(board, &slots))),
-                    Action::Pass => None,
-                    Action::Exchange(_) => unreachable!("empty bag"),
-                };
-                let mut racks = state.racks;
-                racks[me] = m.leave;
-                let mut prior = state.before;
-                prior[me] = state.racks[me];
-                let child = Position {
-                    racks,
-                    before: prior,
-                    turn: 1 - me,
-                    spread: -spread - score,
-                    scoreless: if action == Action::Pass {
-                        state.after_pass()
-                    } else if score == 0 {
-                        state.scoreless + 1
-                    } else {
-                        0
-                    },
-                };
-                let next_hint = if hint.first() == Some(&m.row) {
+                let child = state.after(m);
+                if PROOF
+                    && opponent_tiles > 1
+                    && let Some(answer) = replies.after(play)
+                    && !(answer.score == 0 && child.scoreless == 5)
+                {
+                    // An answer to another move, before all of theirs are made.
+                    let answer = Move { play: answer.play, score: answer.score, swing: 0, leave: answer.leave };
+                    let next = child.after(answer);
+                    let named = position_key(board.name_after(play), self.pool, &child);
+                    let undo = (!play.is_pass()).then(|| board.push(play));
+                    let again = board.push(answer.play);
+                    self.lists.skip(list + 1);
+                    let found = self.node::<PROOF>(board, next, depth - 2, alpha, alpha + 1, &[], ply + 2);
+                    board.pop(answer.play, again);
+                    if let Some(mark) = undo {
+                        board.pop(play, mark);
+                    }
+                    let (value, _) = found?;
+                    if value <= alpha {
+                        self.table.insert(
+                            named,
+                            Hit { depth: depth - 1, swing: -value - child.spread, bound: Ordering::Greater, first: answer.row(), horizon: false },
+                        );
+                        if value > best {
+                            best = value;
+                            first_row = m.row();
+                        }
+                        continue;
+                    }
+                }
+                let undo = (!play.is_pass()).then(|| board.push(play));
+                let next_hint = if hint.first() == Some(&m.row()) {
                     &hint[1..]
                 } else {
                     &[]
                 };
-                let scout = index > 0 && alpha + 1 < beta;
+                let scout = index > 1 && alpha + 1 < beta;
                 let window = if scout { alpha + 1 } else { beta };
                 let searched = (|| {
                     let result = self.node::<PROOF>(
@@ -1392,21 +993,29 @@ impl<'k> Solver<'k> {
                         Some(result)
                     }
                 })();
-                if let Some((slots, mark)) = undo {
-                    board.pop(&slots, mark);
+                if let Some(mark) = undo {
+                    board.pop(play, mark);
                 }
                 let (value, (reply, points)) = searched?;
-                if let Action::Place(slots) = reply
-                    && slots.iter().take_while(|&&s| s != 0).count() as u32 == opponent_tiles
+                if PROOF && -value <= alpha && opponent_tiles > 1 {
+                    replies.learn(board, self.pool, &state, &m, reply, points);
+                }
+                if reply.count() == opponent_tiles
                     && outs[1].as_ref().is_none_or(|out| points > out.score)
                 {
-                    let out = OutWitness::new(&board.tiles, slots, points);
-                    if out.survives(action)
+                    let out = Witness::new(&board.tiles, reply, points);
+                    if out.survives(play)
                         && !outs
                             .iter()
                             .flatten()
-                            .any(|old| old.needed == out.needed && old.score >= points)
+                            .any(|old| old.same_squares(&out) && old.score >= points)
                     {
+                        if let Some((net, row)) = self.lists.refute(list, &out, alpha, spread)
+                            && spread + net - points > best
+                        {
+                            best = spread + net - points;
+                            first_row = row;
+                        }
                         if outs[0].as_ref().is_none_or(|old| points >= old.score) {
                             outs[1] = outs[0].replace(out);
                         } else {
@@ -1418,19 +1027,19 @@ impl<'k> Solver<'k> {
             };
             if -reply > best {
                 best = -reply;
-                first_row = m.row;
+                first_row = m.row();
                 if save_line {
                     let (path, children) = self.pv.split_at_mut(ply + 1);
                     let line = &mut path[ply];
                     line.clear();
-                    line.push(m.row);
-                    if !terminal && depth > 1 {
+                    line.push(m.row());
+                    if !known {
                         line.extend_from_slice(&children[0]);
-                        if action == Action::Pass
-                            && children[0].first() == Some(&(Action::Pass, 0))
+                        if play.is_pass()
+                            && children[0].first() == Some(&(Play::PASS, 0))
                             && state.after_pass() > state.scoreless + 1
                         {
-                            line.resize(6 - usize::from(state.scoreless), (Action::Pass, 0));
+                            line.resize(6 - usize::from(state.scoreless), (Play::PASS, 0));
                         }
                     }
                 }
@@ -1440,7 +1049,10 @@ impl<'k> Solver<'k> {
                 break;
             }
         }
-        self.order_bufs[ply] = order;
+        self.order_bufs[ply] = put_off;
+        self.lasts[ply] = last;
+        self.replies[ply] = replies;
+        self.looks[ply] = looks;
         {
             use std::cmp::Ordering::*;
             self.table.insert(
@@ -1463,70 +1075,37 @@ impl<'k> Solver<'k> {
         Some((best, first_row))
     }
 
-    fn setup(&mut self, view: &View) -> (Plate<'k>, Position, usize) {
-        assert_eq!(
-            count(&view.unseen),
-            view.opponent_rack_size,
-            "endgame requires an empty bag"
-        );
-        let board = self.root(view.board);
+    fn setup(&mut self, view: &View) -> (Plate<'k>, Position) {
+        assert_eq!(count(&view.unseen), view.opponent_rack_size, "endgame requires an empty bag");
         let root = Position {
-            racks: [view.rack.into(), view.unseen.into()],
-            before: [view.rack.into(), view.unseen.into()],
+            racks: [self.pool.tiles(&view.rack), self.pool.tiles(&view.unseen)],
             turn: 0,
             spread: view.scores[0] - view.scores[1],
             scoreless: view.scoreless,
         };
-        // Each scoring turn consumes a tile; six scoreless turns settle.
-        (
-            board,
-            root,
-            6 * (1 + count(&view.rack) + count(&view.unseen)),
-        )
+        (Plate::new(self.kwg, self.pool, view.board, None), root)
     }
 
     /// Whether another searcher is expanding the position after `m`.
     fn child_busy(&self, board: &Plate, state: &Position, m: Move) -> bool {
         let Some(busy) = self.busy else { return false };
-        let mut h = board.h;
-        if let Action::Place(slots) = m.row.0 {
-            for (q, t) in crate::lanes::placed_tiles(&slots) {
-                let k = square_keys(q, t);
-                h[0] ^= k[0];
-                h[1] ^= k[1];
-            }
-        }
-        let mut racks = state.racks;
-        racks[state.turn] = m.leave;
-        let child = Position {
-            racks,
-            before: state.racks,
-            turn: 1 - state.turn,
-            spread: 0,
-            scoreless: if m.row.0 == Action::Pass {
-                state.after_pass()
-            } else if m.row.1 == 0 {
-                state.scoreless + 1
-            } else {
-                0
-            },
-        };
-        let k = position_key(h, &child)[0];
+        let k = position_key(board.name_after(m.play), self.pool, &state.after(m))[0];
         busy[k as usize & (busy.len() - 1)].load(AtomicOrdering::Relaxed) == k | 1
     }
 
     /// The best static placement, or Pass when no placement exists.
-    fn fallback(&mut self, board: &mut Plate, root: Position) -> ((Action, i32), usize) {
-        match self.moves_for(board, root, i32::MAX, false, false) {
-            Some(Generated::Moves(moves)) => (moves
-                .iter()
-                .find(|m| m.row.0 != Action::Pass)
-                .map_or((Action::Pass, 0), |m| m.row), moves.len()),
+    fn fallback(&mut self, board: &mut Plate, root: Position) -> (Row, usize) {
+        match self.lists.moves_for(self.pool, board, &root, 0, i32::MAX, false, &mut self.clock, false) {
+            Some(Generated::Moves) => {}
             _ => unreachable!("an infinite beta never cuts"),
         }
+        let count = self.lists.count(0);
+        let best = std::iter::from_fn(|| self.lists.next(self.pool, 0)).find(|m| !m.play.is_pass());
+        (best.map_or((Play::PASS, 0), |m| m.row()), count)
     }
 
-    fn solution(&self, best: (Action, i32), root_candidates: usize, estimate: i32) -> Solution {
+    fn solution(&self, best: Row, root_candidates: usize, estimate: i32) -> Solution {
+        let best = (best.0.action(), best.1);
         Solution {
             root_candidates, best,
             wdl: None,
@@ -1539,39 +1118,8 @@ impl<'k> Solver<'k> {
             exhausted: true,
             pv_complete: false,
             stats: [0; 8],
-            lag_us: [0; 6],
+            lag_us: [0; 5],
         }
-    }
-
-    fn child(
-        &mut self,
-        board: &mut Plate,
-        pos: Position,
-        m: Move,
-    ) -> (Position, Option<([u16; 7], PlateMark)>) {
-        let mut racks = pos.racks;
-        racks[pos.turn] = m.leave;
-        let mut prior = pos.before;
-        prior[pos.turn] = pos.racks[pos.turn];
-        let (action, score) = m.row;
-        let child = Position {
-            racks,
-            before: prior,
-            turn: 1 - pos.turn,
-            spread: -pos.spread - score,
-            scoreless: if action == Action::Pass {
-                pos.after_pass()
-            } else if score == 0 {
-                pos.scoreless + 1
-            } else {
-                0
-            },
-        };
-        let undo = match action {
-            Action::Place(slots) => Some((slots, self.push(board, &slots))),
-            _ => None,
-        };
-        (child, undo)
     }
 
     /// Rebuild an exact line for a certified value: at each position take a
@@ -1583,25 +1131,20 @@ impl<'k> Solver<'k> {
         root: Position,
         value: i32,
         depth: usize,
-    ) -> Option<Vec<(Action, i32)>> {
+    ) -> Option<Vec<Row>> {
         let mut line = Vec::new();
-        let mut undo = Vec::new();
+        let mut undo: Vec<(Play, Option<Mark>)> = Vec::new();
         let (mut pos, mut v, mut real) = (root, value, root.scoreless);
         let result = 'walk: loop {
-            let Some(Generated::Moves(moves)) = self.moves_for(board, pos, i32::MAX, false, false)
+            let Some(Generated::Moves) = self.lists.moves_for(self.pool, board, &pos, 0, i32::MAX, false, &mut self.clock, false)
             else {
                 unreachable!("an infinite beta never cuts")
             };
-            let hinted = self.table.get(position_key(board.h, &pos)).map(|e| e.first);
-            let first = hinted.and_then(|p| moves.iter().position(|m| m.row == p));
+            let hinted = self.table.get(position_key(board.name(), self.pool, &pos)).map(|e| e.first);
+            let mut first = self.lists.begin(self.pool, 0, hinted, None);
             let mut found = None;
-            for i in first
-                .into_iter()
-                .chain((0..moves.len()).filter(|&i| Some(i) != first))
-            {
-                let m = moves[i];
-                let terminal =
-                    m.leave.natural_letters() == 0 || (m.row.1 == 0 && pos.scoreless == 5);
+            while let Some(m) = first.take().or_else(|| self.lists.next(self.pool, 0)) {
+                let terminal = m.leave.is_empty() || (m.score == 0 && pos.scoreless == 5);
                 if terminal {
                     if pos.spread + m.swing == v {
                         found = Some((m, None));
@@ -1609,7 +1152,8 @@ impl<'k> Solver<'k> {
                     }
                     continue;
                 }
-                let (child, mark) = self.child(board, pos, m);
+                let child = pos.after(m);
+                let mark = (!m.play.is_pass()).then(|| board.push(m.play));
                 let searched = self.node::<true>(board, child, depth, -v, -v + 1, &[], 0);
                 match searched {
                     Some((r, _)) if r <= -v => {
@@ -1617,8 +1161,8 @@ impl<'k> Solver<'k> {
                         break;
                     }
                     _ => {
-                        if let Some((slots, mark)) = mark {
-                            board.pop(&slots, mark);
+                        if let Some(mark) = mark {
+                            board.pop(m.play, mark);
                         }
                         if searched.is_none() {
                             break 'walk None;
@@ -1630,27 +1174,29 @@ impl<'k> Solver<'k> {
                 debug_assert!(false, "no move keeps a certified value");
                 break None;
             };
-            line.push(m.row);
-            real = if m.row.1 == 0 { real + 1 } else { 0 };
+            line.push(m.row());
+            real = if m.score == 0 { real + 1 } else { 0 };
             match next {
                 None => {
-                    if m.row.0 == Action::Pass {
+                    if m.play.is_pass() {
                         while real < 6 {
-                            line.push((Action::Pass, 0));
+                            line.push((Play::PASS, 0));
                             real += 1;
                         }
                     }
                     break Some(line);
                 }
                 Some((child, mark)) => {
-                    undo.push(mark);
+                    undo.push((m.play, mark));
                     pos = child;
                     v = -v;
                 }
             }
         };
-        for mark in undo.into_iter().rev().flatten() {
-            board.pop(&mark.0, mark.1);
+        for (play, mark) in undo.into_iter().rev() {
+            if let Some(mark) = mark {
+                board.pop(play, mark);
+            }
         }
         result
     }
@@ -1670,24 +1216,25 @@ impl<'k> Solver<'k> {
         s.wdl = Some(value.cmp(&0));
         s.estimate = value;
         s.exhausted = false;
-        let (deadline, out) = (self.deadline, self.out_of_time);
+        let (deadline, out) = (self.clock.deadline, self.clock.out_of_time);
         if !self.pv_within_deadline {
-            self.deadline = Instant::now() + std::time::Duration::from_millis(250);
+            self.clock.deadline = Instant::now() + std::time::Duration::from_millis(250);
         }
-        self.out_of_time = false;
+        self.clock.out_of_time = false;
         self.cap = self.nodes.saturating_add(1 << 20).min(self.pv_node_limit.unwrap_or(u64::MAX));
         if let Some(line) = self.extract(board, root, value, depth) {
-            s.best = line[0];
-            s.pv = line;
+            s.pv = actions(&line);
+            s.best = s.pv[0];
             s.pv_complete = true;
         }
-        (self.deadline, self.out_of_time) = (deadline, out);
+        (self.clock.deadline, self.clock.out_of_time) = (deadline, out);
     }
 
     fn finish(&self, mut s: Solution) -> Solution {
         s.nodes = self.nodes;
         s.leaves = self.leaves;
-        s.stats = self.stats;
+        s.stats[..6].copy_from_slice(&self.lists.stats);
+        s.stats[6..].copy_from_slice(&self.probes);
         s
     }
 
@@ -1703,8 +1250,12 @@ impl<'k> Solver<'k> {
     ) -> Option<bool> {
         self.cap = cap;
         self.horizon_visits = 0;
-        let (value, line) = self.visit::<false>(board, root, depth, -i32::MAX, i32::MAX, &s.pv)?;
-        s.pv = line;
+        let hint = std::mem::take(&mut self.hint);
+        let searched = self.visit::<false>(board, root, depth, -i32::MAX, i32::MAX, &hint);
+        self.hint = hint;
+        let (value, line) = searched?;
+        s.pv = actions(&line);
+        self.hint = line;
         s.best = s.pv[0];
         s.estimate = value;
         s.depth = depth;
@@ -1712,12 +1263,25 @@ impl<'k> Solver<'k> {
     }
 
     fn wdl(&mut self, view: &View, node_cap: u64) -> Solution {
-        let (mut board, root, terminal_depth) = self.setup(view);
-        let (fallback, candidates) = self.fallback(&mut board, root);
+        let (mut board, root) = self.setup(view);
+        self.wdl_on(&mut board, root, Some(view), node_cap)
+    }
+
+    /// `wdl` from `root` on a board that is left as it was. Leaders are
+    /// posted for `view`.
+    fn wdl_on(&mut self, board: &mut Plate, root: Position, view: Option<&View>, node_cap: u64) -> Solution {
+        let terminal_depth = root.last_depth();
+        let post = |s: &Solution, best, proven| {
+            if let Some(view) = view {
+                post_iteration(view, s, best, proven);
+            }
+        };
+        let (fallback, candidates) = self.fallback(board, root);
         let mut s = self.solution(fallback, candidates, root.spread);
         s.pv.clear();
         let mut depth = 1;
-        let mut budget: u64 = 2048;
+        // A solve that may give up needs no second attempt.
+        let mut budget: u64 = if self.guesses { node_cap } else { 2048 };
         loop {
             // Ordering iterations get a quarter of the next proof's budget.
             let id_cap = if depth == 1 {
@@ -1725,45 +1289,52 @@ impl<'k> Solver<'k> {
             } else {
                 self.nodes.saturating_add(budget / 4).min(node_cap)
             };
-            let completed = self.iterate(&mut board, root, depth, id_cap, &mut s);
+            let completed = self.iterate(board, root, depth, id_cap, &mut s);
             if completed.is_some() {
-                post_iteration(view, &s, s.best, false);
+                post(&s, s.best, false);
             }
             match completed {
                 Some(true) => {
-                    self.certify(&mut board, root, s.estimate, terminal_depth, &mut s);
-                    post_iteration(view, &s, s.best, proven(&s));
+                    self.certify(board, root, s.estimate, terminal_depth, &mut s);
+                    post(&s, s.best, proven(&s));
                     return self.finish(s);
                 }
                 Some(false) => depth += 1,
                 None => {}
             }
             if s.pv.is_empty() {
-                s.pv = vec![fallback];
+                s.pv = actions(&[fallback]);
+                self.hint = vec![fallback];
             }
-            if self.out_of_time || self.nodes >= node_cap {
+            if self.clock.out_of_time || self.nodes >= node_cap {
                 return self.finish(s);
             }
             self.cap = self.nodes.saturating_add(budget).min(node_cap);
             self.horizon_visits = 0;
-            if let Some((value, line)) =
-                self.visit::<true>(&mut board, root, terminal_depth, -1, 1, &s.pv)
-            {
+            let hint = std::mem::take(&mut self.hint);
+            self.hopeless = false;
+            self.began = self.nodes;
+            self.guess_at = if self.guesses { self.nodes + 96 } else { u64::MAX };
+            let searched = self.visit::<true>(board, root, terminal_depth, -1, 1, &hint);
+            self.guess_at = u64::MAX;
+            let given_up = std::mem::take(&mut self.hopeless);
+            self.hint = hint;
+            if let Some((value, line)) = searched {
                 assert_eq!(self.horizon_visits, 0, "terminal depth reached a horizon");
                 let outcome = value.cmp(&0);
                 s.wdl = Some(outcome);
                 // On a proved loss every move loses: keep the spread-ranked move.
                 if outcome != Ordering::Less {
-                    s.best = line[0];
+                    s.best = (line[0].0.action(), line[0].1);
                     if s.pv.first() != Some(&s.best) {
                         s.pv = vec![s.best];
                     }
                 }
                 s.exhausted = false;
-                post_iteration(view, &s, s.best, proven(&s));
+                post(&s, s.best, proven(&s));
                 return self.finish(s);
             }
-            if self.out_of_time || self.nodes >= node_cap {
+            if self.clock.out_of_time || self.nodes >= node_cap || given_up {
                 return self.finish(s);
             }
             budget = budget.saturating_mul(4);
@@ -1771,7 +1342,8 @@ impl<'k> Solver<'k> {
     }
 
     fn spread(&mut self, view: &View, node_cap: u64) -> Solution {
-        let (mut board, root, terminal_depth) = self.setup(view);
+        let (mut board, root) = self.setup(view);
+        let terminal_depth = root.last_depth();
         let (fallback, candidates) = self.fallback(&mut board, root);
         let mut s = self.solution(fallback, candidates, root.spread);
         s.pv.clear();
@@ -1796,33 +1368,29 @@ impl<'k> Solver<'k> {
                 if allowance <= (node_cap - self.nodes) / 2 {
                     self.cap = self.nodes + allowance;
                     self.horizon_visits = 0;
-                    if let Some((value, line)) = self.visit::<false>(
-                        &mut board,
-                        root,
-                        terminal_depth,
-                        -i32::MAX,
-                        i32::MAX,
-                        &s.pv,
-                    ) {
+                    let hint = std::mem::take(&mut self.hint);
+                    let searched = self.visit::<false>(&mut board, root, terminal_depth, -i32::MAX, i32::MAX, &hint);
+                    self.hint = hint;
+                    if let Some((value, line)) = searched {
                         assert_eq!(self.horizon_visits, 0, "terminal depth reached a horizon");
                         s.depth = terminal_depth;
                         // The probe's own move, taken before extraction:
                         // proven only if the certificate's line comes out.
-                        let probed = line.first().copied().unwrap_or(s.best);
+                        let probed = line.first().map_or(s.best, |r| (r.0.action(), r.1));
                         self.certify(&mut board, root, value, terminal_depth, &mut s);
                         let (best, sure) = if s.pv_complete { (s.best, true) } else { (probed, false) };
                         post_iteration(view, &s, best, sure);
                         break;
                     }
                     // A cap-limited probe must not end the anytime search.
-                    if self.out_of_time {
+                    if self.clock.out_of_time {
                         break;
                     }
                 }
             }
         }
         if s.pv.is_empty() {
-            s.pv = vec![fallback];
+            s.pv = actions(&[fallback]);
         }
         self.finish(s)
     }

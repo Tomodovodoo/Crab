@@ -39,6 +39,20 @@ fn depth(l: &Line) -> usize {
     if l.worlds > 0 { l.depth + 1 } else { 0 }
 }
 
+/// How far the analysis has gone, for a table's head: all of it grows for as
+/// long as it runs.
+fn reach_text(r: &Report) -> String {
+    let c = r.reach;
+    let lines = if c.plies == usize::MAX { "lines to the end of the game".into() } else { format!("lines of {} plies", c.plies) };
+    let replies = if c.replies == 0 { String::new() } else { format!(", replies tried {} on {} deals", c.replies, c.deals) };
+    format!("{} moves, {lines}{replies}", c.moves)
+}
+
+/// Plies as the protocols write them: 0 for whole games.
+fn wire_plies(plies: usize) -> usize {
+    if plies == usize::MAX { 0 } else { plies }
+}
+
 /// The first line is proved the best move: every legal move was compared,
 /// and none is worth more however the hidden tiles lie.
 fn ranking_proved(r: &Report) -> bool {
@@ -58,8 +72,9 @@ pub fn siu(r: &Report, pos: &Position, pick: &dyn Fn(&Line, usize) -> bool) -> S
         );
     }
     let mut s = format!(
-        "info progress time {ms} nodes {} nps {} iters {} wp {:.3}{} best {} x-crab-level {}{}\n",
-        r.work, r.work as u128 * 1000 / ms, best.worlds, best.win * 100., known("eq", best.spread - spread_now(pos)), siu_move(best.action, &pos.board), r.level,
+        "info progress time {ms} nodes {} nps {} iters {} wp {:.3}{} best {} x-crab-moves {} x-crab-plies {} x-crab-replies {} x-crab-deals {} x-crab-level {}{}\n",
+        r.work, r.work as u128 * 1000 / ms, best.worlds, best.win * 100., known("eq", best.spread - spread_now(pos)), siu_move(best.action, &pos.board),
+        r.reach.moves, wire_plies(r.reach.plies), r.reach.replies, r.reach.deals, r.level,
         if r.node_cap > 0 { format!(" x-crab-nodecap {}", r.node_cap) } else { String::new() }
     );
     for (rank, l) in r.lines.iter().enumerate() {
@@ -144,8 +159,8 @@ pub fn table(r: &Report, pos: &Position, top: usize, also: &[crab_core::movegen:
         "{} level {} {}{}  {:.1}s  {} {}\n",
         phase_name(r.phase),
         r.level,
-        if r.plies > 0 { format!("plies {}", r.plies) } else if r.node_cap > 0 { "whole games,".into() } else { String::new() },
-        if r.node_cap > 0 { format!(" node cap {}", r.node_cap) } else { String::new() },
+        if r.reach.moves > 0 && r.phase != Phase::Endgame { reach_text(r) } else if r.plies > 0 { format!("plies {}", r.plies) } else if r.phase != Phase::Endgame { "whole games".into() } else { String::new() },
+        if r.node_cap > 0 { format!(", node cap {}", r.node_cap) } else { String::new() },
         r.elapsed.as_secs_f64(),
         r.work,
         if r.phase == Phase::Endgame { "solves" } else { "rollouts" },
@@ -250,6 +265,7 @@ pub fn json_report(r: &Report, pos: &Position, top: usize, also: &[crab_core::mo
         "level": r.level,
         "plies": r.plies,
         "node_cap": r.node_cap,
+        "reach": { "moves": r.reach.moves, "plies": wire_plies(r.reach.plies), "replies": r.reach.replies, "deals": r.reach.deals },
         "elapsed_ms": r.elapsed.as_millis() as u64,
         "work": r.work,
         "nodes": r.nodes,

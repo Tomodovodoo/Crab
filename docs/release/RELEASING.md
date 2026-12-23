@@ -44,11 +44,17 @@ its size, SHA-256 and first bytes against that list:
 | Key | File | Format | Used by |
 | --- | --- | --- | --- |
 | `crab-net` | `crab-net-v1.bin` | `CRABSP01` | the GPU engine |
+| `crab-net-2` | `crab-net-2-v1.bin` | `CRABSP01` | long analyses with the GPU engine, beside the first; optional |
 | `racknet` | `crab-racknet-v2.bin` | `CRABRN02` | the rack models `bayesian` and `racknet`, on NWL23 as Crab downloads it, or the NWL23 files of Macondo and MAGPIE |
 
 The build of a tag runs `package.py check-weights`. It downloads every file and
 stops if one is missing or differs from the list. So this release must exist
 before the first tag.
+
+The files under `optional` have releases of their own, named in their entries: `crab-net-2` is in
+`weights-gen0-v1`. Crab fetches such a file in the background and does without it until it is
+there. So `check-weights` checks those releases if they exist, and does not stop when one is
+missing.
 
 **A weights release never changes.** It has every file in the list, and nobody
 replaces a file in it. A new network gets a new version and a new release, and
@@ -66,6 +72,13 @@ python tools/release/package.py weights-entry crab-net weights/crab-net-v1.bin -
 python tools/release/package.py weights-entry racknet weights/crab-racknet-v2.bin --version v2
 gh release create $tag weights/crab-net-v1.bin weights/crab-racknet-v2.bin --latest=false --title "Crab network files ($tag)" --notes "Crab downloads these on first use."
 python tools/release/package.py check-weights
+```
+
+And the optional one:
+
+```powershell
+python tools/release/package.py weights-entry crab-net-2 weights/crab-net-2-v1.bin --version v1
+gh release create weights-gen0-v1 weights/crab-net-2-v1.bin --latest=false --title "Second network for long analyses (weights-gen0-v1)" --notes "Crab downloads this during the first long analysis on the GPU."
 ```
 
 To publish a new network, run `weights-entry NAME PATH --version vN` with a new

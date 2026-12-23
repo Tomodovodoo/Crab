@@ -443,7 +443,7 @@ mod tests {
     #[test]
     #[ignore = "requires CRAB_KWG and CRAB_KLV English NWL23"]
     fn recorded_reply_map_matches_every_legal_action_and_common_scout_matches_d6() {
-        use crate::{movegen::{Action, Prepared, words::CommonReplies}, referee::DISTRIBUTION};
+        use crate::{movegen::{Action, Prepared, words::Replies}, referee::DISTRIBUTION};
         let load = |name| std::fs::read(std::env::var(name).unwrap()).unwrap();
         let lex = Kwg::from_bytes(&load("CRAB_KWG")).unwrap();
         let klv = Klv::from_bytes(&load("CRAB_KLV")).unwrap();
@@ -467,11 +467,11 @@ mod tests {
         blank[0] -= 1;
         blank[26] += 1;
         for rack in [v.rack, blank] {
-            let replies = CommonReplies::new(&rack, &klv);
+            let mut replies = Replies::new();
             for bag in [6, 82] {
                 for sign in [-1, 1] {
                     let plane = map.at(20 * sign, bag).unwrap();
-                    let best = replies.best_mapped(&board, bag, plane);
+                    let best = replies.best_mapped(&board, &rack, bag, &klv, plane);
                     let mut reference = Vec::new();
                     crate::player::evaluate(&lex, &klv, &v.board, &rack, bag, None, |action, score, raw| {
                         let credit: i32 = match action {

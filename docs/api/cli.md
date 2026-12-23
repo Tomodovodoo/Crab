@@ -42,7 +42,7 @@ They apply to every mode, and may come in any order after the mode.
 | --- | --- | --- |
 | `--data DIR[;DIR...]` | | Word list folders, searched first ([Word lists](#word-lists)) |
 | `--lexicon LEX` | `NWL23` | The lexicon for positions that do not name one |
-| `--threads N` | half the logical processors, at most 32 | 1–256 |
+| `--threads N` | one a core (all but one core where a core runs one thread), at most 32 | 1–256 |
 | `--rack-model MODEL` | `bayesian` (temperature 3) | [Rack models](#rack-models) |
 | `--engine v2\|hybrid` | `v2` | The player: `crab-deep-v2` (CPU), or `crab-deep-hybrid` (a CUDA build and its weights). The full names are accepted too |
 | `--weights FILE` | | The hybrid's weights from this file instead of the store ([Weights](#weights)), as `CRAB_SPATIAL_LEAF_MODEL` names them. A file that is not there or not readable exits 4 at startup, in every mode and with either engine |
@@ -132,6 +132,7 @@ are checked before anything is loaded, so a usage error is always status 2.
 | `CRAB_LEXICON_URL` | Another address with the published `LEX.kwg` and `LEX.klv2` files, `https://` or `file://` |
 | `CRAB_GPU_DIR` | Where `crab setup gpu` puts NVIDIA's libraries, and where Crab looks for them first |
 | `CRAB_SPATIAL_LEAF_MODEL` | A checkpoint file for the hybrid, used instead of the verified release weights. Provenance names it by its SHA-256 prefix (`model=<sha8>`) |
+| `CRAB_SECOND_LEAF_MODEL` | A second checkpoint that long hybrid analyses judge positions with, used instead of `crab-net-2-v1.bin`, which the first long analysis fetches in the background. Without either they use one net |
 | `APPDATA`, `LOCALAPPDATA`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `HOME`, `USERPROFILE` | Where the config file, Crab's own folders, the caches and other programs' word lists are, as each system keeps them |
 
 Other `CRAB_*` variables in the source belong to research commands and tests.

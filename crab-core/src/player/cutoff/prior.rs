@@ -23,7 +23,7 @@ pub const WORLDS: f64 = 40.;
 pub(super) const STAGE_WORLDS: f64 = 4.;
 
 /// Match points a turn may leave on the table by stopping before its clock.
-pub(super) const STAKE: f64 = 1e-4;
+pub(in crate::player) const STAKE: f64 = 1e-4;
 
 /// The first look at which a race may stop on [`STAKE`]. In a 60-second game
 /// the last two moves reach a median 13,553 worlds on twelve threads, so this
@@ -86,7 +86,7 @@ pub(super) fn best(arms: impl IntoIterator<Item = usize>, value: impl Fn(usize) 
 
 /// What playing the leader now can cost against sampling on for ever, in
 /// match points: E[(se Z - gap)+] for a normal estimate, from above.
-pub(super) fn at_stake(gap: f64, se: f64) -> f64 {
+pub(in crate::player) fn at_stake(gap: f64, se: f64) -> f64 {
     if se <= 0. {
         return 0.;
     }

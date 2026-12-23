@@ -541,9 +541,9 @@ def cmd_check_tag(a):
 
 WEIGHTS = ROOT / "crab_arena" / "weights.json"
 # Release asset stems by manifest key: crab-net-v1.bin, crab-racknet-v2.bin.
-ASSET_STEM = {"crab-net": "crab-net", "racknet": "crab-racknet"}
+ASSET_STEM = {"crab-net": "crab-net", "crab-net-2": "crab-net-2", "racknet": "crab-racknet"}
 # The leading 8 bytes each published model must start with.
-MAGIC = {"crab-net": "CRABSP01", "racknet": "CRABRN02"}
+MAGIC = {"crab-net": "CRABSP01", "crab-net-2": "CRABSP01", "racknet": "CRABRN02"}
 
 
 def asset_name(name, version):
@@ -563,7 +563,7 @@ def weights_entry(name, path, version, manifest):
         raise ValueError(f"{path} starts with {head!r}, not {MAGIC[name]}: it is not {name} weights")
     entry = {"file": asset_name(name, version), "bytes": path.stat().st_size,
              "sha256": sha256(path), "format": MAGIC[name]}
-    for key, e in manifest["files"].items():
+    for key, e in [*manifest["files"].items(), *manifest.get("optional", {}).items()]:
         if e.get("file") == entry["file"] and e.get("sha256") and e["sha256"] != entry["sha256"]:
             raise ValueError(f"{entry['file']} is already {key} with SHA-256 {e['sha256']}; "
                              "a published name never changes its bytes, so choose a new --version")
@@ -636,26 +636,43 @@ def weights_problems(manifest, assets, fetch):
     return bad
 
 
+def optional_releases(manifest):
+    """Each optional file of the manifest as a manifest of its own release."""
+    return [{"release": e["release"], "files": {name: e}} for name, e in manifest.get("optional", {}).items()]
+
+
 def cmd_check_weights(a):
     import json
     import tempfile
-    m = json.loads(WEIGHTS.read_text(encoding="utf-8"))
     repo = ["--repo", a.repo] if a.repo else []
-    r = subprocess.run(["gh", "release", "view", m["release"], "--json", "assets", *repo],
-                       capture_output=True, text=True)
-    if r.returncode != 0:
-        sys.exit(f"release {m['release']} not found ({r.stderr.strip()}); upload the weights first "
+
+    def check(m):
+        """Why the release cannot be read, or None; ends the program if it is wrong."""
+        r = subprocess.run(["gh", "release", "view", m["release"], "--json", "assets", *repo],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            return r.stderr.strip()
+        assets = {x["name"]: x["size"] for x in json.loads(r.stdout)["assets"]}
+        with tempfile.TemporaryDirectory() as d:
+            def fetch(f):
+                subprocess.run(["gh", "release", "download", m["release"], "--pattern", f, "--dir", d, *repo],
+                               check=True, capture_output=True)
+                return Path(d) / f
+            bad = weights_problems(m, assets, fetch)
+        if bad:
+            sys.exit("weights check failed:\n  " + "\n  ".join(bad))
+        print(f"weights on {m['release']} match the manifest (size, SHA-256 and magic)")
+
+    m = json.loads(WEIGHTS.read_text(encoding="utf-8"))
+    missing = check(m)
+    if missing is not None:
+        sys.exit(f"release {m['release']} not found ({missing}); upload the weights first "
                  "(docs/release/RELEASING.md, step 2)")
-    assets = {x["name"]: x["size"] for x in json.loads(r.stdout)["assets"]}
-    with tempfile.TemporaryDirectory() as d:
-        def fetch(f):
-            subprocess.run(["gh", "release", "download", m["release"], "--pattern", f, "--dir", d, *repo],
-                           check=True, capture_output=True)
-            return Path(d) / f
-        bad = weights_problems(m, assets, fetch)
-    if bad:
-        sys.exit("weights check failed:\n  " + "\n  ".join(bad))
-    print(f"weights on {m['release']} match the manifest (size, SHA-256 and magic)")
+    for one in optional_releases(m):
+        missing = check(one)
+        if missing is not None:
+            # Crab does without the file and says nothing until it is there.
+            print(f"optional release {one['release']} not found ({missing}); Crab works without it")
 
 
 # The names cudarc 0.19 (cuda-12060, cudnn-09010) loads, and the cuDNN 9

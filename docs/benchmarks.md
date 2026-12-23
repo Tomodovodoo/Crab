@@ -1,12 +1,13 @@
 # Benchmarks
 
-This page has four measurements: games against Macondo and MAGPIE, fast games between
-Crab 0.1.1 and the build before 0.1.0, how well Crab guesses the opponent's tiles, and the
-speed test built into `crab`.
+This page has five measurements: games against Macondo and MAGPIE, games of 60 seconds a side
+between Crab 0.2.0 and 0.1.0, fast games between 0.1.1 and 0.1.0, how well Crab guesses the
+opponent's tiles, and the speed test built into `crab`.
 
-**Which version?** Version 0.1.1 plays other moves than 0.1.0. The games against Macondo and
-MAGPIE belong to 0.1.0, and 0.1.1 has not played those programs. For 0.1.1 there are only the
-[fast games against the older Crab](#version-011-against-the-older-crab).
+**Which version?** Each version plays other moves than the one before it. The games against
+Macondo and MAGPIE belong to 0.1.0. Later versions have not played those programs. For them there
+are only games against an older Crab: [0.2.0 against 0.1.0](#version-020-against-010) and
+[0.1.1 against 0.1.0](#version-011-against-the-older-crab).
 
 Everything was measured on one computer: a Ryzen 9 5900X (12 cores, 24 threads)
 with an RTX 3070 Ti (8 GB), on Windows 10.
@@ -139,6 +140,36 @@ audit deal-macondo.json "$CRAB_KWG"
 each deal a new name. For the CPU engine, write `crab-deep-v2` instead of
 `crab-deep-hybrid`.
 
+## Version 0.2.0 against 0.1.0
+
+Version 0.2.0 played the build of 0.1.0 that played the match above, `5068980c`. Both sides ran
+the GPU engine, `crab-deep-hybrid`, with the same networks. Each side had 60 seconds for the whole
+game, and every deal was played twice with the seats swapped.
+
+| Deals | Figure | Score of 0.2.0 | Standard error | Wins / ties / losses | Deals won / even / lost |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 145 | As played | 55.7% | 2.5 | 161 / 1 / 128 | 35 / 92 / 18 |
+| 145 | Luck-adjusted | 56.0% | 2.1 | | |
+
+- **We stopped the match early.** We had planned 300 deals and stopped after 145, when we had
+  seen that 0.2.0 was ahead. Stopping at a good moment makes a lead look a little larger than it
+  is, so the true lead may be a little smaller.
+- **Two games ran at a time and shared one GPU**, with 6 threads for each side. Each engine got a
+  little over half of the network's speed that it has with the GPU to itself. So these figures
+  cannot be compared with the match against Macondo and MAGPIE, where one game ran at a time.
+- **It says nothing about other programs or the CPU engine.** Version 0.2.0 has not played Macondo
+  or MAGPIE, and a gain against an older Crab need not be a gain of the same size against them.
+  The default CPU engine, `crab-deep-v2`, did not play in this match.
+- **Conditions.** Our own computer, NWL23 with MAGPIE's leave table for both sides. No game was
+  lost on time, and neither engine failed in a game. Other programs used the computer during
+  parts of the match. They slowed both sides about equally.
+- **How much of the clock.** On average 0.2.0 used 43 seconds a game and 0.1.0 used 42.
+- **The build.** The 0.2.0 side was a build from the day before the release. It did not have the
+  analysis that goes on until you stop it. The last stage of a turn, with eight or more tiles in
+  the bag, was changed after the match too. That stage compares the last few moves with longer
+  rollouts. In 80 test turns of 1 to 60 seconds with the changed engine none was late, but it has
+  not played a match.
+
 ## Version 0.1.1 against the older Crab
 
 Version 0.1.1 has a changed CPU engine. We played it against the build that played the match
@@ -248,10 +279,10 @@ shows whether a build computes the same thing as this version.
 crab bench --kwg /path/to/NWL23.kwg --klv /path/to/NWL23.klv2 --threads 6
 ```
 
-| Leave table | Signature of 0.1.1 | Signature of 0.1.0 |
-| --- | --- | --- |
-| The `NWL23.klv2` that Crab downloads, also Macondo's (`c9526d6e…`) | `7bcc722d5658343d` | `829b36e2ad13bfbf` |
-| MAGPIE's `NWL23.klv2` (`8ff8db0d…`) | `394ef06925defdd1` | `425cb223d41d258f` |
+| Leave table | Signature of 0.2.0 | Signature of 0.1.1 | Signature of 0.1.0 |
+| --- | --- | --- | --- |
+| The `NWL23.klv2` that Crab downloads, also Macondo's (`c9526d6e…`) | `b802f9d8d341650e` | `7bcc722d5658343d` | `829b36e2ad13bfbf` |
+| MAGPIE's `NWL23.klv2` (`8ff8db0d…`) | `f4c297229a02a4c1` | `394ef06925defdd1` | `425cb223d41d258f` |
 
 Any other file gives another signature. `--scale N` multiplies the work, and changes
 the signature too.

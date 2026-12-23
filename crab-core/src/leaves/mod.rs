@@ -113,7 +113,13 @@ pub fn generate(kwg: &Kwg, settings: &Settings, stop: &AtomicBool, mut progress:
             tally = Tally::new(&ranks);
         }
         let before = tally.racks.load(Relaxed);
-        let done = || stop.load(Relaxed) || Instant::now() >= end;
+        // A slow computer needs longer for a round than its share, and takes
+        // the time from the rounds after it.
+        let enough = || tally.racks.load(Relaxed) - before >= ENOUGH;
+        let done = || {
+            let now = Instant::now();
+            stop.load(Relaxed) || now >= start + settings.time || now >= end && enough()
+        };
         std::thread::scope(|scope| {
             let workers: Vec<_> = (0..settings.threads.max(1) as u64)
                 .map(|n| {
@@ -131,7 +137,7 @@ pub fn generate(kwg: &Kwg, settings: &Settings, stop: &AtomicBool, mut progress:
                 }
             }
         });
-        if tally.racks.load(Relaxed) - before < ENOUGH {
+        if !enough() {
             break;
         }
         for (level, (n, sum)) in level.iter_mut().zip(&tally.turns) {

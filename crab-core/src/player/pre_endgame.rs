@@ -15,7 +15,7 @@
 //! # How it is found
 //!
 //! Every legal move is an [`Arm`] with one [`Cell`] per opponent rack. The
-//! passes of [`PASSES`] price cells at rising effort ([`LEVELS`]): first by
+//! passes of [`steps`] price cells at rising effort ([`LEVELS`]): first by
 //! playing the game out with static moves, then with searched replies and
 //! empty-bag solves under growing node caps, and at the last levels with
 //! every reply and no cap. A pass takes the moves that could still be best,
@@ -23,7 +23,8 @@
 //! a move falls behind but is never dropped, except by proof: a cell also
 //! carries bounds, kept apart from its estimate, and a move whose upper bound
 //! does not exceed another's lower bound is done. When every contender is
-//! proved lost, the rest of the field takes their place.
+//! proved lost, the rest of the field takes their place. Passes that work on
+//! the bounds alone stand between the others: [`prune`].
 //!
 //! # Fixed work
 //!
@@ -32,9 +33,9 @@
 //! a fixed distance behind the work ([`WINDOW`]). So a run of n passes gives
 //! the same report on any number of threads.
 use super::{
-    DrawBag, Rng, State, View, best, clock::Deadline, count,
-    endgame::v2,
-    leave_term, published,
+    Rng, View, clock::Deadline, count, crew::{Ahead, Crew, discard},
+    endgame::v2::{self, BLANKS, Mark, Plate, Play, Pool, Position, Rows, Speller, fast},
+    published,
 };
 use crate::{
     Rack,
@@ -42,15 +43,20 @@ use crate::{
     klv::Klv,
     movegen::{Action, Kwg, Prepared},
 };
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender};
 use std::{
     collections::HashMap,
     sync::{
-        Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
+
+mod prune;
+mod lanes;
+pub(in crate::player) mod state;
+use state::{Finder, Ground, MOST, Stand, Statics, Tables, Tiles, name, orders, pack, unpack};
 
 /// The bags this search takes.
 pub const BAGS: std::ops::RangeInclusive<usize> = 1..=4;
@@ -69,11 +75,14 @@ pub struct Settings<'a> {
     pub only: Vec<Action>,
     /// Fill [`Line::draws`].
     pub draws: bool,
+    /// Report inside a pass too, so often: one at the last levels can take
+    /// minutes.
+    pub news: Option<Duration>,
 }
 
 impl Default for Settings<'_> {
     fn default() -> Self {
-        Self { threads: 1, deadline: None, passes: None, stop: None, racks: None, only: Vec::new(), draws: false }
+        Self { threads: 1, deadline: None, passes: None, stop: None, racks: None, only: Vec::new(), draws: false, news: None }
     }
 }
 
@@ -181,13 +190,15 @@ const PLAYED: [(i32, f64); 12] = [
     (-120, 0.), (-70, 0.02), (-45, 0.035), (-30, 0.07), (-20, 0.17), (-12, 0.3), (-4, 0.43), (0, 0.7), (2, 0.9), (8, 0.95),
     (15, 0.985), (28, 1.),
 ];
-/// The same for the last full iteration of a solve that found no proof,
-/// under up to 1,000, 4,000 and more nodes.
-const SEARCHED: [&[(i32, f64)]; 3] = [
-    &[(-8, 0.), (0, 0.03), (15, 0.06), (20, 0.15), (25, 0.42), (31, 0.72), (40, 0.83), (52, 0.96), (62, 1.)],
-    &[(-28, 0.), (-17, 0.13), (-8, 0.28), (0, 0.6), (3, 0.95), (12, 1.)],
-    &[(-10, 0.), (0, 0.08), (5, 0.4), (10, 0.85), (25, 0.93), (30, 1.)],
-];
+/// The same after a solve that ran out of nodes, from the static spread and
+/// the spread of its last full iteration. One fit for every node cap: at the
+/// same two spreads the solves still open after 1,000, 4,000 and 32,000 nodes
+/// are won equally often. It hangs on what the solver leaves open, so whoever
+/// changes that runs the test `open_solves` and fits it again.
+fn still_open(played: i32, estimate: i32) -> f64 {
+    let bend = |x: i32, width: f64| (f64::from(x) / width).tanh();
+    1. / (1. + (1.13 - 2.06 * bend(played, 20.) - 3.66 * bend(estimate, 45.)).exp())
+}
 
 fn chance(knots: &[(i32, f64)], spread: i32) -> f64 {
     let i = knots.partition_point(|k| k.0 <= spread);
@@ -198,37 +209,71 @@ fn chance(knots: &[(i32, f64)], spread: i32) -> f64 {
     }
 }
 
-/// (level, moves, opponent racks) of each pass. A few leaders are looked at
-/// harder before the field widens, and part of the racks before all of them:
-/// with four tiles in the bag there are 330.
-const PASSES: [(usize, usize, usize); 26] = [
-    (0, 48, 8),
-    (0, 12, 32),
-    (1, 6, 8),
-    (0, ALL, 8),
-    (0, 64, 32),
-    (1, 16, 48),
-    (0, 32, ALL),
-    (1, 24, 120),
-    (2, 6, 48),
-    (2, 12, 120),
-    (1, 24, ALL),
-    (3, 6, 120),
-    (2, 12, ALL),
-    (3, 6, ALL),
-    (1, 96, ALL),
-    (3, 16, ALL),
-    (4, 6, ALL),
-    (2, 96, ALL),
-    (4, 16, ALL),
-    (5, 4, ALL),
-    (3, ALL, ALL),
-    (5, 16, ALL),
-    (4, ALL, ALL),
-    (5, ALL, ALL),
-    (6, ALL, ALL),
-    (7, ALL, ALL),
-];
+/// One step of the search.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    /// Prices the likeliest best moves: (level, moves, opponent racks). A few
+    /// leaders are looked at harder before the field widens, and part of the
+    /// racks before all of them: with four tiles in the bag there are 330.
+    Price((usize, usize, usize)),
+    /// The bounds that take no search: see [`prune`].
+    Losses,
+    /// Looks for a move that wins against every rack.
+    Sweep(usize),
+    /// Bounds only, under one level's caps.
+    Prove(usize),
+}
+
+/// With one or two tiles in the bag a proof is in reach of a turn, so it
+/// starts as soon as the field is ranked. With more it follows the prices,
+/// which choose the move of a short turn.
+fn steps(bag: usize) -> Vec<Step> {
+    use Step::{Losses, Price, Prove, Sweep};
+    let few = [
+        Price((0, 48, 8)),
+        Price((0, 12, 32)),
+        Losses,
+        Sweep(3),
+        Price((0, ALL, 4)),
+        Price((0, 64, ALL)),
+        Price((1, 24, ALL)),
+        Prove(2),
+        Prove(3),
+        Price((2, 12, ALL)),
+        Prove(4),
+        Price((3, 6, ALL)),
+        Prove(5),
+        Price((4, 6, ALL)),
+    ];
+    let many = [
+        Price((0, 48, 8)),
+        Price((0, 12, 32)),
+        Price((1, 6, 8)),
+        Losses,
+        Price((0, ALL, 8)),
+        Price((0, 64, 32)),
+        Sweep(3),
+        Price((1, 16, 48)),
+        Price((0, 32, ALL)),
+        Price((1, 24, 120)),
+        Price((2, 6, 48)),
+        Price((2, 12, 120)),
+        Price((1, 24, ALL)),
+        Price((3, 6, 120)),
+        Price((2, 12, ALL)),
+        Price((3, 6, ALL)),
+        Price((1, 96, ALL)),
+        Price((3, 16, ALL)),
+        Price((4, 6, ALL)),
+        Prove(2),
+        Prove(3),
+        Prove(4),
+        Price((4, 16, ALL)),
+        Prove(5),
+    ];
+    let start: &[Step] = if bag <= 2 { &few } else { &many };
+    [start, &[Prove(6), Prove(7), Price((7, ALL, ALL))]].concat()
+}
 
 /// How much of p(1 - p) a level flatters a move that leaves tiles in the bag:
 /// the weaker the replies, the better such a move looks. Read off the falls
@@ -293,69 +338,12 @@ fn shuffled<T>(items: Vec<T>, weight: impl Fn(&T) -> f64) -> Vec<T> {
     keyed.into_iter().map(|(_, x)| x).collect()
 }
 
-/// The orders in which the tiles of `bag` can be drawn, with counts that add
-/// up to `|bag|!`. The first `ours` go to one rack, so their order does not
-/// count.
-fn orders(bag: &Rack, ours: usize) -> Vec<([u8; 4], i64)> {
-    let tiles: Vec<u8> = tiles_of(bag);
-    let n = tiles.len();
-    let ours = ours.min(n);
-    let mut out: Vec<([u8; 4], i64)> = Vec::new();
-    let mut at = [0usize; 4];
-    let mut walk = |at: &[usize; 4]| {
-        let mut row = [0; 4];
-        for i in 0..n {
-            row[i] = tiles[at[i]];
-        }
-        row[..ours].sort_unstable();
-        match out.iter_mut().find(|(r, _)| *r == row) {
-            Some((_, k)) => *k += 1,
-            None => out.push((row, 1)),
-        }
-    };
-    fn permute(n: usize, i: usize, used: u8, at: &mut [usize; 4], walk: &mut impl FnMut(&[usize; 4])) {
-        if i == n {
-            return walk(at);
-        }
-        for j in 0..n {
-            if used & (1 << j) == 0 {
-                at[i] = j;
-                permute(n, i + 1, used | 1 << j, at, walk);
-            }
-        }
-    }
-    permute(n, 0, 0, &mut at, &mut walk);
-    out
-}
-
 fn tiles_of(rack: &Rack) -> Vec<u8> {
     rack.iter().enumerate().flat_map(|(t, &n)| std::iter::repeat_n(t as u8, n.into())).collect()
 }
 
 fn minus(a: &Rack, b: &Rack) -> Rack {
     std::array::from_fn(|i| a[i] - b[i])
-}
-
-/// A 128-bit name for a position seen by its mover.
-fn name(board: &[u8; 225], racks: [&Rack; 2], tail: [i64; 3]) -> [u64; 2] {
-    let mut h = [0x9e37_79b9_7f4a_7c15u64, 0xd6e8_feb8_6659_fd93];
-    let mut feed = |x: u64| {
-        h[0] = (h[0].rotate_left(23) ^ x).wrapping_mul(0xff51_afd7_ed55_8ccd);
-        h[1] = (h[1].rotate_left(37) ^ x).wrapping_mul(0x94d0_49bb_1331_11eb);
-        h[0] ^= h[0] >> 32;
-        h[1] ^= h[1] >> 29;
-    };
-    for bytes in [&board[..], &racks[0][..], &racks[1][..]] {
-        for chunk in bytes.chunks(8) {
-            let mut word = [0; 8];
-            word[..chunk.len()].copy_from_slice(chunk);
-            feed(u64::from_le_bytes(word));
-        }
-    }
-    for x in tail {
-        feed(x as u64);
-    }
-    h
 }
 
 /// A result seen from the root mover's or a chooser's side, or a sum of them
@@ -391,42 +379,23 @@ impl Value {
     }
 }
 
-/// What every worker may reuse: replies by information set and level, and
-/// what is known of empty-bag positions. A stored answer is the one the
-/// reader would have worked out, so sharing saves time and changes nothing.
-#[derive(Default)]
+/// What every worker may reuse: static moves, replies by information set and
+/// level, and what is known of empty-bag positions. A stored answer is the
+/// one the reader would have worked out, so sharing saves time and changes
+/// nothing.
 struct Shared {
-    replies: Shelf<([u64; 2], usize), Reply>,
-    ends: Shelf<[u64; 2], End>,
+    statics: Statics,
     playouts: AtomicU64,
     solves: AtomicU64,
     nodes: AtomicU64,
 }
 
-/// A map in independently locked parts.
-struct Shelf<K, V>(Vec<Mutex<HashMap<K, V>>>);
-
-impl<K, V> Default for Shelf<K, V> {
-    fn default() -> Self {
-        Self((0..64).map(|_| Mutex::default()).collect())
+impl Shared {
+    fn new(statics: Statics) -> Self {
+        Self { statics, playouts: AtomicU64::new(0), solves: AtomicU64::new(0), nodes: AtomicU64::new(0) }
     }
-}
-
-impl<K: Eq + std::hash::Hash, V: Copy> Shelf<K, V> {
-    /// Entries kept in one part; past it answers are worked out again.
-    const ROOM: usize = 1 << 15;
-
-    fn part(&self, h: u64) -> std::sync::MutexGuard<'_, HashMap<K, V>> {
-        self.0[(h >> 58) as usize].lock().unwrap_or_else(|p| p.into_inner())
-    }
-    fn get(&self, h: u64, key: &K) -> Option<V> {
-        self.part(h).get(key).copied()
-    }
-    fn put(&self, h: u64, key: K, value: V) {
-        let mut part = self.part(h);
-        if part.len() < Self::ROOM || part.contains_key(&key) {
-            part.insert(key, value);
-        }
+    fn tables(&self) -> &Tables {
+        self.statics.tables()
     }
 }
 
@@ -441,8 +410,19 @@ struct Reply {
     floor: i64,
 }
 
+impl Reply {
+    const SET: u128 = 1 << 127;
+    fn pack(self) -> u128 {
+        debug_assert!((0..1 << 32).contains(&self.floor));
+        Self::SET | pack(self.row) | (self.floor as u128) << 94 | u128::from(self.sure) << 126
+    }
+    fn unpack(v: u128) -> Self {
+        Self { row: unpack(v), sure: v >> 126 & 1 != 0, floor: (v >> 94) as u32 as i64 }
+    }
+}
+
 /// An empty-bag position, from its mover's side.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct End {
     /// Spread after static moves to the end.
     played: i32,
@@ -451,11 +431,34 @@ struct End {
     solved: Option<Solved>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Solved {
     cap: u64,
     half: Option<i64>,
     spread: i32,
+}
+
+impl End {
+    fn pack(self) -> u128 {
+        let low = 1 | u128::from(self.won) << 1 | u128::from(self.played as i16 as u16) << 8;
+        low | self.solved.map_or(0, |s| {
+            1 << 2 | (s.half.unwrap_or(3) as u128) << 3 | u128::from(s.spread as i16 as u16) << 24 | u128::from(s.cap) << 64
+        })
+    }
+    fn unpack(v: u128) -> Self {
+        let solved = (v >> 2 & 1 != 0).then(|| Solved {
+            cap: (v >> 64) as u64,
+            half: Some((v >> 3 & 3) as i64).filter(|&h| h < 3),
+            spread: i32::from((v >> 24) as u16 as i16),
+        });
+        Self { played: i32::from((v >> 8) as u16 as i16), won: v >> 1 & 1 != 0, solved }
+    }
+    /// Proofs outlive guesses, dear ones outlive cheap ones. `v` may be half
+    /// written by another thread, and then its cap can be 0.
+    fn worth(v: u128) -> u32 {
+        let e = Self::unpack(v);
+        e.solved.map_or(0, |s| 1 + 64 * u32::from(s.half.is_some()) + s.cap.checked_ilog2().unwrap_or(0))
+    }
 }
 
 struct Worker<'a> {
@@ -463,72 +466,114 @@ struct Worker<'a> {
     klv: &'a Klv,
     shared: &'a Shared,
     solver: v2::Leaves<'a>,
+    /// The board every line is played on and taken back from.
+    ground: Ground<'a>,
+    finder: Finder<'a>,
     hard: Instant,
-    /// The caller's stop, this search's own, and the answer given without it.
+    /// The caller's stop, which only the caller's thread may read, this
+    /// search's own, and the answer given without it.
     stops: [Option<&'a AtomicBool>; 3],
 }
 
-/// A board after a placement, ready for the next generator call.
-struct After<'a> {
-    board: [u8; 225],
-    prepared: Prepared<'a>,
+/// All that the threads of a search work on. Nobody waits for the last of
+/// them, so it is theirs, not the caller's.
+struct Job {
+    kwg: Kwg,
+    klv: Klv,
+    view: View,
+    cells: [[crate::movegen::Cell; 225]; 2],
+    root: Root,
+    shared: Shared,
+    hard: Instant,
+    halt: AtomicBool,
+    /// The caller has answered without this search.
+    answered: Option<Arc<AtomicBool>>,
 }
 
-impl<'a> After<'a> {
-    fn of(kwg: &'a Kwg, board: &[u8; 225], prepared: &Prepared<'a>, action: Action) -> Self {
-        let mut after = Self { board: *board, prepared: prepared.clone() };
-        if let Action::Place(slots) = action {
-            State::place(kwg, &mut after.board, &mut after.prepared, &slots);
+impl Job {
+    /// What a thread of the crew does.
+    fn work(&self, inbox: &Receiver<(usize, Task)>, outbox: &Sender<(usize, Answer)>) {
+        let mut worker = Worker::new(self, None);
+        for (i, task) in inbox {
+            #[cfg(test)]
+            tests::dawdle(i);
+            if self.halt.load(Relaxed) || outbox.send((i, worker.answer(&self.root, &task))).is_err() {
+                break;
+            }
         }
-        after
     }
 }
 
 /// The public side of a decision, and the chooser's rack.
+#[derive(Clone, Copy)]
 struct Seat {
-    rack: Rack,
+    rack: Tiles,
     scores: [i32; 2],
     scoreless: u8,
 }
 
+impl Seat {
+    /// The position after `row` with the other rack and the draw order known.
+    fn after(&self, row: (Action, i32), theirs: Tiles, order: &[u8]) -> Stand {
+        let mut bag = [0; MOST];
+        for (to, &from) in bag.iter_mut().zip(order.iter().rev()) {
+            *to = from;
+        }
+        let mut s = Stand {
+            racks: [self.rack, theirs],
+            bag,
+            left: order.len() as u8,
+            scores: self.scores,
+            turn: 0,
+            scoreless: self.scoreless,
+            terminal: false,
+        };
+        s.play(row);
+        s
+    }
+}
+
 impl<'a> Worker<'a> {
+    fn new(job: &'a Job, stop: Option<&'a AtomicBool>) -> Self {
+        let Job { kwg, klv, view, shared, .. } = job;
+        let prepared = Prepared::from_cells(kwg, job.cells);
+        Self {
+            kwg,
+            klv,
+            shared,
+            solver: v2::Leaves::new(kwg, &lanes::every(view)),
+            ground: Ground::new(kwg, klv, &view.board, &prepared, &shared.statics),
+            finder: Finder::new(klv, &shared.statics),
+            hard: job.hard,
+            stops: [stop, Some(&job.halt), job.answered.as_deref()],
+        }
+    }
+
     fn over(&self) -> bool {
         self.stops.iter().flatten().any(|s| s.load(Relaxed)) || Instant::now() >= self.hard
     }
 
-    /// The position after `row` with the other rack and the draw order known.
-    fn after(&self, seat: &Seat, after: &After<'a>, row: (Action, i32), theirs: Rack, order: &[u8]) -> State<'a> {
-        let mut bag = [0; 4];
-        for (to, &from) in bag.iter_mut().zip(order.iter().rev()) {
-            *to = from;
-        }
-        let mut s = State {
-            kwg: self.kwg,
-            board: after.board,
-            prepared: after.prepared.clone(),
-            racks: [seat.rack, theirs],
-            bag: DrawBag::new(&bag[..order.len()]),
-            scores: seat.scores,
-            turn: 0,
-            scoreless: seat.scoreless,
-            terminal: false,
-        };
-        s.advance(row.0, row.1, row.0.consumed(), &mut Rng::new(0));
-        s
-    }
-
     /// Plays the replies of `level` until the bag is empty or the game over,
     /// then values the position at level `ends`, for seat 0. None when time
-    /// ran out.
-    fn value(&mut self, mut s: State<'a>, mut level: usize, ends: usize) -> Option<Value> {
+    /// ran out. The board is `s`'s on entry and on return.
+    fn value(&mut self, mut s: Stand, mut level: usize, ends: usize) -> Option<Value> {
         let mut sure = true;
-        while !s.terminal && !s.bag.is_empty() {
-            let reply = self.reply(&s, level)?;
+        let depth = self.ground.depth();
+        let value = loop {
+            if s.terminal {
+                break Some(Value::known(s.scores[0] - s.scores[1]));
+            }
+            if s.left == 0 {
+                break self.end(&s, ends);
+            }
+            let Some(reply) = self.reply(&s, level) else { break None };
             sure &= reply.sure;
             level = LEVELS[level].next;
-            s.play(reply.row.0, reply.row.1, &mut Rng::new(0));
-        }
-        let mut v = if s.terminal { Value::known(s.scores[0] - s.scores[1]) } else { self.end(&s, ends)? };
+            self.ground.push(reply.row.0);
+            s.play(reply.row);
+        };
+        self.ground.back_to(depth);
+        let mut v = value?;
         if !sure {
             (v.lo, v.hi) = (0, 2);
         }
@@ -536,45 +581,56 @@ impl<'a> Worker<'a> {
     }
 
     /// An empty-bag position for seat 0.
-    fn end(&mut self, s: &State<'a>, level: usize) -> Option<Value> {
-        let me = s.turn;
-        let margin = s.scores[me] - s.scores[1 - me];
-        let key = name(&s.board, [&s.racks[me], &s.racks[1 - me]], [margin.into(), s.scoreless.into(), 0]);
-        let known = self.shared.ends.get(key[0], &key);
+    fn end(&mut self, s: &Stand, level: usize) -> Option<Value> {
+        self.ended(s, LEVELS[level].cap, LEVELS[level].window)
+    }
+
+    /// The same under a node cap, for the static spreads in `window`.
+    fn ended(&mut self, s: &Stand, mut cap: u64, window: [i32; 2]) -> Option<Value> {
+        let me = s.me();
+        let key = name(self.ground.name(), [s.racks[me], s.racks[1 - me]], [s.margin(), s.scoreless.into(), 0, 0]);
+        let known = self.shared.tables().ends.get(key).map(End::unpack);
         let mut end = match known {
             Some(end) => end,
             None => {
                 if self.over() {
                     return None;
                 }
-                let (played, won) = self.play_out(s);
+                self.shared.playouts.fetch_add(1, Relaxed);
+                let (played, won) = self.finder.play_out(&mut self.ground, s);
                 End { played, won, solved: None }
             }
         };
-        let Effort { mut cap, window, .. } = LEVELS[level];
         if !(window[0]..=window[1]).contains(&end.played) {
             cap = 0;
         }
         // An answer found under another cap could differ from this one's.
         let fits = |s: &Solved| s.cap == cap || s.cap < cap && s.half.is_some();
         if cap > 0 && !end.won && !end.solved.as_ref().is_some_and(fits) {
-            let r = self.solver.solve(&s.reply_view(), &s.prepared, cap, self.hard, self.stops)?;
+            let pool = self.solver.pool();
+            let position = Position {
+                racks: [me, 1 - me].map(|seat| pool.tiles(&s.racks[seat].rack())),
+                turn: 0,
+                spread: s.margin(),
+                scoreless: s.scoreless,
+            };
+            let r = self.solver.solve_on(&mut self.ground.plate, position, cap, self.hard, self.stops)?;
             self.shared.solves.fetch_add(1, Relaxed);
             self.shared.nodes.fetch_add(r.nodes, Relaxed);
             let solved = Solved { cap, half: r.wdl.map(|o| 1 + o as i64), spread: r.spread.unwrap_or(r.estimate) };
             let first = end.solved.replace(solved);
             // Keep a proof with the lowest cap that finds it.
             if first.is_none_or(|f| f.half.is_none() || solved.half.is_some() && cap < f.cap) {
-                self.shared.ends.put(key[0], key, end);
+                self.shared.tables().ends.put(key, end.pack(), End::worth);
             }
         } else if known.is_none() {
-            self.shared.ends.put(key[0], key, end);
+            self.shared.tables().ends.put(key, end.pack(), End::worth);
         }
         let v = match end.solved.filter(|_| cap > 0) {
             _ if end.won => Value::known(end.played),
             None => Value::open(chance(&PLAYED, end.played), end.played),
             Some(Solved { half: None, spread, .. }) => {
-                Value::open(chance(SEARCHED[usize::from(cap > 1_000) + usize::from(cap > 4_000)], spread), end.played)
+                Value::open(still_open(end.played, spread), end.played)
             }
             Some(Solved { half: Some(half), .. }) => {
                 let spread = [end.played.min(-1), 0, end.played.max(1)][half as usize];
@@ -584,63 +640,43 @@ impl<'a> Worker<'a> {
         Some(if me == 0 { v } else { v.flip() })
     }
 
-    /// The mover's final spread under static moves, and whether the first
-    /// one goes out and wins.
-    fn play_out(&self, s: &State<'a>) -> (i32, bool) {
-        self.shared.playouts.fetch_add(1, Relaxed);
-        let me = s.turn;
-        let mut s = s.clone();
-        let mut won = None;
-        while !s.terminal {
-            let (action, score) = best(self.kwg, self.klv, &s);
-            s.play(action, score, &mut Rng::new(0));
-            won.get_or_insert(s.terminal && s.scores[me] > s.scores[1 - me]);
-        }
-        (s.scores[me] - s.scores[1 - me], won == Some(true))
-    }
-
     /// The mover's reply at `level`: a function of what the mover can see.
-    fn reply(&mut self, s: &State<'a>, level: usize) -> Option<Reply> {
-        let me = s.turn;
-        let mut pool = s.racks[1 - me];
-        for &t in s.bag.iter() {
-            pool[usize::from(t)] += 1;
+    fn reply(&mut self, s: &Stand, level: usize) -> Option<Reply> {
+        if level == 0 {
+            return if self.over() { None } else { Some(Reply { row: self.finder.best(&mut self.ground, s), sure: false, floor: 0 }) };
         }
-        let seat = Seat { rack: s.racks[me], scores: [s.scores[me], s.scores[1 - me]], scoreless: s.scoreless };
-        let margin = i64::from(seat.scores[0] - seat.scores[1]);
-        let named = name(&s.board, [&seat.rack, &pool], [margin, s.scoreless.into(), s.bag.len() as i64]);
-        if let Some(reply) = self.shared.replies.get(named[0], &(named, level)) {
-            return Some(reply);
+        let me = s.me();
+        let pool = s.racks[1 - me] + s.bag();
+        let key = name(self.ground.name(), [s.racks[me], pool], [s.margin(), s.scoreless.into(), s.left.into(), level as i32]);
+        if let Some(reply) = self.shared.tables().replies.get(key) {
+            return Some(Reply::unpack(reply));
         }
         if self.over() {
             return None;
         }
-        let reply = if level == 0 {
-            Reply { row: best(self.kwg, self.klv, s), sure: false, floor: 0 }
-        } else {
-            self.search_reply(&seat, &s.board, &s.prepared, &pool, s.bag.len(), level)?
-        };
-        self.shared.replies.put(named[0], (named, level), reply);
+        let seat = Seat { rack: s.racks[me], scores: [s.scores[me], s.scores[1 - me]], scoreless: s.scoreless };
+        let reply = self.search_reply(&seat, &pool.rack(), s.left.into(), level)?;
+        self.shared.tables().replies.put(key, reply.pack(), |v| (v >> 120) as u32);
         Some(reply)
     }
 
-    /// One reply on one split of the pool: the sum over the draw orders.
-    #[allow(clippy::too_many_arguments)]
-    fn split(&mut self, seat: &Seat, after: &After<'a>, row: (Action, i32), pool: &Rack, bag: &Rack, next: usize, ends: usize) -> Option<Value> {
-        let theirs = minus(pool, bag);
+    /// One reply, already on the board, on one split of the pool: the sum
+    /// over the draw orders.
+    fn split(&mut self, seat: &Seat, row: (Action, i32), pool: &Rack, bag: &Rack, next: usize, ends: usize) -> Option<Value> {
+        let theirs = Tiles::of(&minus(pool, bag));
         let mut sum = Value::default();
         let n = count(bag);
-        for (order, ways) in orders(bag, takes(row.0)) {
-            let s = self.after(seat, after, row, theirs, &order[..n]);
-            sum.add(self.value(s, next, ends)?, ways);
+        for (order, ways) in orders(bag, takes(row.0)).iter() {
+            sum.add(self.value(seat.after(row, theirs, &order[..n]), next, ends)?, ways);
         }
         Some(sum)
     }
 
-    fn search_reply(&mut self, seat: &Seat, board: &[u8; 225], prepared: &Prepared<'a>, pool: &Rack, bag: usize, level: usize) -> Option<Reply> {
+    /// Leaves the board as it was, unless time runs out.
+    fn search_reply(&mut self, seat: &Seat, pool: &Rack, bag: usize, level: usize) -> Option<Reply> {
         let effort = LEVELS[level];
-        let field: Vec<(Action, i32)> = crate::movegen::words::top_k(
-            prepared, self.kwg.word_map(), &seat.rack, bag, leave_term(self.klv, None), effort.replies,
+        let field: Vec<(Action, i32)> = crate::movegen::words::top_k_klv(
+            self.ground.settle(), &seat.rack.rack(), bag, self.klv, effort.replies,
         )
         .into_iter()
         .map(|m| (m.action, m.score))
@@ -655,15 +691,14 @@ impl<'a> Worker<'a> {
         // Rank by playing out, on a sample when every reply will be solved.
         let (ranked, sample) = if effort.replies == ALL { (64, 12) } else { (field.len(), splits.len()) };
         let mut order = Vec::with_capacity(field.len());
-        let mut afters: Vec<Option<After<'a>>> = Vec::new();
         for (rank, &row) in field.iter().enumerate().take(ranked) {
-            let after = After::of(self.kwg, board, prepared, row.0);
+            self.ground.push(row.0);
             let mut sum = Value::default();
             for (held, ways) in splits.iter().take(sample) {
-                sum.add(self.split(seat, &after, row, pool, held, 0, 0)?, *ways);
+                sum.add(self.split(seat, row, pool, held, 0, 0)?, *ways);
             }
+            self.ground.pop();
             order.push((sum.est, sum.spread, rank));
-            afters.push(Some(after));
         }
         order.sort_by_key(|&(est, spread, rank)| (std::cmp::Reverse((est, spread)), rank));
         if effort.replies != ALL {
@@ -690,17 +725,14 @@ impl<'a> Worker<'a> {
         let mut likely: Option<((i64, i64), usize)> = None;
         for rank in order {
             let row = field[rank];
-            let after = match afters.get_mut(rank).and_then(Option::take) {
-                Some(after) => after,
-                None => After::of(self.kwg, board, prepared, row.0),
-            };
+            self.ground.push(row.0);
             trial.sort_by_key(|&i| (std::cmp::Reverse(hard[i]), i));
             let mut sum = Value { hi: whole, ..Value::default() };
             let mut cut = false;
             for &i in &trial {
                 let (held, ways) = splits[i];
                 let full = 2 * factorial(bag);
-                let v = self.split(seat, &after, row, pool, &held, effort.next, level)?;
+                let v = self.split(seat, row, pool, &held, effort.next, level)?;
                 hard[i] += full * PART - v.est;
                 sum.add(Value { hi: v.hi - full, ..v }, ways);
                 if let Some((floor, best)) = sure && (sum.hi < floor || sum.hi == floor && rank > best) {
@@ -708,6 +740,7 @@ impl<'a> Worker<'a> {
                     break;
                 }
             }
+            self.ground.pop();
             ceilings.push((sum.hi, rank));
             if cut {
                 continue;
@@ -738,6 +771,8 @@ impl<'a> Worker<'a> {
 struct Cell {
     value: Value,
     level: usize,
+    /// The highest level at which a proof was tried.
+    tried: usize,
     orders: Vec<Order>,
 }
 
@@ -789,15 +824,22 @@ impl Arm {
         let (mut lo, mut hi, mut est, mut spread, mut seen, mut all) = (0i128, 0i128, 0i128, 0i128, 0i128, 0i128);
         let mut flattery = 0.;
         let (mut n, mut level) = (0, EXACT);
+        // Racks are priced in their random order. One past the first gap is
+        // known to be lost without a look, which makes it no fair sample.
+        let mut fair = true;
         for (cell, world) in cells.iter().zip(worlds) {
             let w = i128::from(world.weight);
             all += w;
             let Some(c) = cell else {
                 hi += w * i128::from(full);
+                fair = false;
                 continue;
             };
             lo += w * i128::from(c.value.lo);
             hi += w * i128::from(c.value.hi);
+            if !fair {
+                continue;
+            }
             est += w * i128::from(c.value.est);
             spread += w * i128::from(c.value.spread);
             seen += w;
@@ -826,20 +868,28 @@ struct Task {
     arm: usize,
     cells: Vec<usize>,
     level: usize,
+    /// Narrow the bounds of these cells, of a move that leaves tiles in the
+    /// bag, instead of pricing them.
+    want: Option<prune::Want>,
+    /// Solve the positions a drained bag leaves, whatever static play says.
+    proof: bool,
+    /// The cells are racks, and their plays that end the game are asked for.
+    outs: bool,
 }
 
 enum Answer {
     Priced(Vec<(usize, Cell)>),
+    Narrowed(usize, Vec<(usize, [i64; 2])>),
     /// Not issued: the move was done by then.
     Skipped,
+    /// To `Task::outs`: each rack's plays that end the game.
+    Outs(Vec<(usize, Vec<prune::OutWitness>)>),
     /// Out of time.
     Cut,
 }
 
-struct Root<'a> {
+struct Root {
     seat: Seat,
-    board: [u8; 225],
-    prepared: Prepared<'a>,
     bag: usize,
     /// Keep each cell's draw orders for the report.
     draws: bool,
@@ -848,40 +898,56 @@ struct Root<'a> {
 }
 
 impl<'a> Worker<'a> {
-    fn task(&mut self, root: &Root<'a>, task: &Task) -> Option<Vec<(usize, Cell)>> {
-        let row = root.rows[task.arm];
-        let after = After::of(self.kwg, &root.board, &root.prepared, row.0);
-        task.cells.iter().map(|&i| Some((i, self.cell(root, &after, row, &root.worlds[i], task.level)?))).collect()
+    fn answer(&mut self, root: &Root, task: &Task) -> Answer {
+        if self.over() {
+            return Answer::Cut;
+        }
+        match task.want {
+            _ if task.outs => self.outs_task(root, task),
+            Some(want) => self.narrow_task(root, task, want).map(|cells| Answer::Narrowed(task.level, cells)),
+            None if task.proof => self.solve_task(root, task).map(Answer::Priced),
+            None => self.task(root, task).map(Answer::Priced),
+        }
+        .unwrap_or(Answer::Cut)
     }
 
-    fn cell(&mut self, root: &Root<'a>, after: &After<'a>, row: (Action, i32), world: &World, level: usize) -> Option<Cell> {
+    /// None when time ran out.
+    fn task(&mut self, root: &Root, task: &Task) -> Option<Vec<(usize, Cell)>> {
+        let row = root.rows[task.arm];
+        self.ground.push(row.0);
+        let cells = task.cells.iter().map(|&i| Some((i, self.cell(root, row, &root.worlds[i], task.level)?))).collect();
+        self.ground.back_to(0);
+        cells
+    }
+
+    /// The root move is on the board.
+    fn cell(&mut self, root: &Root, row: (Action, i32), world: &World, level: usize) -> Option<Cell> {
         let bag = root.bag;
         let full = 2 * factorial(bag);
-        let mut draws = orders(&world.bag, takes(row.0));
+        let draws = orders(&world.bag, takes(row.0));
         // The first look takes a few orders where the opponent draws too.
-        let every = draws.len();
-        if level == 0 && every > 4 {
-            let stride = every.div_ceil(3);
-            draws = draws.into_iter().step_by(stride).collect();
-        }
+        let stride = if level == 0 && draws.len() > 4 { draws.len().div_ceil(3) } else { 1 };
         let mut sum = Value::default();
         let mut priced = 0;
         let mut ceiling = full;
-        let mut out = Vec::new();
-        for (i, &(tiles, ways)) in draws.iter().enumerate() {
-            let s = self.after(&root.seat, after, row, world.theirs, &tiles[..bag]);
-            if i == 0 && !s.terminal && !s.bag.is_empty() {
+        let mut out = Vec::with_capacity(draws.len().div_ceil(stride));
+        let theirs = Tiles::of(&world.theirs);
+        for (i, (tiles, ways)) in draws.iter().step_by(stride).enumerate() {
+            let s = root.seat.after(row, theirs, &tiles[..bag]);
+            if i == 0 && !s.terminal && s.left > 0 {
                 // The replier takes the reply worth most to them, so at
                 // least `floor` over all they think possible. What of that
                 // cannot lie outside the draws open to this rack, we lose.
-                let left = s.bag.len();
+                let left = usize::from(s.left);
                 let reply = self.reply(&s, level)?;
-                let pool = count(&s.racks[0]) + left;
+                let pool = s.racks[0].count() + left;
                 let (open, here) = (choose(pool, left) * factorial(left), choose(bag, left) * factorial(left));
                 let lost = (reply.floor - 2 * (open - here)).max(0);
                 ceiling = (2 * here - lost) * factorial(bag) / here;
             }
-            let v = self.value(s, level, level)?;
+            let cap = LEVELS[level].cap;
+            // Nothing but the solve is uncertain here, so no window.
+            let v = if s.left == 0 && !s.terminal && cap > 0 { self.ended(&s, cap, WIDE)? } else { self.value(s, level, level)? };
             sum.add(v, ways);
             priced += ways;
             if root.draws {
@@ -902,40 +968,60 @@ impl<'a> Worker<'a> {
         } else {
             level
         };
-        Some(Cell { value: sum, level, orders: out })
+        Some(Cell { value: sum, level, tried: 0, orders: out })
     }
 }
 
 /// The state of a search on its own thread: every answer passes through here
 /// in a fixed order.
-struct Search<'s, 'a> {
-    view: &'s View,
+struct Search<'s> {
+    job: &'s Job,
     settings: &'s Settings<'s>,
-    root: &'s Root<'a>,
-    shared: &'s Shared,
     arms: Vec<Arm>,
     full: i64,
     /// The best lower bound of any move, and the move.
     floor: (i128, usize),
-    tasks: Option<Sender<(usize, Task)>>,
-    answers: Receiver<(usize, Answer)>,
-    /// The worker of a search on one thread.
-    alone: Option<Worker<'a>>,
-    halt: &'s AtomicBool,
+    hands: Hands<'s>,
     start: Instant,
     cut: bool,
     passes: usize,
     posted: Option<Instant>,
+    /// The caller's ear, and when it last heard something.
+    tell: &'s dyn Fn(&Report),
+    told: std::cell::Cell<Instant>,
 }
 
-impl<'a> Search<'_, 'a> {
+/// Who does the tasks: threads of their own, or the caller's.
+enum Hands<'s> {
+    Crew(Crew<Task, Answer>),
+    Alone(Box<Worker<'s>>),
+}
+
+impl Search<'_> {
+    /// Time to answer, or nobody waits for the answer.
+    fn over(&self) -> bool {
+        let stops = [Some(&self.job.halt), self.settings.stop, self.job.answered.as_deref()];
+        stops.into_iter().flatten().any(|s| s.load(Relaxed)) || Instant::now() >= self.job.hard
+    }
+
+    /// Tells the caller how it stands, if that is due.
+    fn news(&self) {
+        if self.settings.news.is_some_and(|every| self.told.get().elapsed() >= every) {
+            self.told.set(Instant::now());
+            (self.tell)(&self.report(false));
+        }
+    }
+
     /// Nothing more can make this move worth more than the best one is sure of.
     fn done(&self, arm: usize) -> bool {
         self.arms[arm].sum.hi <= self.floor.0 && arm != self.floor.1
     }
 
+    /// The deepest level a move was priced at. With three or four tiles in the
+    /// bag those that empty it skip levels and say nothing about the rest.
     fn top_level(&self) -> usize {
-        self.arms.iter().map(|a| a.sum.level).filter(|&l| l != EXACT).max().unwrap_or(0)
+        let bag = self.job.root.bag;
+        self.arms.iter().filter(|a| bag <= 2 || a.takes < bag).map(|a| a.sum.level).filter(|&l| l != EXACT).max().unwrap_or(0)
     }
 
     /// What the estimate may be off by, for want of work.
@@ -991,7 +1077,16 @@ impl<'a> Search<'_, 'a> {
     fn merge(&mut self, arm: usize, answer: Answer) {
         let cells = match answer {
             Answer::Priced(cells) => cells,
+            Answer::Narrowed(level, cells) => {
+                let bounded = |(i, [lo, hi]): (usize, [i64; 2])| {
+                    let mut cell = self.arms[arm].cells[i].clone().expect("a cell priced before");
+                    (cell.value.lo, cell.value.hi, cell.tried) = (lo, hi, level);
+                    (i, cell)
+                };
+                cells.into_iter().map(bounded).collect()
+            }
             Answer::Skipped => return,
+            Answer::Outs(_) => unreachable!("asked for by `losses` only"),
             Answer::Cut => {
                 self.cut = true;
                 return;
@@ -1004,14 +1099,15 @@ impl<'a> Search<'_, 'a> {
                 new.value.hi = new.value.hi.min(old.value.hi);
                 debug_assert!(new.value.lo <= new.value.hi, "bounds of one cell disagree");
                 new.value.est = new.value.est.clamp(new.value.lo * PART, new.value.hi * PART);
+                new.tried = new.tried.max(old.tried);
                 if new.value.lo == new.value.hi {
                     new.level = EXACT;
                 }
             }
             a.cells[i] = Some(new);
         }
-        a.sum = Arm::summary(&a.cells, &self.root.worlds, self.full, a.takes >= self.root.bag);
-        if a.sum.lo > self.floor.0 {
+        a.sum = Arm::summary(&a.cells, &self.job.root.worlds, self.full, a.takes >= self.job.root.bag);
+        if a.sum.lo > self.floor.0 || a.sum.lo == self.floor.0 && arm < self.floor.1 {
             self.floor = (a.sum.lo, arm);
         }
         let now = Instant::now();
@@ -1022,7 +1118,7 @@ impl<'a> Search<'_, 'a> {
             && d.target < d.hard
             && !self.open()
         {
-            self.halt.store(true, Relaxed);
+            self.job.halt.store(true, Relaxed);
         }
         if published::wanted() && self.posted.is_none_or(|t| now - t > Duration::from_millis(2)) {
             self.posted = Some(now);
@@ -1035,7 +1131,7 @@ impl<'a> Search<'_, 'a> {
         let a = &self.arms[best];
         let same = a.cells.iter().all(|c| c.as_ref().is_some_and(|c| c.value.lo == self.full));
         let uniform = self.settings.racks.is_none_or(RackWeights::is_uniform);
-        published::post(self.view, published::Leader {
+        published::post(&self.job.view, published::Leader {
             action: a.row.0,
             score: a.row.1,
             source: "pre-endgame",
@@ -1053,11 +1149,17 @@ impl<'a> Search<'_, 'a> {
 
     /// The work of one pass: the likeliest best moves, each one's likeliest
     /// losses first, the leader's cells before the rest's. A move that empties
-    /// the bag has no reply for level 1 to improve and gets level 2's solves.
+    /// the bag has no reply to improve, only the empty bag after it, so its
+    /// caps run ahead of the other moves' levels. After 1,000, 4,000 and
+    /// 32,000 nodes its worth is off by 4.2, 3.1 and 2.2 points of a hundred at
+    /// bag 3 and by 2.5, 1.5 and 0.9 at bag 4. At bag 3 it starts with the
+    /// last; at bag 4, where solves take more nodes and racks are many, with
+    /// the first. With one or two tiles in the bag the proofs choose the caps
+    /// and it keeps the level of the pass.
     fn plan(&self, (level, width, racks): (usize, usize, usize)) -> Vec<Task> {
         let top = self.top_level().max(level);
         let mut field: Vec<usize> = (0..self.arms.len()).filter(|&i| !self.done(i)).collect();
-        if self.arms.iter().any(|a| a.sum.cells > 0) {
+        if self.passes > 0 {
             let hope: Vec<f64> = (0..self.arms.len()).map(|i| ((self.arms[i].sum.win + self.doubt(i, top)) * 1e9).round()).collect();
             let blank = |i: usize| self.arms[i].sum.cells == 0;
             // Moves not looked at yet wait in static order behind the rest.
@@ -1069,8 +1171,12 @@ impl<'a> Search<'_, 'a> {
             });
         }
         field.truncate(width);
-        let drains = |arm: usize| self.arms[arm].takes >= self.root.bag;
-        let level_of = |arm: usize| if level == 1 && drains(arm) { 2 } else { level };
+        let drains = |arm: usize| self.arms[arm].takes >= self.job.root.bag;
+        let level_of = |arm: usize| match level {
+            1..=5 if drains(arm) && self.job.root.bag == 3 => level.max(2) + 2,
+            1..=5 if drains(arm) && self.job.root.bag == 4 => level + 1,
+            _ => level,
+        };
         let mut work: Vec<(usize, Vec<usize>)> = field
             .into_iter()
             .map(|i| {
@@ -1091,7 +1197,7 @@ impl<'a> Search<'_, 'a> {
             .collect();
         let size = if level == 0 { 8 } else { 1 };
         let mut tasks = Vec::new();
-        let task = |arm: usize, cells: &[usize]| Task { arm, cells: cells.to_vec(), level: level_of(arm) };
+        let task = |arm: usize, cells: &[usize]| Task { arm, cells: cells.to_vec(), level: level_of(arm), want: None, proof: false, outs: false };
         if level > 0 && !work.is_empty() {
             let (arm, cells) = work.remove(0);
             tasks.extend(cells.chunks(size).map(|c| task(arm, c)));
@@ -1111,27 +1217,86 @@ impl<'a> Search<'_, 'a> {
         let mut tasks = tasks.into_iter();
         for i in 0..total + WINDOW {
             while merged < total && merged + WINDOW <= i {
-                let answer = loop {
-                    match waiting.remove(&merged) {
-                        Some(answer) => break answer,
-                        None => {
-                            let (at, answer) = self.answers.recv().expect("a worker answers every task");
-                            waiting.insert(at, answer);
+                while !waiting.contains_key(&merged) {
+                    let Some((at, answer)) = self.next() else {
+                        // Take what is finished, and go.
+                        self.cut = true;
+                        waiting.extend(std::iter::from_fn(|| self.ready()));
+                        for i in merged..total {
+                            if let Some(answer) = waiting.remove(&i) {
+                                self.merge(arms[i], answer);
+                            }
                         }
-                    }
-                };
+                        return;
+                    };
+                    waiting.insert(at, answer);
+                }
+                let answer = waiting.remove(&merged).expect("just found");
                 self.merge(arms[merged], answer);
                 merged += 1;
+                self.news();
             }
             let Some(task) = tasks.next() else { continue };
             if self.cut || self.done(task.arm) {
                 waiting.insert(i, Answer::Skipped);
-            } else if let Some(worker) = &mut self.alone {
-                waiting.insert(i, worker.task(self.root, &task).map_or(Answer::Cut, Answer::Priced));
             } else {
-                self.tasks.as_ref().expect("workers").send((i, task)).expect("workers wait for tasks");
+                match &mut self.hands {
+                    Hands::Crew(crew) => crew.give(i, task),
+                    Hands::Alone(worker) => {
+                        waiting.insert(i, worker.answer(&self.job.root, &task));
+                    }
+                }
             }
         }
+    }
+
+    /// Does tasks that do not depend on each other's answers. `take` gets
+    /// each answer as it comes, with its place among the tasks.
+    fn each(&mut self, tasks: Vec<Task>, mut take: impl FnMut(&mut Self, usize, Answer)) {
+        let total = tasks.len();
+        let mut tasks = tasks.into_iter().enumerate();
+        if let Hands::Crew(crew) = &self.hands {
+            tasks.by_ref().for_each(|(i, task)| crew.give(i, task));
+        }
+        for _ in 0..total {
+            if self.cut {
+                return;
+            }
+            let answer = match &mut self.hands {
+                Hands::Alone(worker) => tasks.next().map(|(i, task)| (i, worker.answer(&self.job.root, &task))),
+                Hands::Crew(_) => self.next(),
+            };
+            let Some((i, answer)) = answer else {
+                self.cut = true;
+                while let Some((i, answer)) = self.ready() {
+                    take(self, i, answer);
+                }
+                return;
+            };
+            take(self, i, answer);
+            self.news();
+        }
+    }
+
+    /// The crew's next answer, or none if it is time to go.
+    fn next(&self) -> Option<(usize, Answer)> {
+        let Hands::Crew(crew) = &self.hands else { return None };
+        loop {
+            let soon = self.settings.news.map_or(self.job.hard, |every| self.job.hard.min(Instant::now() + every));
+            let answer = crew.next(soon, || self.over() || Instant::now() >= soon);
+            if answer.is_none() && !self.over() {
+                self.news();
+                continue;
+            }
+            if answer.is_none() {
+                self.job.halt.store(true, Relaxed);
+            }
+            return answer;
+        }
+    }
+    fn ready(&self) -> Option<(usize, Answer)> {
+        let Hands::Crew(crew) = &self.hands else { return None };
+        crew.ready()
     }
 
     fn report(&self, finished: bool) -> Report {
@@ -1145,17 +1310,17 @@ impl<'a> Search<'_, 'a> {
                 .then(t.spread.total_cmp(&s.spread))
                 .then(i.cmp(&j))
         });
-        let mass: i128 = self.root.worlds.iter().map(|w| i128::from(w.weight)).sum::<i128>() * i128::from(self.full);
+        let mass: i128 = self.job.root.worlds.iter().map(|w| i128::from(w.weight)).sum::<i128>() * i128::from(self.full);
         let lines = order
             .into_iter()
             .map(|i| {
                 let a = &self.arms[i];
                 let mut draws = Vec::new();
                 if self.settings.draws {
-                    for (cell, world) in a.cells.iter().zip(&self.root.worlds) {
+                    for (cell, world) in a.cells.iter().zip(&self.job.root.worlds) {
                         draws.extend(cell.iter().flat_map(|c| &c.orders).map(|o| Draw {
-                            tiles: o.tiles[..self.root.bag].to_vec(),
-                            ours: a.takes.min(self.root.bag),
+                            tiles: o.tiles[..self.job.root.bag].to_vec(),
+                            ours: a.takes.min(self.job.root.bag),
                             count: u64::from(o.ways) * world.ways as u64,
                             outcome: o.outcome,
                             proved: o.proved,
@@ -1179,23 +1344,32 @@ impl<'a> Search<'_, 'a> {
             proved: self.proved(),
             passes: self.passes,
             finished,
-            playouts: self.shared.playouts.load(Relaxed),
-            solves: self.shared.solves.load(Relaxed),
-            nodes: self.shared.nodes.load(Relaxed),
+            playouts: self.job.shared.playouts.load(Relaxed),
+            solves: self.job.shared.solves.load(Relaxed),
+            nodes: self.job.shared.nodes.load(Relaxed),
             elapsed: self.start.elapsed(),
         }
     }
 }
 
+/// Frees what turns hand on to each other: a benchmark's cold start.
+pub(super) fn cool() {
+    state::Tables::forget();
+}
+
 /// Searches `view` (one to four tiles in the bag). `on_pass` gets a report
-/// after every pass but the last.
-pub fn solve(kwg: &Kwg, klv: &Klv, view: &View, settings: &Settings<'_>, mut on_pass: impl FnMut(&Report)) -> Report {
+/// after every pass but the last, and inside one as [`Settings::news`] asks.
+pub fn solve(kwg: &Kwg, klv: &Klv, view: &View, settings: &Settings<'_>, on_pass: impl FnMut(&Report)) -> Report {
     let start = Instant::now();
+    let on_pass = std::cell::RefCell::new(on_pass);
+    let tell = |r: &Report| on_pass.borrow_mut()(r);
+    // Until this returns: dropped last.
+    let _ahead = (settings.threads > 1).then(Ahead::of_the_rest);
     let bag = count(&view.unseen) - view.opponent_rack_size;
     assert!(BAGS.contains(&bag), "the pre-endgame has one to four tiles in the bag");
     let prepared = Prepared::new(kwg, &view.board);
     let mut rows: Vec<(Action, i32)> =
-        crate::movegen::words::top_k(&prepared, kwg.word_map(), &view.rack, bag, leave_term(klv, None), ALL)
+        crate::movegen::words::top_k_klv(&prepared, &view.rack, bag, klv, ALL)
             .into_iter()
             .map(|m| (m.action, m.score))
             .collect();
@@ -1226,75 +1400,77 @@ pub fn solve(kwg: &Kwg, klv: &Klv, view: &View, settings: &Settings<'_>, mut on_
         })
         .collect();
     let root = Root {
-        seat: Seat { rack: view.rack, scores: view.scores, scoreless: view.scoreless },
-        board: view.board,
-        prepared,
+        seat: Seat { rack: Tiles::of(&view.rack), scores: view.scores, scoreless: view.scoreless },
         bag,
         draws: settings.draws,
         worlds,
         rows,
     };
-    let shared = Shared::default();
-    let halt = AtomicBool::new(false);
     let far = start + Duration::from_secs(1 << 30);
-    let hard = settings.deadline.map_or(far, |d| d.hard);
-    let answered = published::answered_flag();
-    let worker = || Worker { kwg, klv, shared: &shared, solver: v2::Leaves::new(kwg), hard, stops: [settings.stop, Some(&halt), answered.as_deref()] };
-    let (tasks, inbox) = unbounded::<(usize, Task)>();
-    let (outbox, answers) = unbounded();
-    std::thread::scope(|scope| {
-        let threads = settings.threads.max(1);
-        if threads > 1 {
-            for _ in 0..threads {
-                let (inbox, outbox, root, worker) = (inbox.clone(), outbox.clone(), &root, &worker);
-                scope.spawn(move || {
-                    let mut worker = worker();
-                    for (i, task) in inbox {
-                        let answer = worker.task(root, &task).map_or(Answer::Cut, Answer::Priced);
-                        if outbox.send((i, answer)).is_err() {
-                            break;
-                        }
-                    }
-                });
-            }
+    let job = Arc::new(Job {
+        kwg: kwg.clone(),
+        klv: klv.clone(),
+        view: view.clone(),
+        cells: prepared.cells,
+        root,
+        shared: Shared::new(Statics::new(view)),
+        hard: settings.deadline.map_or(far, |d| d.hard),
+        halt: AtomicBool::new(false),
+        answered: published::answered_flag(),
+    });
+    let threads = settings.threads.max(1);
+    let mut search = Search {
+        job: &job,
+        settings,
+        arms,
+        full,
+        floor: (0, 0),
+        hands: if threads > 1 {
+            Hands::Crew(Crew::start(threads, &job, Job::work))
+        } else {
+            Hands::Alone(Box::new(Worker::new(&job, settings.stop)))
+        },
+        start,
+        cut: false,
+        passes: 0,
+        posted: None,
+        tell: &tell,
+        told: std::cell::Cell::new(start),
+    };
+    let mut finished = search.arms.len() == 1 && settings.only.is_empty();
+    let steps = steps(bag);
+    for (i, &step) in steps.iter().enumerate() {
+        if finished || settings.passes.is_some_and(|n| i >= n) {
+            break;
         }
-        drop((inbox, outbox));
-        let mut search = Search {
-            view,
-            settings,
-            root: &root,
-            shared: &shared,
-            arms,
-            full,
-            floor: (0, 0),
-            tasks: (threads > 1).then_some(tasks),
-            answers,
-            alone: (threads == 1).then(&worker),
-            halt: &halt,
-            start,
-            cut: false,
-            passes: 0,
-            posted: None,
-        };
-        let mut finished = search.arms.len() == 1 && settings.only.is_empty();
-        for (i, &pass) in PASSES.iter().enumerate() {
-            if finished || settings.passes.is_some_and(|n| i >= n) {
-                break;
+        match step {
+            Step::Price(pass) => {
+                let work = search.plan(pass);
+                search.run(work);
             }
-            let work = search.plan(pass);
-            search.run(work);
-            if search.cut {
-                break;
-            }
-            search.passes = i + 1;
-            search.post();
-            finished = search.proved() || i + 1 == PASSES.len();
-            if !finished {
-                on_pass(&search.report(false));
-            }
+            Step::Losses => search.losses(),
+            Step::Sweep(level) => search.sweep(level),
+            Step::Prove(level) => search.prove(level),
         }
-        search.report(finished)
-    })
+        if search.cut {
+            break;
+        }
+        search.passes = i + 1;
+        search.post();
+        finished = search.proved() || i + 1 == steps.len();
+        if !finished {
+            tell(&search.report(false));
+            search.told.set(Instant::now());
+        }
+    }
+    let report = search.report(finished);
+    job.halt.store(true, Relaxed);
+    // Nothing is freed on the caller's clock: up to a million cells, and
+    // the job if its threads have gone already.
+    let arms = std::mem::take(&mut search.arms);
+    drop(search);
+    discard((arms, job));
+    report
 }
 
 #[cfg(test)]
@@ -1302,7 +1478,7 @@ mod tests {
     use super::*;
 
     /// A CGP position with every unseen tile hidden, `bag` of them in the bag.
-    fn cgp(text: &str, bag: usize) -> View {
+    pub(super) fn cgp(text: &str, bag: usize) -> View {
         let part: Vec<&str> = text.split(' ').collect();
         let tile = |c: char| if c == '?' { 26 } else { c.to_ascii_uppercase() as usize - 65 };
         let (mut board, mut unseen, mut rack, mut q, mut gap) = ([0; 225], crate::referee::DISTRIBUTION, [0; 27], 0, 0);
@@ -1326,13 +1502,32 @@ mod tests {
         View { board, rack, unseen, opponent_rack_size: count(&unseen) - bag, scores: [scores[0], scores[1]], scoreless: part[3].parse().unwrap(), last: None }
     }
 
-    fn lexicon() -> (Kwg, Klv) {
+    pub(super) fn lexicon() -> (Kwg, Klv) {
         let read = |k: &str| std::fs::read(std::env::var(k).unwrap()).unwrap();
         (Kwg::from_bytes(&read("CRAB_KWG")).unwrap(), Klv::from_bytes(&read("CRAB_KLV")).unwrap())
     }
 
+    /// Recorded positions with the size of their bag.
+    pub(super) fn positions() -> Vec<(usize, View)> {
+        [(TONE, 4), (FILM, 3), (ACID, 2), (JO, 2)].map(|(text, bag)| (bag, cgp(text, bag))).to_vec()
+    }
+
+    /// A worker of its own on `v`'s board, without a clock.
+    pub(super) fn worker<'a>(kwg: &'a Kwg, klv: &'a Klv, shared: &'a Shared, v: &View, prepared: &Prepared<'a>) -> Worker<'a> {
+        Worker {
+            kwg,
+            klv,
+            shared,
+            solver: v2::Leaves::new(kwg, &lanes::every(v)),
+            ground: Ground::new(kwg, klv, &v.board, prepared, &shared.statics),
+            finder: Finder::new(klv, &shared.statics),
+            hard: Instant::now() + Duration::from_secs(9999),
+            stops: [None; 3],
+        }
+    }
+
     /// The placed tiles alone: "E11E E13U 6".
-    fn text(row: (Action, i32)) -> String {
+    pub(super) fn text(row: (Action, i32)) -> String {
         match row.0 {
             Action::Place(slots) => {
                 let mut out = String::new();
@@ -1344,6 +1539,86 @@ mod tests {
             }
             _ => "pass".into(),
         }
+    }
+
+    /// Whether one thread of a crew sleeps for three seconds: what a full
+    /// machine does to a thread it does not run.
+    static DAWDLE: AtomicBool = AtomicBool::new(false);
+    pub(super) fn dawdle(task: usize) {
+        if task == 5 && DAWDLE.load(Relaxed) {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+    }
+
+    /// What a slot holds between the two halves of another thread's write is
+    /// weighed too.
+    #[test]
+    fn a_half_written_end_has_a_worth() {
+        let old = End { played: -7, won: false, solved: None }.pack();
+        let new = End { played: -7, won: false, solved: Some(Solved { cap: 32_000, half: Some(0), spread: -9 }) }.pack();
+        let torn = old >> 64 << 64 | u128::from(new as u64);
+        assert!(End::unpack(torn).solved.unwrap().cap == 0 && End::worth(torn) < End::worth(new));
+    }
+
+    /// Twelve threads on two lines of a shelf: every write evicts, and every
+    /// thread reads what another is writing. None may panic, and a name gives
+    /// back only what was stored under it.
+    #[test]
+    fn threads_meet_on_a_small_shelf() {
+        let shelf = state::Shelf::new(2);
+        let end = |name: u64, solved: bool| End {
+            played: name as i32 - 8,
+            won: false,
+            solved: solved.then_some(Solved { cap: 1_000 << (name % 6), half: (name % 2 == 0).then_some(name as i64 % 3), spread: 3 * name as i32 }),
+        };
+        std::thread::scope(|scope| {
+            for thread in 1..=12u64 {
+                let (shelf, end) = (&shelf, &end);
+                scope.spawn(move || {
+                    let mut x = thread;
+                    for _ in 0..200_000 {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        let name = x >> 8 & 15;
+                        let key = [(name + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15), (name + 1).wrapping_mul(0xd6e8_feb8_6659_fd93)];
+                        if let Some(v) = shelf.get(key).map(End::unpack) {
+                            assert!(v == end(name, false) || v == end(name, true), "{name} gave {v:?}");
+                        }
+                        shelf.put(key, end(name, x >> 20 & 1 == 0).pack(), End::worth);
+                    }
+                });
+            }
+        });
+    }
+
+    /// At the deadline and on a stop, whatever the threads are doing.
+    #[test]
+    #[ignore = "set CRAB_KWG and CRAB_KLV"]
+    fn answers_on_time_with_a_thread_missing() {
+        let (kwg, klv) = lexicon();
+        kwg.word_map();
+        DAWDLE.store(true, Relaxed);
+        for (position, bag) in [(TONE, 4), (FILM, 3), (ACID, 2)] {
+            let view = cgp(position, bag);
+            let told = AtomicBool::new(false);
+            let ms = |n| Duration::from_millis(n);
+            let start = Instant::now();
+            let r = solve(&kwg, &klv, &view, &Settings { threads: 3, deadline: Some(Deadline::from(start + ms(300))), ..Default::default() }, |_| {});
+            let late = start.elapsed();
+            assert!(!r.lines.is_empty() && late < ms(1_300), "{late:?} for 300 ms at bag {bag}");
+            let start = Instant::now();
+            let late = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(ms(300));
+                    told.store(true, Relaxed);
+                });
+                solve(&kwg, &klv, &view, &Settings { threads: 3, stop: Some(&told), ..Default::default() }, |_| {});
+                start.elapsed()
+            });
+            assert!(late < ms(1_300), "stopped at 300 ms, back after {late:?} at bag {bag}");
+        }
+        DAWDLE.store(false, Relaxed);
     }
 
     #[test]
@@ -1366,10 +1641,82 @@ mod tests {
 
     #[test]
     fn a_win_chance_never_falls_with_the_spread() {
-        for knots in std::iter::once(&PLAYED[..]).chain(SEARCHED) {
-            let line: Vec<f64> = (-200..200).map(|x| chance(knots, x)).collect();
-            assert!(line.is_sorted() && line[0] == 0. && line[399] == 1.);
+        let line: Vec<f64> = (-200..200).map(|x| chance(&PLAYED, x)).collect();
+        assert!(line.is_sorted() && line[0] == 0. && line[399] == 1.);
+        for x in -200..200 {
+            assert!((-200..200).map(|y| still_open(x, y)).is_sorted() && (-200..200).map(|y| still_open(y, x)).is_sorted());
         }
+    }
+
+    /// The data behind [`still_open`]: empty-bag positions reached from those
+    /// in POSITIONS (one JSON object a line with `bag` and `cgp`) by random
+    /// plays among the static best eight. A line a position goes to OUT: bag,
+    /// board, static spread for the mover and whether it goes out and wins,
+    /// then for each cap half points or -, spread and nodes. The last cap is
+    /// the truth. Fit a logistic in tanh(static / 20) and tanh(spread / 45) to
+    /// the solves without a result, and score it on boards left out.
+    #[test]
+    #[ignore = "set CRAB_KWG, CRAB_KLV, POSITIONS and OUT"]
+    fn open_solves() {
+        use std::{fmt::Write as _, io::Write as _};
+        let (kwg, klv) = lexicon();
+        let get = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (bag, each, until) = (get("BAG", 3), get("EACH", 30), Instant::now() + Duration::from_millis(get("MS", 90_000) as u64));
+        let views: Vec<View> = std::fs::read_to_string(std::env::var("POSITIONS").unwrap())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|v| v["bag"] == bag)
+            .skip(get("SKIP", 0))
+            .map(|v| cgp(v["cgp"].as_str().unwrap(), bag))
+            .collect();
+        let out = std::sync::Mutex::new(std::fs::File::create(std::env::var("OUT").unwrap()).unwrap());
+        let next = AtomicU64::new(0);
+        let work = || {
+            loop {
+                let board = next.fetch_add(1, Relaxed) as usize;
+                let Some(v) = views.get(board) else { return };
+                let mut rng = crate::player::Rng::new(board as u64 + 1);
+                let shared = Shared::new(Statics::new(v));
+                let prepared = Prepared::new(&kwg, &v.board);
+                let mut w = worker(&kwg, &klv, &shared, v, &prepared);
+                let worlds = subsets(&v.unseen, bag);
+                let root = Seat { rack: Tiles::of(&v.rack), scores: v.scores, scoreless: v.scoreless };
+                let mut text = String::new();
+                for _ in (0..each).take_while(|_| Instant::now() < until) {
+                    let held = worlds[rng.below(worlds.len())].0;
+                    let mut play = |ground: &mut Ground, rack: &Rack, left: usize| {
+                        let field = crate::movegen::words::top_k_klv(ground.settle(), rack, left, &klv, 8);
+                        let m = &field[rng.below(field.len())];
+                        ground.push(m.action);
+                        (m.action, m.score)
+                    };
+                    let row = play(&mut w.ground, &v.rack, bag);
+                    let mut s = root.after(row, Tiles::of(&minus(&v.unseen, &held)), &tiles_of(&held));
+                    while !s.terminal && s.left > 0 {
+                        let row = play(&mut w.ground, &s.racks[s.me()].rack(), s.left.into());
+                        s.play(row);
+                    }
+                    if !s.terminal {
+                        let me = s.me();
+                        let (played, won) = w.finder.play_out(&mut w.ground, &s);
+                        write!(text, "{bag} {board} {played} {}", u8::from(won)).unwrap();
+                        for cap in [1_000, 4_000, 32_000, 1_000_000] {
+                            let pool = w.solver.pool();
+                            let racks = [me, 1 - me].map(|seat| pool.tiles(&s.racks[seat].rack()));
+                            let position = Position { racks, turn: 0, spread: s.margin(), scoreless: s.scoreless };
+                            let r = w.solver.solve_on(&mut w.ground.plate, position, cap, w.hard, w.stops).unwrap();
+                            let half = r.wdl.map_or("-".into(), |o| (1 + o as i64).to_string());
+                            write!(text, " | {half} {} {}", r.spread.unwrap_or(r.estimate), r.nodes).unwrap();
+                        }
+                        text.push('\n');
+                    }
+                    w.ground.back_to(0);
+                }
+                out.lock().unwrap().write_all(text.as_bytes()).unwrap();
+            }
+        };
+        std::thread::scope(|scope| (0..get("THREADS", 4)).for_each(|_| drop(scope.spawn(&work))));
     }
 
     const TONE: &str = "11GYVE/6G6I1/1iNARCHED4RE/6A6IF/6TI4JO1/7D1G1WONT/7O1R1IT1R/3VINAL1U1fAZE/6BIBE1E2F/3AURAS1LUDIC1/2KYTE1E2POD2/7R3M3/2EQUALS3S3/1OXIME9/15 AEINOOT/ 320/340 0";
@@ -1385,15 +1732,14 @@ mod tests {
     fn exact_values_are_the_judges() {
         let (kwg, klv) = lexicon();
         let v = cgp(JO, 2);
-        let shared = Shared::default();
+        let shared = Shared::new(Statics::new(&v));
         let prepared = Prepared::new(&kwg, &v.board);
-        let hard = Instant::now() + Duration::from_secs(600);
-        let mut w = Worker { kwg: &kwg, klv: &klv, shared: &shared, solver: v2::Leaves::new(&kwg), hard, stops: [None; 3] };
+        let mut w = worker(&kwg, &klv, &shared, &v, &prepared);
         let rows: Vec<_> = super::super::shortlist(&kwg, &klv, &v, ALL).into_iter().map(|c| (c.action, c.score)).collect();
         let worlds: Vec<_> = subsets(&v.unseen, 2).into_iter().map(|(b, ways)| World { theirs: minus(&v.unseen, &b), bag: b, weight: ways, ways }).collect();
-        let root = Root { seat: Seat { rack: v.rack, scores: v.scores, scoreless: 0 }, board: v.board, prepared, bag: 2, draws: false, worlds, rows };
+        let root = Root { seat: Seat { rack: Tiles::of(&v.rack), scores: v.scores, scoreless: 0 }, bag: 2, draws: false, worlds, rows };
         let mut shares: Vec<(String, f64)> = (0..root.rows.len()).map(|arm| {
-            let cells = w.task(&root, &Task { arm, cells: (0..root.worlds.len()).collect(), level: LEVELS.len() - 1 }).unwrap();
+            let cells = w.task(&root, &Task { arm, cells: (0..root.worlds.len()).collect(), level: LEVELS.len() - 1, want: None, proof: false, outs: false }).unwrap();
             let s = Arm::summary(&cells.into_iter().map(|c| Some(c.1)).collect::<Vec<_>>(), &root.worlds, 4, false);
             assert_eq!(s.lo, s.hi);
             (text(root.rows[arm]), s.win * 288.)
@@ -1462,8 +1808,7 @@ mod tests {
                     let r = solve(&kwg, &klv, &v, &settings, |_| {});
                     let late = start.elapsed().saturating_sub(Duration::from_millis(ms));
                     eprintln!("bag {bag} {ms} ms on {threads}: {late:?} late, passes {}, {}", r.passes, text((r.best().action, r.best().score)));
-                    // Starting and joining threads waits its turn on a full machine.
-                    assert!(r.best().action != Action::Pass && (threads > 1 || late < Duration::from_millis(250)));
+                    assert!(r.best().action != Action::Pass && late < Duration::from_millis(250));
                 }
             }
             let stop = AtomicBool::new(false);

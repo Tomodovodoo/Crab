@@ -96,7 +96,9 @@ pub struct HostEvent {
 }
 
 /// Observe a physical cutoff query, its root candidate, realized plies and draw seed.
-pub type CutoffObserver = dyn Fn(Leaf<'_, '_>, &Candidate, usize, u64) + Send + Sync;
+pub type CutoffObserver = Observe<'static>;
+/// The same for one search, with what that search borrows.
+pub type Observe<'a> = dyn Fn(Leaf<'_, '_>, &Candidate, usize, u64) + Send + Sync + 'a;
 
 /// Keep this alongside the device scorer across turns. A late completion is
 /// collected before that slot can be reused, even after the old search returned.
@@ -113,7 +115,7 @@ pub struct Slots<S> {
     /// row whose input already shows the opponent's kept leave.
     pub known_opponent: Option<Rack>,
     /// Prepared once per playing turn, shared by every root deal stream.
-    pub root_belief: Option<crate::belief::RootBelief>,
+    pub root_belief: Option<std::sync::Arc<crate::belief::RootBelief>>,
     /// Successive halving only. Some(true) keeps field index 0 among the
     /// survivors of every cut before the final two; Some(false) records threats
     /// without acting. None is the default search. Set before each search.
@@ -207,9 +209,20 @@ pub enum Valuation {
     /// Also score nonterminal empty-bag leaves. In these rows both racks are
     /// known and `kept` holds the actual racks in [last mover, next mover] order.
     ModelWithEmptyLeaves,
+    /// The same, and crab-deep-v2's curve has its share in the value of each
+    /// cutoff (`judges::curve_share`). Only for greedy replies, whose lines
+    /// are crab-deep-v2's own.
+    BothJudges,
     /// Diagnostic only. Continue the physical branch on its untouched draw stream
     /// and price it with the native scalar at this total horizon.
     NativeReference { total_plies: usize },
+}
+
+impl Valuation {
+    /// Whether the net also scores the cutoffs with an empty bag.
+    pub(super) fn scores_empty(self) -> bool {
+        matches!(self, Self::ModelWithEmptyLeaves | Self::BothJudges)
+    }
 }
 
 pub(super) struct InFlight<'a, T> {
@@ -393,7 +406,7 @@ fn search_inner<T: Send, S: Scorer<T>>(
         None,
         false,
         known_opponent,
-        slots.root_belief.as_ref(),
+        slots.root_belief.as_deref(),
         Some(&mut pipe),
         |s, kept, spread, _, mp, history| {
             Some(encode_state(s, kept, spread, mp, history, root_exchanges, &encode))
@@ -458,6 +471,47 @@ mod tests {
     use super::*;
     use crate::{Seat, referee::Referee};
 
+    /// At bags 8 to 14 the net's lines are crab-deep-v2's own, and each end
+    /// counts by the curve's share and the net's. Here the net says one half
+    /// of every end, so what is left of a value's distance from that is the
+    /// curve's share. And where it says what the older formula does, for
+    /// whoever moved last, the two agree: a line may stop on either player.
+    #[test]
+    #[ignore = "requires CRAB_KWG and CRAB_KLV English NWL23"]
+    fn both_engines_judge_the_same_rollouts_at_a_low_bag() {
+        use crate::player::cutoff;
+        let read = |key| std::fs::read(std::env::var(key).unwrap()).unwrap();
+        let lex = Kwg::from_bytes(&read("CRAB_KWG")).unwrap();
+        let klv = Klv::from_bytes(&read("CRAB_KLV")).unwrap();
+        let workers = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let until = Instant::now() + std::time::Duration::from_secs(600);
+        let (mut apart, mut moved, mut arms, mut decided) = (0., 0., 0, 0);
+        for (view, _) in bench::roots("low") {
+            if !(8..=14).contains(&(crate::player::count(&view.unseen) - view.opponent_rack_size)) {
+                continue;
+            }
+            let mut field = cutoff::deep_candidates(&lex, &klv, &view);
+            field.truncate(12);
+            let own = cutoff::search_deep_field(&lex, &klv, &view, field.clone(), 5, until, 48, &workers).candidates;
+            let run = |net: fn(Leaf<'_, '_>) -> f32| {
+                let mut slots = Slots::with_slots(sim_device::SimDevice::new(0), 2, true).unwrap();
+                search(&lex, &klv, &view, field.clone(), 5, until, 48, &workers, Horizon::Six, 128, Valuation::BothJudges,
+                    &mut slots, &PipelineTiming::default(), net).unwrap().candidates
+            };
+            let (unsure, alike) = (run(|_| 0.5), run(|r| r.native_mp));
+            for arm in &field {
+                let [own, unsure, alike] = [&own, &unsure, &alike].map(|c| c.iter().find(|c| c.action == arm.action).unwrap().mean - 0.5);
+                assert!((alike - own).abs() < 0.15, "{own} {alike}");
+                decided += usize::from(own.abs() > 0.25);
+                apart += own.abs();
+                moved += unsure.abs();
+                arms += 1;
+            }
+        }
+        println!("{arms} arms, {decided} of them decided, the curve's share {:.3}", moved / apart);
+        assert!(arms >= 12 && decided > 0 && (0.15..0.5).contains(&(moved / apart)));
+    }
+
     /// The hybrid's pipelined search at bags 8 to 14 (greedy::search) posts
     /// a legal leader for its root after each stage (player::published), and
     /// searches the same with or without a board: the same packets to the
@@ -498,7 +552,7 @@ mod tests {
             let run_with = |mode: crate::belief::RackBelief| {
                 let mut slots = Slots::with_slots(sim_device::SimDevice::new(0), 2, true).unwrap();
                 slots.root_belief = crate::belief::RootBelief::prepare(&lex, &klv, &view, mode, seed,
-                    Instant::now() + Duration::from_secs(3600));
+                    Instant::now() + Duration::from_secs(3600)).map(std::sync::Arc::new);
                 let choice = search(&lex, &klv, &view, field.clone(), seed, Instant::now() + Duration::from_secs(3600), 96,
                     &workers, Horizon::Two, 128, Valuation::ModelWithEmptyLeaves, &mut slots, &PipelineTiming::default(),
                     |r| r.native_mp).unwrap();
@@ -1256,6 +1310,7 @@ mod tests {
     }
 }
 
+mod beside;
 mod control;
 pub use control::{ControlStats, NativeField, native_field, screen_seed};
 mod reply_halving;

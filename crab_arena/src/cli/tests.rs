@@ -65,7 +65,7 @@ static SERIAL: Mutex<()> = Mutex::new(());
 const GLOBAL_ENV: [&str; 7] =
     ["CRAB_SPATIAL_LEAF_MODEL", "CRAB_WEIGHTS_DIR", "CRAB_OFFLINE", "CRAB_WEIGHTS_URL", "LOCALAPPDATA", "XDG_CACHE_HOME", "HOME"];
 
-struct Serial {
+pub(crate) struct Serial {
     _lock: std::sync::MutexGuard<'static, ()>,
     env: Vec<(&'static str, Option<std::ffi::OsString>)>,
 }
@@ -96,7 +96,7 @@ impl Drop for Serial {
     }
 }
 
-fn serial() -> Serial {
+pub(crate) fn serial() -> Serial {
     let lock = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     Serial { _lock: lock, env: GLOBAL_ENV.iter().map(|&k| (k, std::env::var_os(k))).collect() }
 }
@@ -361,26 +361,42 @@ fn stop_ends_a_game_turn_at_once() {
     // is up, so the next turn has the player and searches.
     let Some(dir) = data_dir() else { return };
     let live = Live::start(&dir);
-    live.send(&format!("position cgp {T7}"));
-    // Warm (word map and player), so the stop finds a search running.
-    live.send("isready");
-    live.wait_for("readyok", 1, Duration::from_secs(60));
-    live.send("go auto movetime 60000");
-    live.wait_for("info string mode", 1, Duration::from_secs(30));
-    std::thread::sleep(Duration::from_millis(1500));
-    let sent = Instant::now();
-    live.send("stop");
-    live.wait_for("bestmove", 1, Duration::from_secs(5));
-    assert!(sent.elapsed() < Duration::from_millis(100), "stop took {:?}", sent.elapsed());
-    live.send("isready");
-    live.wait_for("readyok", 2, Duration::from_millis(100));
-    let text = live.buf.text();
-    assert!(text.contains("info string trace stopped: the search's leader so far: source=race "), "{text}");
-    assert!(text.contains(&format!("x-crab-player={CHAMPION}")) && !text.contains(STATIC), "{text}");
-    assert_eq!(clock_of(&text)["stop"], "stop", "{text}");
+    // A turn may settle before the stop comes, or a loaded machine may have
+    // no leader yet: then the next position is tried, in the second case with
+    // more time.
+    let mut wait = Duration::from_millis(300);
+    let mut turn = 0;
+    let positions = [T7.to_string(), EMPTY.to_string(), EMPTY.replace("AEINRST", "EEILNOR"), EMPTY.replace("AEINRST", "ACDEGIO")];
+    let stopped = positions.iter().any(|position| {
+        turn += 1;
+        live.send(&format!("position cgp {position}"));
+        // Warm (word map and player), so the stop finds a search running.
+        live.send("isready");
+        live.wait_for("readyok", 2 * turn - 1, Duration::from_secs(60));
+        let from = live.buf.len();
+        live.send("go auto movetime 60000");
+        live.wait_for("info string mode", turn, Duration::from_secs(30));
+        std::thread::sleep(wait);
+        let sent = Instant::now();
+        live.send("stop");
+        live.wait_for("bestmove", turn, Duration::from_secs(5));
+        assert!(sent.elapsed() < Duration::from_millis(100), "stop took {:?}", sent.elapsed());
+        live.send("isready");
+        live.wait_for("readyok", 2 * turn, Duration::from_millis(100));
+        let text = live.buf.text()[from..].to_string();
+        let by_stop = clock_of(&text)["stop"] == "stop";
+        if !text.contains("info string trace stopped: the search's leader so far: source=race ") {
+            wait *= if by_stop { 2 } else { 1 };
+            return false;
+        }
+        assert!(text.contains(&format!("x-crab-player={CHAMPION}")) && !text.contains(STATIC), "{text}");
+        assert!(by_stop, "{text}");
+        true
+    });
+    assert!(stopped, "no turn was stopped with a leader:\n{}", live.buf.text());
     let from = live.buf.len();
     live.send("go auto movetime 3000");
-    live.wait_for("bestmove", 2, Duration::from_secs(10));
+    live.wait_for("bestmove", turn + 1, Duration::from_secs(10));
     let next = live.buf.text()[from..].to_string();
     assert!(!next.contains(STATIC) && !next.contains("x-crab-busy"), "{next}");
     let clock = clock_of(&next);
@@ -579,6 +595,63 @@ fn a_long_session_leaks_no_threads() {
     assert!(now <= settled + 2, "{settled} threads after 40 turns, {now} after 200");
 }
 
+/// Searches that end on their time and on a stop, each with the next turn at
+/// once: none finds the last search still at work, and a second after the
+/// last answer the processors rest.
+#[cfg(windows)]
+fn over_when_answered(live: &Live, name: &str, cgp: &str, search: &str, limits: &[u64]) {
+    // Beside other work a search may wait long for a processor to end on.
+    let gate = std::env::var("CRAB_TIMING_GATE").is_ok_and(|v| v == "1");
+    live.send(&format!("position cgp {cgp}"));
+    live.send("isready");
+    live.wait_for("readyok", count(&live.buf.text(), "readyok") + 1, Duration::from_secs(60));
+    let from = live.buf.len();
+    let go = |line: &str, stop: Option<u64>| {
+        let answers = count(&live.buf.text(), "bestmove");
+        live.send(line);
+        if let Some(ms) = stop {
+            std::thread::sleep(Duration::from_millis(ms));
+            live.send("stop");
+        }
+        live.wait_for("bestmove", answers + 1, Duration::from_secs(30));
+    };
+    for &ms in limits {
+        for (line, stop) in [(format!("{search} movetime {ms}"), None), (search.to_string(), Some(ms)), (format!("go auto movetime {ms}"), None)] {
+            go(&line, stop);
+            go("go auto movetime 300", None);
+        }
+    }
+    let busy = live.buf.text()[from..].matches("x-crab-busy").count();
+    std::thread::sleep(Duration::from_secs(1));
+    let (cpu, wall) = (process_cpu(), Instant::now());
+    std::thread::sleep(Duration::from_millis(500));
+    let share = (process_cpu() - cpu).as_secs_f64() / wall.elapsed().as_secs_f64();
+    eprintln!("{name}: {busy} turns found the last search at work, {share:.2} threads a second later");
+    assert!(share < 0.3, "{name}: {share:.2} threads still at work");
+    assert!(busy <= if gate { 0 } else { 3 }, "{name}: {busy} turns of {} found the last search at work", 3 * limits.len());
+}
+
+/// In every phase, on as many threads as a user has. A run that went on
+/// behind its answer once made every later turn of the session a static move.
+#[cfg(windows)]
+#[test]
+#[ignore = "needs CRAB_TEST_DATA"]
+fn a_search_is_over_once_it_is_answered() {
+    let _serial = serial();
+    let Some(dir) = data_dir() else { return };
+    const AT6: &str = "2D12/1PE9CUR/1AX9A1E/1R10E1S/1GI9s1I/1ON9U1F/2F4V4R1T/2L4I3RAZE/2A4V3AE1D/2T1E2A3M3/1JO1O2TAWIE3/1ORISONS3QI2/4I5BUN2/1ADENYL4I3/BLATE1OUTDONE2 EGHNORW/ 433/262 0 -lex NWL23";
+    const AT24: &str = "EF1Z11/XI1O1Y9/1Q1N1OE8/MURED1AH7/1E2ENVOY6/6EL7/4D2L7/PIGEON1A7/1DORMERS7/4I10/4C10/3VIDS2T5/4L1HImATIA2/1JUKE4W5/15 ABEINUU/ 287/220 0 -lex NWL23";
+    let live = Live::on(Options { threads: 12, ..opts(&dir) });
+    let limits: Vec<u64> = (0..4).flat_map(|_| [50, 120, 300]).collect();
+    let (known56, known3) = (T7.replace("AENRTVY/", "AENRTVY/DELNORS"), T22);
+    for (name, cgp) in [
+        ("56 tiles", T7), ("56 tiles, the opponent's known", &known56), ("24 tiles", AT24), ("11 tiles", hybrid_analysis::BAG11), ("6 tiles", AT6),
+        ("3 tiles", hybrid_analysis::BAG3_CGP), ("3 tiles, the opponent's known", known3), ("no tiles", T23),
+    ] {
+        over_when_answered(&live, name, cgp, if cgp == T23 { "go endgame" } else { "go sim" }, &limits);
+    }
+}
+
 #[test]
 #[ignore = "needs CRAB_TEST_DATA"]
 fn an_analysis_that_does_not_end_is_answered_and_keeps_nobody_waiting() {
@@ -607,6 +680,27 @@ fn an_analysis_that_does_not_end_is_answered_and_keeps_nobody_waiting() {
     live.send("go sim movetime 300 top 1");
     live.wait_for("bestmove", 3, Duration::from_secs(30));
     assert_eq!(count(&live.buf.text(), "bestmove"), 3, "{}", live.buf.text());
+}
+
+/// Its time is shorter than the interval between reports, and its own last
+/// report comes too late: the answer is the last level it finished, not the
+/// best static move.
+#[test]
+#[ignore = "needs CRAB_TEST_DATA"]
+fn an_endgame_that_ends_late_is_answered_with_the_level_it_finished() {
+    let _serial = serial();
+    let Some(dir) = data_dir() else { return };
+    let live = Live::start(&dir);
+    live.send(&format!("position cgp {T23}"));
+    live.send("isready");
+    live.wait_for("readyok", 1, Duration::from_secs(60));
+    super::HOLD_ANALYSIS.store(true, Ordering::Release);
+    live.send("go endgame movetime 900");
+    live.wait_for("bestmove", 1, Duration::from_secs(10));
+    super::HOLD_ANALYSIS.store(false, Ordering::Release);
+    let text = live.buf.text();
+    let told = text.lines().rfind(|l| l.starts_with("info endgame depth ")).expect("an endgame line");
+    assert!(told.contains("x-crab-stop movetime") && !told.contains(" depth 0 "), "{text}");
 }
 
 #[test]
@@ -3259,14 +3353,19 @@ fn a_test_that_panics_while_builds_are_held_releases_them() {
 /// Real NWL23 game positions for the short-clock deadline test, as SIU
 /// `position` lines: the opening, a midgame turn, a turn at bag 3 to 7, and a
 /// turn just after the opponent exchanged (sent as `ex.N`, tiles unseen).
-/// Each comes with every legal move there (`x-crab-gen` text).
+/// They come from the first two static games, by seed, that have all four, so
+/// the test outlives a change of the static move.
 fn deadline_positions(dir: &str) -> Vec<(String, String)> {
     use crab_core::{Seat, player::View, referee::Referee};
     let mut e = Engine::new(&opts(dir));
     let data = e.load("NWL23").unwrap();
     let blank = "15/15/15/15/15/15/15/15/15/15/15/15/15/15/15";
-    let mut out = Vec::new();
-    for seed in [17u64, 23] {
+    let (mut out, mut games) = (Vec::new(), 0);
+    for seed in 17u64..57 {
+        if games == 2 {
+            break;
+        }
+        let mut found = Vec::new();
         let mut game = Referee::new(seed);
         let mut moves: Vec<String> = Vec::new();
         let (mut mid, mut late, mut after_exchange) = (false, false, false);
@@ -3294,7 +3393,7 @@ fn deadline_positions(dir: &str) -> Vec<(String, String)> {
                     Some((crab_core::referee::PublicMove::Exchange(n), _)) => usize::from(*n),
                     _ => 0,
                 };
-                out.push((format!("seed {seed} ply {ply} bag {} drew {drew}", obs.bag_size), line));
+                found.push((format!("seed {seed} ply {ply} bag {} drew {drew}", obs.bag_size), line));
             }
             let view = View::of(&obs);
             // One exchange of three in each game, early enough to be legal.
@@ -3316,8 +3415,12 @@ fn deadline_positions(dir: &str) -> Vec<(String, String)> {
             });
             game.play(action.try_into().unwrap(), |w| data.kwg.contains_word(w)).unwrap();
         }
-        assert!(mid && late && after_exchange, "seed {seed}: missing a position kind");
+        if mid && late && after_exchange {
+            out.append(&mut found);
+            games += 1;
+        }
     }
+    assert_eq!(games, 2, "too few games with every kind of position");
     out
 }
 

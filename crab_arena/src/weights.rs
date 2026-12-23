@@ -19,7 +19,8 @@
 //! release (or `$CRAB_WEIGHTS_URL`, a mirror holding the same file names) into
 //! `$CRAB_WEIGHTS_DIR` if set, else the user cache. `CRAB_OFFLINE=1` turns the
 //! download off. Messages go to stderr only, so protocol output on stdout stays
-//! clean.
+//! clean. An optional file has a release of its own, and comes unasked
+//! ([`fetch_quietly`]).
 //!
 //! [`download`] and [`get`] are the one downloader of the program: the word
 //! lists (`crate::lexica`) and everything else Crab fetches use it too.
@@ -51,6 +52,10 @@ pub struct Manifest {
     pub release: String,
     pub base_url: String,
     pub files: BTreeMap<String, Entry>,
+    /// Files Crab does without until they are here, each in a release of its
+    /// own (`Entry::base_url`).
+    #[serde(default)]
+    pub optional: BTreeMap<String, Entry>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -60,6 +65,8 @@ pub struct Entry {
     pub sha256: Option<String>,
     pub format: Option<String>,
     pub description: String,
+    /// Where it is, if not in the manifest's release.
+    pub base_url: Option<String>,
 }
 
 /// A published entry: every field the download and the check need.
@@ -70,6 +77,7 @@ pub struct Published<'a> {
     pub bytes: u64,
     pub sha256: &'a str,
     pub format: Option<&'a str>,
+    pub base_url: &'a str,
 }
 
 impl Manifest {
@@ -81,10 +89,14 @@ impl Manifest {
         Ok(m)
     }
 
+    /// The keys of all files, the optional ones last.
+    pub fn names(&self) -> Vec<&str> {
+        self.files.keys().chain(self.optional.keys()).map(String::as_str).collect()
+    }
+
     pub fn published(&self, name: &str) -> Result<Published<'_>> {
-        let (key, e) = self.files.get_key_value(name).ok_or_else(|| {
-            let known: Vec<_> = self.files.keys().map(String::as_str).collect();
-            anyhow!("unknown weights {name:?}; the manifest lists {}", known.join(", "))
+        let (key, e) = self.files.get_key_value(name).or_else(|| self.optional.get_key_value(name)).ok_or_else(|| {
+            anyhow!("unknown weights {name:?}; the manifest lists {}", self.names().join(", "))
         })?;
         match (&e.file, e.bytes, &e.sha256) {
             (Some(file), Some(bytes), Some(sha)) => {
@@ -94,7 +106,8 @@ impl Manifest {
                 if file.contains(['/', '\\']) || file.starts_with('.') {
                     bail!("weights {name}: manifest file name {file:?} must be a plain name");
                 }
-                Ok(Published { name: key, file, bytes, sha256: sha, format: e.format.as_deref() })
+                let base_url = e.base_url.as_ref().unwrap_or(&self.base_url);
+                Ok(Published { name: key, file, bytes, sha256: sha, format: e.format.as_deref(), base_url })
             }
             _ => bail!("weights {name} ({}) are not published yet", e.description),
         }
@@ -109,7 +122,8 @@ pub struct Store {
     pub search: Vec<PathBuf>,
     /// Where a download is saved. Also searched, last.
     pub save: PathBuf,
-    pub base_url: String,
+    /// Holds every file of the manifest, in place of the releases.
+    pub mirror: Option<String>,
     pub offline: bool,
 }
 
@@ -131,12 +145,9 @@ impl Store {
             (None, Some(c)) => c,
             (None, None) => bail!("no user cache directory; set CRAB_WEIGHTS_DIR"),
         };
-        let base_url = std::env::var("CRAB_WEIGHTS_URL")
-            .ok()
-            .filter(|u| !u.is_empty())
-            .unwrap_or_else(|| manifest.base_url.clone());
+        let mirror = std::env::var("CRAB_WEIGHTS_URL").ok().filter(|u| !u.is_empty());
         let offline = std::env::var("CRAB_OFFLINE").is_ok_and(|v| !v.is_empty() && v != "0");
-        Ok(Store { manifest, search, save, base_url, offline })
+        Ok(Store { manifest, search, save, mirror, offline })
     }
 
     fn dirs(&self) -> impl Iterator<Item = &PathBuf> {
@@ -215,7 +226,7 @@ impl Store {
     /// The download URL of a published entry.
     pub fn url(&self, name: &str) -> Result<String> {
         let p = self.manifest.published(name)?;
-        Ok(format!("{}/{}", self.base_url.trim_end_matches('/'), p.file))
+        Ok(format!("{}/{}", self.mirror.as_deref().unwrap_or(p.base_url).trim_end_matches('/'), p.file))
     }
 
     /// Download, verify and save. Replaces a copy that failed verification.
@@ -231,24 +242,61 @@ impl Store {
                 self.save.display()
             );
         }
-        fs::create_dir_all(&self.save).with_context(|| format!("create {}", self.save.display()))?;
-        sweep(&self.save);
         eprintln!(
             "crab: downloading {name} weights ({:.1} MB) from {url} to {}",
             p.bytes as f64 / 1e6,
             self.save.display()
         );
-        let check = Check { what: p.file, bytes: Some(p.bytes), sha256: Some(p.sha256), progress: None };
-        if let Err(e) = download(&url, &dest, &check) {
-            // Another process may have finished it meanwhile.
-            if verify(&dest, &p).is_ok() {
-                return Ok(dest);
-            }
-            return Err(anyhow!(e).context(format!("download {url}")));
-        }
+        self.bring(&p, &url, &dest).map_err(|e| anyhow!(e).context(format!("download {url}")))?;
         eprintln!("crab: verified {} (SHA-256 {})", dest.display(), p.sha256);
         Ok(dest)
     }
+
+    fn bring(&self, p: &Published, url: &str, dest: &Path) -> std::result::Result<(), Failed> {
+        fs::create_dir_all(&self.save).map_err(|e| Failed::disk(&self.save, &e))?;
+        sweep(&self.save);
+        let check = Check { what: p.file, bytes: Some(p.bytes), sha256: Some(p.sha256), progress: None };
+        match download(url, dest, &check) {
+            // Another process may have finished it meanwhile.
+            Err(_) if verify(dest, p).is_ok() => Ok(()),
+            got => got.map(|_| ()),
+        }
+    }
+
+    /// Fetch an optional file that nobody asked for or waits for. The one
+    /// line there is to say about it, if any: nothing when it came or was
+    /// here, when Crab is offline, or when the server does not have it yet.
+    pub fn quietly(&self, name: &str) -> Option<String> {
+        if self.offline || self.find(name).is_ok_and(|p| p.is_some()) {
+            return None;
+        }
+        let brought = || -> Result<()> {
+            let p = self.manifest.published(name)?;
+            Ok(self.bring(&p, &self.url(name)?, &self.save.join(p.file))?)
+        };
+        match brought() {
+            Err(e) if !e.downcast_ref::<Failed>().is_some_and(Failed::not_found) => {
+                Some(format!("crab: {name}, an optional network file, did not come ({e:#}). Crab goes on without it"))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Fetch the optional file `name` in the background, once in the life of this
+/// process: for the next search that has a use for it.
+pub fn fetch_quietly(name: &'static str) {
+    static ASKED: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
+    let mut asked = ASKED.lock().unwrap_or_else(|p| p.into_inner());
+    if asked.contains(&name) {
+        return;
+    }
+    asked.push(name);
+    std::thread::spawn(move || {
+        if let Some(line) = Store::from_env().ok().and_then(|s| s.quietly(name)) {
+            eprintln!("{line}");
+        }
+    });
 }
 
 /// The verified path of the named weights from the built-in manifest,
@@ -440,6 +488,12 @@ impl Failed {
 
     pub fn disk(path: &Path, e: &std::io::Error) -> Self {
         Failed::new(Why::Disk(e.kind()), format!("cannot write {}: {e}", path.display()))
+    }
+
+    /// The server has no such file. Not every downloader says so with a code
+    /// of its own, but each of them says 404.
+    pub fn not_found(&self) -> bool {
+        matches!(self.why, Why::Server | Why::Network) && self.detail.contains("404")
     }
 }
 
@@ -823,9 +877,60 @@ mod tests {
             manifest: Manifest::parse(&json).unwrap(),
             search: vec![root.join("beside")],
             save: root.join("cache"),
-            base_url: file_url(&src),
+            mirror: None,
             offline: false,
         }
+    }
+
+    /// A server on this computer that gives this answer to whoever asks, as
+    /// often as asked.
+    fn server(answer: Vec<u8>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let _ = stream.read(&mut [0; 4096]);
+                let _ = stream.write_all(&answer);
+            }
+        });
+        url
+    }
+
+    /// An optional file comes from its own release without a word, once. That
+    /// its release is not there yet says nothing either, and leaves nothing.
+    /// Any other failure is one line, and offline nothing is tried.
+    #[test]
+    fn an_optional_file_comes_quietly_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = b"CRABSP01 weights for the test".to_vec();
+        let at = |url: &str| {
+            let mut s = store(dir.path(), &body, &hex(&body));
+            let mut e = s.manifest.files.remove("w").unwrap();
+            e.base_url = Some(url.into());
+            s.manifest.optional.insert("w".into(), e);
+            s
+        };
+        let cache = dir.path().join("cache");
+        let files = || fs::read_dir(&cache).map_or(0, |d| d.count());
+
+        let nowhere = at(&server(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()));
+        assert_eq!((nowhere.quietly("w"), files()), (None, 0));
+        let other = [b"HTTP/1.1 200 OK\r\nContent-Length: 29\r\nConnection: close\r\n\r\n".as_slice(), &[b'x'; 29]].concat();
+        let line = at(&server(other)).quietly("w").unwrap();
+        assert!(line.contains("SHA-256") && line.lines().count() == 1 && files() == 0, "{line}");
+
+        let mut s = at(&file_url(&dir.path().join("release")));
+        s.offline = true;
+        assert_eq!((s.quietly("w"), files()), (None, 0));
+        s.offline = false;
+        assert_eq!((s.quietly("w"), files()), (None, 1));
+        fs::remove_file(dir.path().join("release/w.bin")).unwrap();
+        assert_eq!(s.quietly("w"), None, "it is here");
+        assert_eq!(fs::read(s.find("w").unwrap().unwrap()).unwrap(), body);
+        // A mirror stands in for its release too.
+        s.mirror = Some("https://mirror.invalid/crab/".into());
+        assert_eq!(s.url("w").unwrap(), "https://mirror.invalid/crab/w.bin");
     }
 
     fn hex(body: &[u8]) -> String {

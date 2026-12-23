@@ -1,12 +1,104 @@
 //! KLV2 leave values: a little-endian node count, a KWG whose root DAWG holds
 //! every sorted leave, a value count and one f32 per leave in DAWG word order.
 //! Graph tiles are 0 for the blank and 1..=26 for A through Z.
-use crate::{Rack, movegen::PackedMove};
+use crate::{Rack, belief::racknet::NWL23_KLV_SHA256, movegen::{PackedMove, tiles_left}, tuned::static_equity::LETTERS};
 
 const ARC: u32 = 0x3fffff;
 const END: u32 = 1 << 22;
 const ACCEPT: u32 = 1 << 23;
 const OPEN: u32 = u32::MAX;
+
+const fn choose(n: usize, k: usize) -> usize {
+    if k > n {
+        return 0;
+    }
+    let mut ways = 1;
+    let mut i = 0;
+    while i < k {
+        ways = ways * (n - i) / (i + 1);
+        i += 1;
+    }
+    ways
+}
+
+/// Physical tiles by falling face value, then by letter, with the blank last.
+/// Every rank below reads a multiset in this order.
+pub(crate) const ORDER: [u8; 27] = {
+    let values = crate::referee::VALUES;
+    let mut order = [26; 27];
+    let mut t = 0;
+    while t < 26 {
+        let mut place = 0;
+        let mut other = 0;
+        while other < 26 {
+            if values[other] > values[t] || values[other] == values[t] && other < t {
+                place += 1;
+            }
+            other += 1;
+        }
+        order[place] = t as u8;
+        t += 1;
+    }
+    order
+};
+
+/// The colexicographic rank of a multiset with places x[0] <= x[1] <= .. in
+/// `ORDER` is the sum of C(x[j] + j, j + 1). `STEP[tile][j]` is the term of a
+/// tile that follows j others.
+pub(crate) const STEP: [[u32; 8]; 27] = {
+    let mut table = [[0; 8]; 27];
+    let mut place = 0;
+    while place < 27 {
+        let mut j = 0;
+        while j < 7 {
+            table[ORDER[place] as usize][j] = choose(place + j, j + 1) as u32;
+            j += 1;
+        }
+        place += 1;
+    }
+    table
+};
+
+/// Tiles in a subset of eight or fewer slots.
+pub(crate) const SIZE: [u8; 256] = {
+    let mut sizes = [0; 256];
+    let mut m = 0;
+    while m < 256 {
+        sizes[m] = (m as u32).count_ones() as u8;
+        m += 1;
+    }
+    sizes
+};
+
+/// Multisets over `kinds` tiles that hold fewer than n of them.
+const fn offsets(kinds: usize) -> [u32; 9] {
+    let mut offsets = [0; 9];
+    let mut n = 0;
+    while n < 8 {
+        offsets[n + 1] = offsets[n] + choose(kinds + n - 1, n) as u32;
+        n += 1;
+    }
+    offsets
+}
+
+/// Multisets of physical tiles that are smaller than n.
+pub(crate) const OFFSET: [u32; 9] = offsets(27);
+/// The longest leave a rack of seven can keep after a play.
+pub(crate) const DENSE: usize = 6;
+
+/// The rank of every subset of up to seven tiles in `ORDER`, among the
+/// multisets of its own size.
+pub(crate) fn ranks(tiles: &[u8]) -> [u32; 128] {
+    let mut ranks = [0; 128];
+    for (i, &tile) in tiles.iter().enumerate() {
+        let step = &STEP[usize::from(tile)];
+        let (low, high) = ranks.split_at_mut(1 << i);
+        for (m, (rank, out)) in low.iter().zip(high).enumerate() {
+            *out = rank + step[usize::from(SIZE[m]) & 7];
+        }
+    }
+    ranks
+}
 
 /// Cheap to clone: the tables are shared, so a root belief can keep its own
 /// handle for leave lookups while worlds are sampled.
@@ -16,13 +108,29 @@ pub struct Klv(std::sync::Arc<Tables>);
 pub struct Tables {
     /// SHA-256 of the file, naming the leave values a model was trained on.
     sha256: [u8; 32],
+    /// One of the published NWL23 tables, on which `LETTERS` was measured.
+    corrected: bool,
     nodes: Vec<u32>,
     /// Words reachable from each node and from its later siblings.
     counts: Vec<u32>,
     values: Vec<f32>,
-    /// Dense English letter lookup for each distinct sibling-list start.
-    lists: Vec<[u32; 27]>,
-    list_id: Vec<usize>,
+    /// The value of every leave of up to six tiles, by size and rank. Zero
+    /// where the graph has none.
+    dense: Vec<f32>,
+    /// Tiles in the graph's longest leave.
+    longest: usize,
+    joint: std::sync::OnceLock<Joint>,
+}
+
+/// Leave values and a dictionary's masks (`movegen::words`) of the same tiles
+/// side by side. A search needs both for every subset of its rack, and they
+/// lie all over a few megabytes: this way each costs one access to memory.
+struct Joint {
+    /// Identity of the dictionary, which `_pin` keeps from being reused.
+    lexicon: usize,
+    _pin: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    /// Bits of the leave value, then the mask, by size and rank.
+    rows: Vec<[u32; 2]>,
 }
 
 fn word(bytes: &[u8], at: usize) -> Result<u32, String> {
@@ -48,6 +156,53 @@ fn count(nodes: &[u32], counts: &mut [u32], p: usize) -> Result<u32, String> {
         counts[p] = total;
     }
     Ok(counts[p])
+}
+
+impl Tables {
+    /// Copies the leaves below sibling list `p` into the dense table. `places`
+    /// holds the `n` tiles above it as sorted places in `ORDER`, and `index`
+    /// numbers the graph's words in order.
+    fn spread(&mut self, mut p: usize, places: &mut [u8; DENSE], n: usize, index: &mut usize) {
+        const PLACE: [u8; 27] = {
+            let mut places = [0; 27];
+            let mut i = 0;
+            while i < 27 {
+                places[ORDER[i] as usize] = i as u8;
+                i += 1;
+            }
+            places
+        };
+        loop {
+            let node = self.nodes[p];
+            // Graph tile 0 is the blank, physical tile 26.
+            let place = PLACE[((node >> 24) as usize + 26) % 27];
+            let mut sorted = *places;
+            if n < DENSE {
+                let at = places[..n].partition_point(|&x| x <= place);
+                sorted.copy_within(at..n, at + 1);
+                sorted[at] = place;
+            }
+            if node & ACCEPT != 0 {
+                self.longest = self.longest.max(n + 1);
+                if n < DENSE {
+                    let rank: u32 = sorted[..=n]
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &x)| STEP[usize::from(ORDER[usize::from(x)])][j])
+                        .sum();
+                    self.dense[(OFFSET[n + 1] + rank) as usize] = self.values[*index];
+                }
+                *index += 1;
+            }
+            if node & ARC != 0 {
+                self.spread((node & ARC) as usize, &mut sorted, n + 1, index);
+            }
+            if node & END != 0 {
+                return;
+            }
+            p += 1;
+        }
+    }
 }
 
 impl std::ops::Deref for Klv {
@@ -87,41 +242,54 @@ impl Klv {
         if root == 0 || count(&nodes, &mut counts, root)? as usize != value_count {
             return Err("KLV2 value count disagrees with its graph".into());
         }
-        let mut lists = vec![[0; 27]];
-        let mut list_id = vec![0; nodes.len()];
-        for start in nodes.iter().map(|n| (n & ARC) as usize) {
-            if start == 0 || list_id[start] != 0 {
-                continue;
-            }
-            let mut letters = [0; 27];
-            for (p, &node) in nodes.iter().enumerate().skip(start) {
-                let entry = &mut letters[(node >> 24) as usize];
-                if *entry == 0 {
-                    *entry = p as u32;
-                }
-                if node & END != 0 {
-                    break;
-                }
-            }
-            list_id[start] = lists.len();
-            lists.push(letters);
-        }
         use sha2::Digest;
-        Ok(Self(std::sync::Arc::new(Tables {
-            sha256: sha2::Sha256::digest(bytes).into(),
-            lists,
-            list_id,
+        let sha256: [u8; 32] = sha2::Sha256::digest(bytes).into();
+        let mut tables = Tables {
+            sha256,
+            corrected: NWL23_KLV_SHA256.contains(&sha256),
             nodes,
             counts,
             values: read(values_at + 4, value_count)
                 .map(f32::from_bits)
                 .collect(),
-        })))
+            dense: vec![0.; OFFSET[DENSE + 1] as usize],
+            longest: 0,
+            joint: Default::default(),
+        };
+        let mut index = 0;
+        tables.spread(root, &mut [0; DENSE], 0, &mut index);
+        Ok(Self(std::sync::Arc::new(tables)))
+    }
+
+    /// The leaves static equity counts with `bag` tiles in the bag. With tiles
+    /// to draw, each kept letter adds up to a point or two, fitted to recorded
+    /// games by band of bags (`tools/tune.py`). Any other reader wants the
+    /// file's own values: the networks and the win curves were fitted on
+    /// those. Tables other than the published NWL23 ones stay as they are.
+    pub fn statics(&self, bag: usize) -> Statics<'_> {
+        const TABLE: &[(usize, [f32; 27]); LETTERS.len()] = &LETTERS;
+        let band = tiles_left::band(bag).checked_sub(1).filter(|_| self.corrected);
+        Statics { klv: self, letters: band.map(|band| &TABLE[band].1) }
     }
 
     /// Returns zero for the empty leave and for leaves absent from the table,
     /// as Macondo's KLV.LeaveValue does.
     pub fn leave_value(&self, leave: &Rack) -> f32 {
+        let (mut rank, mut n) = (0, 0);
+        for &tile in &ORDER {
+            for _ in 0..leave[usize::from(tile)] {
+                if n == DENSE {
+                    return self.walk(leave);
+                }
+                rank += STEP[usize::from(tile)][n];
+                n += 1;
+            }
+        }
+        self.dense[(OFFSET[n] + rank) as usize]
+    }
+
+    /// A leave's value read from the graph itself.
+    fn walk(&self, leave: &Rack) -> f32 {
         // Blank first, then A through Z: the table's sorted tile order.
         let mut tiles = (0..27u32)
             .flat_map(|t| std::iter::repeat_n(t, usize::from(leave[(t as usize + 26) % 27])));
@@ -151,58 +319,56 @@ impl Klv {
         0.0
     }
 
-    /// Value every subset of the numbered rack tiles in a single DAWG walk.
-    /// A repeated letter occupies separate slots with identical tile values.
-    pub(crate) fn subset_values(&self, tiles: &[u8]) -> [f32; 128] {
-        let mut slots = [(0, 0u8); 7];
-        // Slot numbering puts blanks last. The KLV orders them first.
-        let blanks = tiles.partition_point(|&tile| tile < 26);
-        for (out, i) in slots.iter_mut().zip((blanks..tiles.len()).chain(0..blanks)) {
-            *out = (u32::from((tiles[i] + 1) % 27), 1 << i);
-        }
-        let mut values = [0.; 128];
-        self.visit_subsets(
-            (self.nodes[0] & ARC) as usize,
-            0,
-            &slots[..tiles.len()],
-            0,
-            &mut values,
-        );
-        values
+    /// Puts a dictionary's masks beside the leaves. The first dictionary these
+    /// leaves are searched with keeps the place.
+    pub(crate) fn join(
+        &self,
+        pin: impl FnOnce() -> std::sync::Arc<dyn std::any::Any + Send + Sync>,
+        lexicon: usize,
+        mask: impl Fn(u32) -> u32,
+    ) {
+        self.joint.get_or_init(|| Joint {
+            lexicon,
+            _pin: pin(),
+            rows: self.dense.iter().zip(0..).map(|(x, place)| [x.to_bits(), mask(place)]).collect(),
+        });
     }
 
-    fn visit_subsets(
-        &self,
-        start: usize,
-        index: u32,
-        slots: &[(u32, u8)],
-        kept: u8,
-        values: &mut [f32; 128],
-    ) {
-        let end_index = index + self.counts[start];
-        let children = &self.lists[self.list_id[start]];
-        for (i, &(letter, bit)) in slots.iter().enumerate() {
-            let p = children[letter as usize] as usize;
-            if p == 0 {
-                continue;
+    /// Value every subset of `tiles`, listed in `ORDER`, given their `ranks`.
+    /// A repeated letter occupies separate slots with identical tile values.
+    #[inline]
+    pub(crate) fn subset_values(&self, tiles: &[u8], ranks: &[u32; 128]) -> [f32; 128] {
+        self.subsets(tiles, ranks).0
+    }
+
+    /// `subset_values`, and if the leaves were joined to a dictionary, its
+    /// masks for the subsets of up to `DENSE` tiles and its identity.
+    #[inline(always)]
+    pub(crate) fn subsets(&self, tiles: &[u8], ranks: &[u32; 128]) -> ([f32; 128], Option<([u32; 128], usize)>) {
+        let mut values = [0.; 128];
+        let full = (1usize << tiles.len()) - 1;
+        let n = if tiles.len() > DENSE { full } else { full + 1 };
+        let place = |m: usize| (OFFSET[usize::from(SIZE[m]) & 7] + ranks[m]) as usize;
+        let words = if let Some(joint) = self.joint.get() {
+            let mut words = [0; 128];
+            for m in 0..n {
+                let [value, mask] = joint.rows[place(m)];
+                values[m] = f32::from_bits(value);
+                words[m] = mask;
             }
-            let node = self.nodes[p];
-            let at = end_index - self.counts[p];
-            let accepts = node & ACCEPT != 0;
-            let mask = kept | bit;
-            if accepts {
-                values[usize::from(mask)] = self.values[at as usize];
+            Some((words, joint.lexicon))
+        } else {
+            for m in 0..n {
+                values[m] = self.dense[place(m)];
             }
-            if node & ARC != 0 && i + 1 < slots.len() {
-                self.visit_subsets(
-                    (node & ARC) as usize,
-                    at + u32::from(accepts),
-                    &slots[i + 1..],
-                    mask,
-                    values,
-                );
-            }
+            None
+        };
+        if tiles.len() > DENSE && self.longest > DENSE {
+            let mut leave = [0; 27];
+            tiles.iter().for_each(|&tile| leave[usize::from(tile)] += 1);
+            values[full] = self.walk(&leave);
         }
+        (values, words)
     }
 
     /// Values the tiles each packed row leaves on this world's rack. The
@@ -313,6 +479,62 @@ pub fn encode(mut value: impl FnMut(&Rack) -> f32) -> Vec<u8> {
     bytes
 }
 
+/// A leave table as static equity counts it at some size of the bag
+/// (`Klv::statics`). Every leave of up to `DENSE` tiles has its letters'
+/// points added. They are multiples of 1/16, so the sum of a leave's letters
+/// is exact and rounds once, whatever the order.
+#[derive(Clone, Copy)]
+pub struct Statics<'a> {
+    klv: &'a Klv,
+    letters: Option<&'static [f32; 27]>,
+}
+
+/// The file's own values.
+impl<'a> From<&'a Klv> for Statics<'a> {
+    fn from(klv: &'a Klv) -> Self {
+        Self { klv, letters: None }
+    }
+}
+
+impl Statics<'_> {
+    pub fn leave_value(&self, leave: &Rack) -> f32 {
+        let value = self.klv.leave_value(leave);
+        match self.letters {
+            Some(letters) if leave.iter().map(|&n| usize::from(n)).sum::<usize>() <= DENSE => {
+                value + leave.iter().zip(letters).map(|(&n, w)| f32::from(n) * w).sum::<f32>()
+            }
+            _ => value,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn subset_values(&self, tiles: &[u8], ranks: &[u32; 128]) -> [f32; 128] {
+        self.subsets(tiles, ranks).0
+    }
+
+    /// `Klv::subsets` with the letters added.
+    #[inline(always)]
+    pub(crate) fn subsets(&self, tiles: &[u8], ranks: &[u32; 128]) -> ([f32; 128], Option<([u32; 128], usize)>) {
+        let (mut values, words) = self.klv.subsets(tiles, ranks);
+        if let Some(letters) = self.letters {
+            let mut sums = [0f32; 128];
+            for (i, &tile) in tiles.iter().enumerate() {
+                let (low, high) = sums.split_at_mut(1 << i);
+                for (sum, out) in low.iter().zip(high) {
+                    *out = sum + letters[usize::from(tile)];
+                }
+            }
+            if tiles.len() > DENSE {
+                sums[(1 << tiles.len()) - 1] = 0.;
+            }
+            for (value, sum) in values.iter_mut().zip(&sums) {
+                *value += sum;
+            }
+        }
+        (values, words)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,8 +583,8 @@ mod tests {
                 bag.swap(i, j);
             }
             let mut tiles = bag[..size].to_vec();
-            tiles.sort_unstable();
-            let values = klv.subset_values(&tiles);
+            tiles.sort_unstable_by_key(|t| ORDER.iter().position(|o| o == t));
+            let values = klv.subset_values(&tiles, &ranks(&tiles));
             for (mask, value) in values[..1 << size].iter().enumerate() {
                 let mut leave = [0; 27];
                 for (slot, &tile) in tiles.iter().enumerate() {
@@ -370,11 +592,8 @@ mod tests {
                         leave[tile as usize] += 1;
                     }
                 }
-                assert_eq!(
-                    value.to_bits(),
-                    klv.leave_value(&leave).to_bits(),
-                    "{tiles:?} mask {mask}"
-                );
+                assert_eq!(value.to_bits(), klv.walk(&leave).to_bits(), "{tiles:?} mask {mask}");
+                assert_eq!(value.to_bits(), klv.leave_value(&leave).to_bits());
             }
         }
     }

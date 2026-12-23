@@ -75,60 +75,107 @@ pub fn exhaustive(
 pub(super) struct Subsets {
     pub n: usize,
     pub full: u8,
-    /// Physical tile in each slot, ascending.
+    /// Physical tile in each slot, in the order of `klv::ORDER`: falling face
+    /// value, then letter, blanks last.
     pub tiles: [u8; 7],
     /// First slot of each physical tile.
     pub base: [u8; 27],
+    /// Rank of the tiles in each slot mask among multisets of that size.
+    pub ranks: [u32; 128],
     /// `term` of the tiles kept, indexed by the kept-slot mask.
     pub table: [f32; 128],
     /// The best kept-tile value after playing exactly t tiles.
     pub kept_best: [f32; 8],
+    /// A dictionary's masks for the tiles in each slot mask of up to
+    /// `klv::DENSE` slots, and its identity, where the leaves came with them.
+    pub words: Option<([u32; 128], usize)>,
 }
 
 impl Subsets {
     pub fn new(rack: &Rack, term: impl Fn(&Rack) -> f32) -> Self {
-        Self::with_table(rack, |tiles| {
+        Self::with_table(rack, |tiles, _| {
             let mut table = [0.0; 128];
-            for (mask, worth) in table[..1 << tiles.len()].iter_mut().enumerate() {
-                let mut leave = [0u8; 27];
-                for (slot, &tile) in tiles.iter().enumerate() {
-                    if mask & (1 << slot) != 0 {
-                        leave[usize::from(tile)] += 1;
-                    }
+            let mut leaves = [[0u8; 27]; 128];
+            for (slot, &tile) in tiles.iter().enumerate() {
+                let (low, high) = leaves.split_at_mut(1 << slot);
+                for (leave, out) in low.iter().zip(high) {
+                    *out = *leave;
+                    out[usize::from(tile)] += 1;
                 }
-                *worth = term(&leave);
+            }
+            for (worth, leave) in table[..1 << tiles.len()].iter_mut().zip(&leaves) {
+                *worth = term(leave);
             }
             table
         })
     }
 
-    pub(super) fn with_table(rack: &Rack, values: impl FnOnce(&[u8]) -> [f32; 128]) -> Self {
+    pub(super) fn klv(rack: &Rack, klv: crate::klv::Statics) -> Self {
+        let mut words = None;
+        let mut subsets = Self::with_table(rack, |tiles, ranks| {
+            let (values, masks) = klv.subsets(tiles, ranks);
+            words = masks;
+            values
+        });
+        subsets.words = words;
+        subsets
+    }
+
+    /// The empty bag's term: going out collects the other rack's `theirs`
+    /// points twice, and staying in costs the kept points twice plus ten.
+    pub(super) fn last(rack: &Rack, theirs: i32) -> Self {
+        Self::with_table(rack, |tiles, _| {
+            let mut table = [-10f32; 128];
+            for (i, &tile) in tiles.iter().enumerate() {
+                let points = 2. * f32::from(crate::referee::VALUES[usize::from(tile)]);
+                let (low, high) = table.split_at_mut(1 << i);
+                for (kept, out) in low.iter().zip(high) {
+                    *out = kept - points;
+                }
+            }
+            table[0] = (2 * theirs) as f32;
+            table
+        })
+    }
+
+    /// The rack with every leave worth nothing.
+    pub(super) fn plain(rack: &Rack) -> Self {
+        Self::with_table(rack, |_, _| [0.; 128])
+    }
+
+    #[inline]
+    fn with_table(rack: &Rack, values: impl FnOnce(&[u8], &[u32; 128]) -> [f32; 128]) -> Self {
         let mut base = [0u8; 27];
         let mut tiles = [0u8; 7];
         let mut n = 0;
-        for (tile, &copies) in rack.iter().enumerate() {
+        for &tile in &crate::klv::ORDER {
+            let tile = usize::from(tile);
             base[tile] = n as u8;
-            for _ in 0..copies {
+            for _ in 0..rack[tile] {
                 assert!(n < 7, "rack holds more than seven tiles");
                 tiles[n] = tile as u8;
                 n += 1;
             }
         }
         let full = ((1u16 << n) - 1) as u8;
-        let table = values(&tiles[..n]);
+        let ranks = crate::klv::ranks(&tiles[..n]);
+        let table = values(&tiles[..n], &ranks);
         let mut kept_best = [f32::NEG_INFINITY; 8];
-        for kept in 0..=full {
-            let worth = table[usize::from(kept)];
-            let played = n - kept.count_ones() as usize;
-            kept_best[played] = kept_best[played].max(worth);
+        for (kept, &worth) in table[..=usize::from(full)].iter().enumerate() {
+            let best = &mut kept_best[(n - usize::from(crate::klv::SIZE[kept])) & 7];
+            if worth > *best {
+                *best = worth;
+            }
         }
         Self {
             n,
             full,
             tiles,
             base,
+            ranks,
             table,
             kept_best,
+            words: None,
         }
     }
 
@@ -136,10 +183,16 @@ impl Subsets {
     pub fn nonplacement(&self, bag: usize) -> Best {
         let mut best = self.pass();
         if bag >= 7 {
-            for kept in 0..self.full {
-                let equity = self.table[usize::from(kept)];
-                if !equity.total_cmp(&best.equity).is_lt() {
-                    best.offer(self.exchange(kept), 0, equity);
+            // `total_cmp` on integers, so the maximum needs no branches.
+            let key = |x: f32| {
+                let bits = x.to_bits() as i32;
+                bits ^ ((bits >> 31) as u32 >> 1) as i32
+            };
+            let kept = &self.table[..usize::from(self.full)];
+            let top = kept.iter().fold(key(best.equity), |top, &x| top.max(key(x)));
+            for (kept, &equity) in kept.iter().enumerate() {
+                if key(equity) == top {
+                    best.offer(self.exchange(kept as u8), 0, equity);
                 }
             }
         }
@@ -446,6 +499,7 @@ pub fn walk(prepared: &Prepared<'_>, rack: &Rack, bag: usize, term: impl Fn(&Rac
         base,
         table,
         kept_best,
+        ..
     } = subsets;
     let mut search = Search {
         prepared,

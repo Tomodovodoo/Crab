@@ -19,15 +19,14 @@ there is a Python client.
 
 ### 1. Download
 
-Download the zip for your computer and unzip it. Keep the executable named `crab` or `crab.exe`
-— under that name, Crab automatically speaks SIU or JSON when started by another program. (If
-Windows SmartScreen or macOS Gatekeeper blocks the unsigned binary on first run, allow it once.)
+Download the zip for your computer and unzip it. (If Windows SmartScreen or macOS Gatekeeper
+blocks the unsigned binary on first run, allow it once.)
 
 | Your computer | Download |
 | --- | --- |
-| Windows (PC from ~2015+) | [windows-x86_64-v3.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-windows-x86_64-v3.zip) |
-| Mac (Apple silicon, M1 or later) | [osx-arm64.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-osx-arm64.zip) |
-| Linux (PC from ~2015+) | [linux-x86_64-v3.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-linux-x86_64-v3.zip) |
+| Windows (PC from ~2015+) | [windows-x86_64-v3.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.0/crab-v0.2.0-windows-x86_64-v3.zip) |
+| Mac (Apple silicon, M1 or later) | [osx-arm64.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.0/crab-v0.2.0-osx-arm64.zip) |
+| Linux (PC from ~2015+) | [linux-x86_64-v3.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.0/crab-v0.2.0-linux-x86_64-v3.zip) |
 
 Need older PCs, Linux Arm, or an NVIDIA GPU build? See [Other downloads](#other-downloads).
 
@@ -35,7 +34,7 @@ Need older PCs, Linux Arm, or an NVIDIA GPU build? See [Other downloads](#other-
 
 | Software | Drop-in engine? | Easiest way to use Crab |
 | --- | --- | --- |
-| **[Macondo 1.0](https://github.com/domino14/macondo)** (desktop app & shell) | **Yes** (SIU 0.3) | Point `zig-engine` at `crab` (below) and restart Macondo |
+| **[Macondo 1.0](https://github.com/domino14/macondo)** (desktop app & shell) | **Yes** (SIU 0.3) | Run `crab setup macondo` (or `crab setup macondo --gpu`), then restart Macondo |
 | **Any SIU 0.3 front end** | **Yes** (SIU 0.3) | Point it at `crab` (or `crab siu`); exposes `X-Crab-Engine` (`crab-deep-v2` / `crab-deep-hybrid`) in SIU engine options |
 | **[Woogles.io](https://woogles.io)** | Live site: no (WASM/server)<br>Self-hosted `liwords`: **Yes** | Review any Woogles game by URL: `crab review https://woogles.io/game/ID`<br>Self-hosted: set `MACONDO_ZIG_ENGINE` on Macondo's bot server |
 | **[Quackle](https://github.com/quackle/quackle)** | No (built-in C++ engine) | Export `.gcg` from Quackle → `crab review game.gcg` |
@@ -43,25 +42,23 @@ Need older PCs, Linux Arm, or an NVIDIA GPU build? See [Other downloads](#other-
 | **[cross-tables.com](https://www.cross-tables.com)** | No (web archive) | Download `.gcg` → `crab review game.gcg` |
 | **Scripts & custom tools** | **Yes** (JSON / Python) | `crab json`, or [`tools/crabclient/crab_client.py`](tools/crabclient/crab_client.py) (Python 3.9+, zero deps) |
 
-### Slot into Macondo 1.0
+### Macondo 1.0 one-command setup
 
-Point Macondo's `zig-engine` setting at the unzipped Crab binary and restart Macondo:
+Macondo's desktop app and shell share one `config.yaml`, so one command wires up both (no manual
+quoting or GPU wrapper scripts needed):
 
-```text
-# Windows (in Macondo's shell — keep the single quotes)
-setconfig zig-engine 'C:\path\to\crab.exe'
-
-# Linux and macOS
-setconfig zig-engine /path/to/crab
+```sh
+crab setup macondo          # CPU engine (crab-deep-v2)
+crab setup macondo --gpu    # GPU engine (crab-deep-hybrid, needs -cuda zip + `crab setup gpu`)
+crab setup macondo --undo   # switch Macondo back to its built-in engine
 ```
 
-Or set `MACONDO_ZIG_ENGINE` to the same path (without quotes). Macondo's desktop app then shows
-`Crab` in its engine panel and shares its own word lists with Crab. To switch back:
-`setconfig zig-engine ""`.
+Double-clicked `crab` instead of using a terminal? Type `setup macondo`, `setup macondo gpu`, or
+`setup macondo undo` at the `crab>` prompt, then restart Macondo.
 
-[docs/integrations.md](docs/integrations.md) has the full integration guide: Macondo set-up, the
-GPU engine wrapper, self-hosted Woogles (`liwords`) bots, MAGPIE interoperability, and the Python
-client quickstart.
+[docs/integrations.md](docs/integrations.md) has manual Macondo setup (`setconfig zig-engine` /
+`MACONDO_ZIG_ENGINE`), self-hosted Woogles (`liwords`) bots, MAGPIE interoperability, and the
+Python client quickstart.
 
 ## GPU engine (optional)
 
@@ -70,10 +67,9 @@ Crab has two engines: the default CPU engine (`crab-deep-v2`) runs everywhere, a
 
 1. Download the `-cuda` zip from [Other downloads](#other-downloads).
 2. Run `crab setup gpu` once to accept NVIDIA's terms and fetch the CUDA runtime libraries (942 MB).
-3. Start with `crab --engine hybrid` — or in Macondo, point `zig-engine` at a one-line wrapper
-   running `crab siu --engine hybrid` ([instructions](docs/integrations.md#use-the-gpu-engine-in-macondo)).
+3. Start with `crab --engine hybrid`, or wire it into Macondo with `crab setup macondo --gpu`.
 
-Run `crab doctor` if anything is missing; without a usable GPU, Crab falls back to the CPU engine.
+Run `crab doctor` if something is missing; without a usable GPU, Crab falls back to the CPU engine.
 
 ## Word lists
 
@@ -92,8 +88,11 @@ interactive console or CLI. Type `crab help` or see [docs/cli.md](docs/cli.md).
 
 ## Results
 
-**These games were played by the engine of version 0.1.0.** Version 0.1.1 has another engine,
-and that one has not played Macondo or MAGPIE.
+**Version 0.2.0 beat version 0.1.0.** With the GPU engine and 60 seconds a side, it scored
+55.7% (standard error 2.5) against 0.1.0 over 290 games. We stopped that match early, when it was
+ahead, so the true lead may be a little smaller.
+
+**The games below were played by version 0.1.0.** Version 0.2.0 has not played Macondo or MAGPIE.
 
 <!-- match-results:start -->
 The GPU engine played 604 games against each of two other strong engines, both at their strong settings. Each player had 60 seconds for the whole game. Every deal was played twice, with the seats swapped.
@@ -110,22 +109,20 @@ Against MAGPIE the interval includes an even score, so this match does not show 
 Other programs were also using this computer during part of the match, and at times they slowed Crab. In 23 deals Crab did not finish the first step of its search on at least one turn. "With replays" uses a second playing of those deals.
 <!-- match-results:end -->
 
-In fast games against the Crab that played this match, the normal engine of 0.1.1 scored 87.6%
-(standard error 1.5) at 1 second a side, and 62.0% (2.3) at 5 seconds, over 240 deals each.
 [docs/benchmarks.md](docs/benchmarks.md) has all results, settings, and commands.
 
 ## Other downloads
 
 | Computer | Download |
 | --- | --- |
-| Windows, any 64-bit PC | [windows-x86_64.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-windows-x86_64.zip) |
-| Windows with an NVIDIA card | [windows-x86_64-cuda.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-windows-x86_64-cuda.zip) |
-| Linux, any 64-bit PC | [linux-x86_64.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-linux-x86_64.zip) |
-| Linux with an NVIDIA card (Ubuntu 22.04, Debian 12 or newer) | [linux-x86_64-cuda.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-linux-x86_64-cuda.zip) |
-| Linux on 64-bit Arm | [linux-aarch64.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.1.1/crab-v0.1.1-linux-aarch64.zip) |
+| Windows, any 64-bit PC | [windows-x86_64.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.0/crab-v0.2.0-windows-x86_64.zip) |
+| Windows with an NVIDIA card | [windows-x86_64-cuda.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.0/crab-v0.2.0-windows-x86_64-cuda.zip) |
+| Linux, any 64-bit PC | [linux-x86_64.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.0/crab-v0.2.0-linux-x86_64.zip) |
+| Linux with an NVIDIA card (Ubuntu 22.04, Debian 12 or newer) | [linux-x86_64-cuda.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.0/crab-v0.2.0-linux-x86_64-cuda.zip) |
+| Linux on 64-bit Arm | [linux-aarch64.zip](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.0/crab-v0.2.0-linux-aarch64.zip) |
 
 Intel Macs: build from source. Checksums (`SHA256SUMS`) are on the
-[release page](https://github.com/Tomodovodoo/Crab/releases/tag/v0.1.1).
+[release page](https://github.com/Tomodovodoo/Crab/releases/tag/v0.2.0).
 
 ### Build from source
 

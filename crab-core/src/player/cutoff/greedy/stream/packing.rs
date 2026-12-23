@@ -24,7 +24,7 @@ impl<T> Packet<T> {
             .branches
             .iter()
             .enumerate()
-            .filter(|(_, (_, v))| matches!(v, Outcome::Neural(_)))
+            .filter(|(_, (_, v))| matches!(v, Outcome::Neural(_) | Outcome::Judged(..)))
             .nth(n)
             .unwrap()
             .0;
@@ -72,7 +72,7 @@ impl<T> Packets<T> {
         } else {
             let n = block
                 .iter()
-                .filter(|b| matches!(b, Some(Branch::Cutoff(..))))
+                .filter(|b| matches!(b, Some(Branch::Cutoff(..) | Branch::Judged(..))))
                 .count();
             (n > 0 && !n.is_power_of_two()).then(|| n.next_power_of_two())
         };
@@ -88,6 +88,10 @@ impl<T> Packets<T> {
                 Branch::Cutoff(row, base) => {
                     packet.rows.push(row);
                     Outcome::Neural(base)
+                }
+                Branch::Judged(row, seen) => {
+                    packet.rows.push(row);
+                    Outcome::Judged(seen)
                 }
                 Branch::Settled(p, terminal) => Outcome::Settled(p, terminal),
                 Branch::Empty(p, proof) => Outcome::Empty(p, proof),

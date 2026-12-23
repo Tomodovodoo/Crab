@@ -220,7 +220,7 @@ impl RootBelief {
                 // weighs the physical prior, and snis-unit deals uniform
                 // worlds as racknet does.
                 let choice = racknet_choice(lex, klv);
-                let share = snis::static_share(last.bag_after(), choice != multiset::Choice::Uniform);
+                let share = snis::static_share(last.bag, choice != multiset::Choice::Uniform);
                 let cap = snis::score_cap(deadline.saturating_duration_since(Instant::now()));
                 let (law, refill): (Box<dyn LeaveModel>, _) = match choice {
                     multiset::Choice::V2 => (Box::new(multiset::Law::predict(lex, klv, last, spread(), None)
@@ -721,8 +721,9 @@ impl Scored {
     }
 }
 
-/// The leave value of every part of one rack. A rack with blanks lists tens
-/// of thousands of moves, and they leave at most 128 different sets of tiles.
+/// What every part of one rack is worth to the placement that leaves it: its
+/// leave value and the points for the tiles played. A rack with blanks lists
+/// tens of thousands of moves, and they leave at most 128 different sets.
 struct Left {
     rack: Rack,
     /// What one tile of each kind adds to a part's index.
@@ -750,13 +751,14 @@ impl Supply for Held<'_> {
 }
 
 impl Left {
-    fn new(klv: &Klv, rack: &Rack) -> Self {
+    fn new(klv: &Klv, placed: &[f32; 8], rack: &Rack) -> Self {
+        let held = count(rack);
         let (mut strides, mut parts) = ([0; 27], vec![[0; 27]]);
         for t in (0..27).filter(|&t| rack[t] > 0) {
             strides[t] = parts.len() as u8;
             parts = (0..=rack[t]).flat_map(|n| parts.iter().map(move |p| { let mut p = *p; p[t] = n; p })).collect();
         }
-        Self { rack: *rack, strides, values: parts.iter().map(|p| klv.leave_value(p)).collect() }
+        Self { rack: *rack, strides, values: parts.iter().map(|p| placed[held - count(p)] + klv.leave_value(p)).collect() }
     }
 
     fn whole(&self) -> Held<'_> {
@@ -768,6 +770,8 @@ pub struct Predictor<'a> {
     klv: &'a Klv,
     prepared: Prepared<'a>,
     last: &'a LastMove,
+    /// Points for the number of tiles a placement plays.
+    placed: [f32; 8],
 }
 
 impl<'a> Predictor<'a> {
@@ -776,7 +780,15 @@ impl<'a> Predictor<'a> {
             klv,
             prepared: Prepared::new(kwg, &last.board),
             last,
+            placed: [0.; 8],
         }
+    }
+
+    /// Rank moves as the engine's own static equity does, tiles placed
+    /// included. Without it equity is score plus leave.
+    pub fn with_placed(mut self) -> Self {
+        self.placed = crate::movegen::tiles_left::by_played(self.last.bag);
+        self
     }
 
     pub fn score(&self, rack: &Rack, out: &mut Scored) {
@@ -784,7 +796,7 @@ impl<'a> Predictor<'a> {
         out.seen.clear();
         let seen = &self.last.seen;
         out.hidden = matches!(seen, Seen::Exchange(_));
-        let left = Left::new(self.klv, rack);
+        let left = Left::new(self.klv, &self.placed, rack);
         for lane in 0..30 {
             self.prepared
                 .walk_lane(lane, left.whole(), |action, score, leave: Held| {

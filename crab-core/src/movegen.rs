@@ -3,10 +3,11 @@
 pub mod best;
 pub mod build;
 pub mod tiles_left;
+pub(crate) mod fan;
 pub mod words;
 
 use crate::Rack;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Action {
@@ -102,10 +103,15 @@ impl Supply for Hand {
     }
 }
 
+/// Cheap to clone: the tables are shared, so a thread that may outlive its
+/// search holds its own handle.
+#[derive(Clone)]
 pub struct Kwg {
-    nodes: Vec<u32>,
-    masks: Vec<u32>,
-    words: std::sync::OnceLock<words::WordMap>,
+    nodes: Arc<[u32]>,
+    masks: Arc<[u32]>,
+    words: Arc<std::sync::OnceLock<words::WordMap>>,
+    fan: Arc<std::sync::OnceLock<fan::Fan>>,
+    book: Arc<std::sync::OnceLock<words::Book>>,
     adjacent: [[u32; 27]; 2],
     /// SHA-256 of the file, naming the lexicon for models trained on it.
     sha256: [u8; 32],
@@ -160,9 +166,11 @@ impl Kwg {
         }
         use sha2::Digest;
         let mut kwg = Self {
-            nodes,
-            masks,
+            nodes: nodes.into(),
+            masks: masks.into(),
             words: Default::default(),
+            fan: Default::default(),
+            book: Default::default(),
             adjacent: [[0; 27]; 2],
             sha256: sha2::Sha256::digest(bytes).into(),
         };
@@ -187,7 +195,20 @@ impl Kwg {
     /// The lexicon's words keyed by their letters, built on first use (about
     /// 50 ms and 30 MB). Call it once before any timed search.
     pub fn word_map(&self) -> &words::WordMap {
-        self.words.get_or_init(|| words::WordMap::new(self))
+        self.words.get_or_init(|| {
+            self.fan();
+            self.book();
+            words::WordMap::new(self)
+        })
+    }
+    /// The GADDAG laid out for walking, built on first use or with the word map.
+    pub(crate) fn fan(&self) -> &fan::Fan {
+        self.fan.get_or_init(|| fan::Fan::new(self))
+    }
+    /// The words by length and by letter in place, built on first use or
+    /// with the word map.
+    pub(crate) fn book(&self) -> &words::Book {
+        self.book.get_or_init(|| words::Book::new(self))
     }
     /// The word map if it is built, without building it.
     pub fn cached_word_map(&self) -> Option<&words::WordMap> {
@@ -206,6 +227,36 @@ impl Kwg {
             node = next;
         }
         !word.is_empty() && node & ACCEPT != 0
+    }
+
+    /// Bits 1..=26 of the letters that make a word between a run read
+    /// backwards from the square (`left`) and one read forwards (`right`).
+    pub(crate) fn cross_letters(&self, left: &[u8], right: &[u8]) -> u32 {
+        if let ([letter], []) = (left, right) {
+            return self.adjacent[0][usize::from(*letter)];
+        }
+        if let ([], [letter]) = (left, right) {
+            return self.adjacent[1][usize::from(*letter)];
+        }
+        // Traverse the fixed run once. With a suffix, use the reversed
+        // whole-word path. Otherwise pivot on the last prefix letter
+        // and cross the separator before the missing final letter.
+        let root = self.nodes[1];
+        let (parent, tail) = if right.is_empty() {
+            (left.iter().try_fold(root, |n, &t| self.child(n, t)).and_then(|n| self.separator(n)), &[][..])
+        } else {
+            (right.iter().rev().try_fold(root, |n, &t| self.child(n, t)), left)
+        };
+        let mut mask = 0;
+        if let Some(parent) = parent {
+            for n in self.edges(parent) {
+                let letter = n >> 24;
+                if letter != 0 && tail.iter().try_fold(n, |p, &t| self.child(p, t)).is_some_and(|p| p & ACCEPT != 0) {
+                    mask |= 1 << letter;
+                }
+            }
+        }
+        mask
     }
 
     fn edges(&self, start: u32) -> impl Iterator<Item = u32> + '_ {
@@ -237,7 +288,7 @@ impl Kwg {
 const VALUE: [i32; 27] = [
     0, 1, 3, 3, 2, 1, 4, 2, 4, 1, 8, 5, 1, 3, 1, 1, 3, 10, 1, 1, 1, 1, 4, 4, 8, 4, 10,
 ];
-fn value(tile: u8) -> i32 {
+pub(crate) fn value(tile: u8) -> i32 {
     if tile & 128 != 0 {
         0
     } else {
@@ -310,46 +361,7 @@ impl Cell {
                 .iter()
                 .any(|&d| step(q, !v, d).is_some_and(|i| b[i] != 0))
             || q == 112 && b.iter().all(|&c| c == 0);
-        c.mask = if let ([letter], []) = (left, right) {
-            kwg.adjacent[0][usize::from(*letter)]
-        } else if let ([], [letter]) = (left, right) {
-            kwg.adjacent[1][usize::from(*letter)]
-        } else if c.cross {
-            // Traverse the fixed run once. With a suffix, use the reversed
-            // whole-word path. Otherwise pivot on the last prefix letter
-            // and cross the separator before the missing final letter.
-            let root = kwg.nodes[1];
-            let (parent, tail) = if right.is_empty() {
-                (
-                    left.iter()
-                        .try_fold(root, |n, &t| kwg.child(n, t))
-                        .and_then(|n| kwg.separator(n)),
-                    &[][..],
-                )
-            } else {
-                (
-                    right.iter().rev().try_fold(root, |n, &t| kwg.child(n, t)),
-                    left,
-                )
-            };
-            let mut mask = 0;
-            if let Some(parent) = parent {
-                for n in kwg.edges(parent) {
-                    let letter = n >> 24;
-                    if letter != 0
-                        && tail
-                            .iter()
-                            .try_fold(n, |p, &t| kwg.child(p, t))
-                            .is_some_and(|p| p & ACCEPT != 0)
-                    {
-                        mask |= 1 << letter;
-                    }
-                }
-            }
-            mask
-        } else {
-            0x7fffffe
-        };
+        c.mask = if c.cross { kwg.cross_letters(left, right) } else { 0x7fffffe };
         c
     }
 }

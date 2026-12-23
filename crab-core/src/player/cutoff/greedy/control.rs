@@ -3,7 +3,7 @@ use crate::{
     Rack,
     klv::Klv,
     movegen::{Action, Kwg, Prepared, words::CommonReplies},
-    player::{Candidate, DrawBag, FixedObjective, Rng, State, View, best, match_expectation},
+    player::{Candidate, DrawBag, FixedObjective, Rng, State, View},
 };
 use rayon::prelude::*;
 use std::time::Instant;
@@ -17,12 +17,24 @@ pub struct ControlStats {
     pub screen: usize,
     pub screen_us: u128,
     pub width: usize,
+    /// Rollouts of the screen and of the controls.
     pub native_branches: usize,
-    pub protected: usize,
     /// Completed waves of net rollouts, and the time from the screen to the
     /// end of the last of them, or of the search when none completed.
     pub waves: u32,
     pub waves_us: u128,
+    /// The CPU's own rollouts beside the net's, all arms together, and the
+    /// worlds they gave the move that was played, the screen's included.
+    pub cpu_rollouts: usize,
+    pub cpu_worlds: u64,
+    /// Better worlds the CPU gave the last few moves (`player::finalists`).
+    pub deeper_worlds: u64,
+    /// The net's part in that move's value, each judge's own value of it, and
+    /// the standard error of its gap to the next move.
+    pub net_part: f64,
+    pub net_value: f64,
+    pub cpu_value: f64,
+    pub gap_se: f64,
 }
 
 impl ControlStats {
@@ -31,13 +43,13 @@ impl ControlStats {
     pub const SCREEN: usize = 192;
 }
 
+/// Which rollout a price is, and its column.
 #[derive(Clone, Copy)]
 pub(super) enum Stage {
-    /// Rank the full field by D6, even if it has only two arms.
+    /// Column 1: crab-deep-v2's own, six plies ended by its curve.
     Screen,
-    /// Correct with D4. D6 protects a leader only at a subsequent halving cut.
-    Search,
-    /// Correct with D4 alone: an analysis that cuts nothing protects nothing.
+    /// Column 0: the net's control variate, four plies ended by the older
+    /// formula the net was trained on, which `BETA` was fitted to.
     Control,
 }
 
@@ -61,8 +73,9 @@ pub(super) fn pool(threads: usize) -> &'static rayon::ThreadPool {
 }
 
 
-/// Deal-major [D4, D6] in the root mover's orientation. An unused column is
-/// zero. A deal shares one responder rack across its alternative root plays.
+/// Deal-major prices in the root mover's orientation, in the stage's column.
+/// The other column is zero. A deal shares one responder rack across its
+/// alternative root plays. None when `until` came first.
 pub(super) fn prices(
     lex: &Kwg,
     klv: &Klv,
@@ -73,15 +86,27 @@ pub(super) fn prices(
     until: Instant,
     stage: Stage,
 ) -> Option<Vec<[f64; 2]>> {
-    if Instant::now() >= until {
+    prices_while(lex, klv, view, arms, deals, pool, &|| Instant::now() < until, stage)
+}
+
+/// The same for as long as `go` says so. It is asked before every rollout.
+pub(super) fn prices_while(
+    lex: &Kwg,
+    klv: &Klv,
+    view: &View,
+    arms: &[Candidate],
+    deals: &[(Rack, DrawBag, u64)],
+    pool: &rayon::ThreadPool,
+    go: &(dyn Fn() -> bool + Sync),
+    stage: Stage,
+) -> Option<Vec<[f64; 2]>> {
+    if !go() {
         return None;
     }
     let len = arms.len();
-    let four = !matches!(stage, Stage::Screen);
-    let six = match stage {
-        Stage::Screen => true,
-        Stage::Search => len > 2,
-        Stage::Control => false,
+    let (column, later, objective) = match stage {
+        Stage::Screen => (1, 4, FixedObjective::WinCurve { ends_empty: true }),
+        Stage::Control => (0, 2, FixedObjective::MatchExpectation),
     };
     let prepared = Prepared::new(lex, &view.board);
     let roots: Vec<_> = arms
@@ -114,7 +139,7 @@ pub(super) fn prices(
                 let (other, bag, stream) = deals[start / len];
                 let mut replies = CommonReplies::new(&other, klv);
                 for (p, i) in row.iter_mut().zip(start % len..) {
-                    if Instant::now() >= until {
+                    if !go() {
                         return None;
                     }
                     let arm = &arms[i];
@@ -140,45 +165,14 @@ pub(super) fn prices(
                             replies.best(&s.prepared, s.bag.len(), *dirty)
                         );
                         #[cfg(test)]
-                        assert_eq!((mv.action, mv.score), best(lex, klv, &s));
+                        assert_eq!((mv.action, mv.score), crate::player::best(lex, klv, &s));
                         keeps[1] = s.play(mv.action, mv.score, &mut rng);
                     }
-                    if four && six {
-                        // Read D4 on the way to D6, keeping the same draws.
-                        for _ in 3..=4 {
-                            if s.terminal {
-                                break;
-                            }
-                            let (action, score) = crate::profiled!(Replies, best(lex, klv, &s));
-                            let mover = s.turn;
-                            keeps[mover] = s.play(action, score, &mut rng);
-                        }
-                        p[0] = match_expectation::value(
-                            s.value(klv, 0, &keeps),
-                            s.bag.len(),
-                            s.turn,
-                            s.terminal,
-                        );
-                    }
                     // The last price needs no board or cross-check updates.
-                    let remaining = if four { 2 } else { 4 };
-                    let last = crate::profiled!(
+                    p[column] = crate::profiled!(
                         Replies,
-                        s.finish_rollout(
-                            klv,
-                            keeps,
-                            &mut rng,
-                            remaining,
-                            None,
-                            None,
-                            FixedObjective::MatchExpectation,
-                        )
+                        s.finish_rollout(klv, keeps, &mut rng, later, None, None, objective)
                     )?;
-                    if six {
-                        p[1] = last;
-                    } else {
-                        p[0] = last;
-                    }
                     #[cfg(feature = "search-profile")]
                     crate::search_profile::control_finished(source);
                 }
@@ -214,10 +208,6 @@ pub fn native_field(
     if bag < 15 || arms.is_empty() || deals == 0 || keep > deals {
         return Err("native field needs 15 tiles in the bag, arms and deals".into());
     }
-    let stage = || if screen { Stage::Screen } else { Stage::Search };
-    if !screen && arms.len() <= 2 {
-        return Err("a pair has no D6 price outside the screen".into());
-    }
     let until = Instant::now() + std::time::Duration::from_secs(3600);
     let (mut kept, mut mean) = (Vec::new(), vec![[0.; 2]; arms.len()]);
     let mut stream = stream.take(deals);
@@ -226,8 +216,13 @@ pub fn native_field(
         if wave.is_empty() {
             break;
         }
-        let rows = prices(lex, klv, view, arms, &wave, pool, until, stage())
-            .ok_or("native field timed out")?;
+        let price = |stage| prices(lex, klv, view, arms, &wave, pool, until, stage).ok_or("native field timed out");
+        let mut rows = price(Stage::Screen)?;
+        if !screen {
+            for (row, control) in rows.iter_mut().zip(price(Stage::Control)?) {
+                row[0] = control[0];
+            }
+        }
         for (i, p) in rows.iter().enumerate() {
             for (total, x) in mean[i % arms.len()].iter_mut().zip(p) {
                 *total += x / deals as f64;
@@ -246,24 +241,18 @@ pub fn screen_seed(seed: u64) -> u64 {
 
 /// Only the first block is shared with the neural comparisons. The rest are
 /// additional cheap worlds. Never reuse deals from the screening stage here.
-pub(super) fn adjustment(prices: &[[f64; 2]], width: usize, n: usize) -> Vec<[f64; 2]> {
+pub(super) fn adjustment(prices: &[[f64; 2]], width: usize, n: usize) -> Vec<f64> {
     assert_eq!(prices.len(), width * n * MULTIPLE);
     (0..width)
         .map(|i| {
-            let mut common = 0.;
-            let mut all = 0.;
-            let mut six = 0.;
+            let (mut common, mut all) = (0., 0.);
             for (j, p) in prices[i..].iter().step_by(width).enumerate() {
                 if j < n {
                     common += p[0];
                 }
                 all += p[0];
-                six += p[1];
             }
-            [
-                BETA * (all / (n * MULTIPLE) as f64 - common / n as f64),
-                six,
-            ]
+            BETA * (all / (n * MULTIPLE) as f64 - common / n as f64)
         })
         .collect()
 }
@@ -298,73 +287,92 @@ mod tests {
     #[test]
     fn pairs_stay_aligned() {
         let mut v = [[0.25, 0.5], [0.5, 0.25]].repeat(16);
-        let flat = adjustment(&v, 2, 2);
-        assert_eq!(flat, vec![[0., 8.], [0., 4.]]);
+        assert_eq!(adjustment(&v, 2, 2), vec![0., 0.]);
         v[0][0] = 0.75;
         v[3][0] = 0.;
-        assert_eq!(
-            adjustment(&v, 2, 2),
-            vec![[-BETA * 0.21875, 8.], [BETA * 0.21875, 4.]]
-        );
+        assert_eq!(adjustment(&v, 2, 2), vec![-BETA * 0.21875, BETA * 0.21875]);
     }
 
+    /// The screen's prices, and so the CPU's side of a turn, are the rollouts
+    /// of crab-deep-v2's own search on the same deals, for any part of the
+    /// field. A root move that ends the game has one price in both stages.
     #[test]
     #[ignore = "requires CRAB_KWG and CRAB_KLV"]
-    fn screen_and_final_pair_reproduce_the_columns_they_consume() {
-        use crate::{
-            Seat,
-            player::{points, shortlist},
-            referee::Referee,
-        };
+    fn the_screen_prices_are_the_cpu_engines_rollouts() {
+        use crate::{Seat, player::{cutoff, points}, referee::Referee};
         let load = |name| std::fs::read(std::env::var(name).unwrap()).unwrap();
         let lex = Kwg::from_bytes(&load("CRAB_KWG")).unwrap();
         let klv = Klv::from_bytes(&load("CRAB_KLV")).unwrap();
         let mut view = View::of(&Referee::new(55256).observation(Seat::First));
-        let mut field = shortlist(&lex, &klv, &view, 8);
-        assert_eq!(field.len(), 8);
-        // Include a root settlement alongside placements. Its two prices
-        // must agree even if the remaining turns never take place.
+        let mut field = cutoff::deep_candidates(&lex, &klv, &view);
+        field.truncate(8);
+        let deals: Vec<_> = super::super::teacher::root_stream(&view, [0; 27], 71, None).unwrap().1.take(12).collect();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let until = Instant::now() + std::time::Duration::from_secs(60);
+        let rows = prices(&lex, &klv, &view, &field, &deals, &pool, until, Stage::Screen).unwrap();
+        let search = cutoff::search_deep_field(&lex, &klv, &view, field.clone(), 71, until, 12, &pool);
+        for (i, arm) in field.iter().enumerate() {
+            let mean = rows.iter().skip(i).step_by(8).map(|p| p[1]).sum::<f64>() / 12.;
+            let theirs = search.candidates.iter().find(|c| c.action == arm.action).unwrap();
+            assert!(theirs.samples == 12 && (theirs.mean - mean).abs() < 1e-12, "{} against {mean}", theirs.mean);
+        }
         view.scoreless = 5;
-        field[0].action = Action::Pass;
-        field[0].score = 0;
-        let deals: Vec<_> = super::super::teacher::deal_stream(&view, [0; 27], 71)
-            .unwrap()
-            .1
-            .take(12)
-            .collect();
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
-            .build()
-            .unwrap();
-        let until = Instant::now() + std::time::Duration::from_secs(30);
-        let price =
-            |n, stage| prices(&lex, &klv, &view, &field[..n], &deals, &pool, until, stage).unwrap();
-        let full = price(8, Stage::Search);
-        let cut = price(5, Stage::Search);
-        let pair = price(2, Stage::Search);
-        let screen = price(2, Stage::Screen);
-        for (i, (other, _, _)) in deals.iter().enumerate() {
-            let settled = f64::from((points(other) - points(&view.rack)).signum() + 1) / 2.;
-            assert_eq!(full[i * 8], [settled; 2]);
-            assert_eq!(&full[i * 8..i * 8 + 5], &cut[i * 5..i * 5 + 5]);
-            for j in 0..2 {
-                let [d4, d6] = full[i * 8 + j];
-                assert_eq!(pair[i * 2 + j], [d4, 0.]);
-                assert_eq!(screen[i * 2 + j], [0., d6]);
+        (field[0].action, field[0].score) = (Action::Pass, 0);
+        for (stage, column) in [(Stage::Control, 0), (Stage::Screen, 1)] {
+            let full = prices(&lex, &klv, &view, &field, &deals, &pool, until, stage).unwrap();
+            let part = prices(&lex, &klv, &view, &field[..5], &deals, &pool, until, stage).unwrap();
+            for (i, (other, _, _)) in deals.iter().enumerate() {
+                let settled = f64::from((points(other) - points(&view.rack)).signum() + 1) / 2.;
+                assert_eq!(full[i * 8][column], settled);
+                assert_eq!(full[i * 8..i * 8 + 5], part[i * 5..i * 5 + 5]);
+                assert!(full[i * 8..i * 8 + 8].iter().all(|p| p[1 - column] == 0.));
             }
         }
-        assert!(
-            prices(
-                &lex,
-                &klv,
-                &view,
-                &field,
-                &deals,
-                &pool,
-                Instant::now(),
-                Stage::Search
-            )
-            .is_none()
-        );
+        assert!(prices(&lex, &klv, &view, &field, &deals, &pool, Instant::now(), Stage::Screen).is_none());
+    }
+
+    /// Players who draw from their own ends see other worlds of the same law:
+    /// no gap between two moves changes, but it varies less.
+    #[test]
+    #[ignore = "requires CRAB_KWG and CRAB_KLV"]
+    fn own_ends_change_the_noise_and_not_the_gaps() {
+        const ARMS: usize = 4;
+        let load = |name| std::fs::read(std::env::var(name).unwrap()).unwrap();
+        let lex = Kwg::from_bytes(&load("CRAB_KWG")).unwrap();
+        let klv = Klv::from_bytes(&load("CRAB_KLV")).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let until = Instant::now() + std::time::Duration::from_secs(600);
+        let (mut z2, mut gaps, mut all) = (0., 0, [0.; 2]);
+        for band in ["high", "mid", "low"] {
+            let mut noise = [0.; 2];
+            for (view, seed) in super::super::bench::roots(band).into_iter().take(6) {
+                let field = crate::player::shortlist(&lex, &klv, &view, ARMS);
+                // Worlds of their own for each way, so that the two means are independent.
+                let mut deals = super::super::teacher::deal_stream(&view, [0; 27], seed).unwrap().1;
+                let runs = [false, true].map(|own| {
+                    let deals: Vec<_> = deals.by_ref().take(1536)
+                        .map(|(rack, bag, seed)| (rack, if own { bag.own_ends() } else { bag }, seed)).collect();
+                    let v = prices(&lex, &klv, &view, &field, &deals, &pool, until, Stage::Screen).unwrap();
+                    std::array::from_fn::<_, { ARMS - 1 }, _>(|j| {
+                        let gaps: Vec<_> = v.chunks(ARMS).map(|w| w[j + 1][1] - w[0][1]).collect();
+                        let n = gaps.len() as f64;
+                        let mean = gaps.iter().sum::<f64>() / n;
+                        (mean, gaps.iter().map(|g| (g - mean).powi(2)).sum::<f64>() / (n - 1.) / n)
+                    })
+                });
+                for (a, b) in runs[0].iter().zip(&runs[1]) {
+                    let z = (a.0 - b.0) / (a.1 + b.1 + 1e-12).sqrt();
+                    assert!(z.abs() < 5., "{band}: gap {} against {}", a.0, b.0);
+                    z2 += z * z;
+                    gaps += 1;
+                    noise[0] += a.1;
+                    noise[1] += b.1;
+                }
+            }
+            println!("own ends, {band}: variance of a gap {:.3} of the shared end's", noise[1] / noise[0]);
+            all = [all[0] + noise[0], all[1] + noise[1]];
+        }
+        println!("own ends: {gaps} gaps, mean z squared {:.2}, variance {:.3}", z2 / gaps as f64, all[1] / all[0]);
+        assert!(all[1] < all[0]);
     }
 }

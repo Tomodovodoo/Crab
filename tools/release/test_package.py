@@ -460,6 +460,26 @@ class Weights(unittest.TestCase):
             version = re.search(r"-(v[0-9]+)\.bin$", e["file"])[1]
             self.assertEqual(package.asset_name(key, version), e["file"])
             self.assertEqual(e["format"], package.MAGIC[key])
+        # An optional file has a release of its own, so that the first one never changes.
+        for key, e in m["optional"].items():
+            self.assertNotEqual(e["release"], m["release"])
+            self.assertEqual(e["base_url"], f"https://github.com/Tomodovodoo/Crab/releases/download/{e['release']}")
+            self.assertEqual(package.asset_name(key, re.search(r"-(v[0-9]+)\.bin$", e["file"])[1]), e["file"])
+            self.assertEqual(e["format"], package.MAGIC[key])
+
+    def test_an_optional_file_is_checked_on_its_own_release(self):
+        with tempfile.TemporaryDirectory() as d:
+            good = Path(d) / "a.bin"
+            good.write_bytes(b"CRABSP01 net")
+            e = package.weights_entry("crab-net-2", good, "v1", self.manifest())
+            self.assertEqual(e["file"], "crab-net-2-v1.bin")
+            m = dict(self.manifest(), optional={"crab-net-2": dict(e, release="weights-o")})
+            [own] = package.optional_releases(m)
+            self.assertEqual(package.weights_problems(own, {e["file"]: e["bytes"]}, lambda f: good), [])
+            self.assertIn("not an asset of weights-o", package.weights_problems(own, {}, lambda f: good)[0])
+            good.write_bytes(b"CRABSP01 other")
+            with self.assertRaises(ValueError):
+                package.weights_entry("crab-net-2", good, "v1", m)
 
 
 if __name__ == "__main__":

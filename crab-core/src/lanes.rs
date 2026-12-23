@@ -142,47 +142,92 @@ pub(crate) fn update_cells_record(
     board: &[u8; 225],
     cells: &mut [[Cell; 225]; 2],
     slots: &[u16; 7],
+    record: impl FnMut(usize, usize, Cell),
+) -> LaneSet {
+    update_cells_with(kwg, board, cells, placed_tiles(slots), |left, right| kwg.cross_letters(left, right), record)
+}
+
+/// [`update_cells`] for one or several placements at once, with the letters
+/// that fit between two runs of a cross word from `check` (what
+/// `Kwg::cross_letters` gives), and one call of `record` with the axis,
+/// square and old value of each cell that changed.
+///
+/// The empty squares at both ends of a run through a new tile see another
+/// cross word on the axis across the run, and at most a new anchor on the
+/// axis along it. No other empty square changes.
+pub(crate) fn update_cells_with(
+    kwg: &Kwg,
+    board: &[u8; 225],
+    cells: &mut [[Cell; 225]; 2],
+    placed: impl Iterator<Item = (usize, u8)>,
+    mut check: impl FnMut(&[u8], &[u8]) -> u32,
     mut record: impl FnMut(usize, usize, Cell),
 ) -> LaneSet {
     crate::profile_scope!(CrossChecks);
-    let mut touched = [0u64; 4];
-    let mut mark = |square: usize| touched[square / 64] |= 1 << (square % 64);
-    for (square, byte) in placed_tiles(slots) {
+    let mut dirty = LaneSet::default();
+    let mut set = |cells: &mut [[Cell; 225]; 2], axis: usize, square: usize, fresh: Cell| {
+        let cell = &mut cells[axis][square];
+        if *cell != fresh {
+            record(axis, square, *cell);
+            *cell = fresh;
+            dirty.insert(lane_of(axis, square));
+        }
+    };
+    // By the axis of the lane that reads the square: an axis-0 lane is a row,
+    // and its cross words run down.
+    let mut words = [[0u64; 4]; 2];
+    let mut ends = [[0u64; 4]; 2];
+    for (square, byte) in placed {
         assert_eq!(board[square], byte, "board lacks placed tile at {square}");
-        mark(square);
-        let (row, column) = ((square / 15) as isize, (square % 15) as isize);
-        for (dr, dc) in [(1, 0), (0, 1)] {
-            for sign in [-1, 1] {
-                let (mut r, mut c) = (row, column);
-                while (0..15).contains(&r)
-                    && (0..15).contains(&c)
-                    && board[(r * 15 + c) as usize] != 0
-                {
-                    (r, c) = (r + sign * dr, c + sign * dc);
+        for axis in 0..2 {
+            set(cells, axis, square, Cell { tile: byte, ..Cell::default() });
+            for forward in [false, true] {
+                let mut at = square;
+                let end = loop {
+                    match crate::movegen::step(at, axis == 0, forward) {
+                        Some(next) if board[next] != 0 => at = next,
+                        end => break end,
+                    }
+                };
+                if let Some(end) = end {
+                    words[axis][end / 64] |= 1 << (end % 64);
+                    ends[1 - axis][end / 64] |= 1 << (end % 64);
                 }
-                if (0..15).contains(&r) && (0..15).contains(&c) {
-                    mark((r * 15 + c) as usize);
+            }
+        }
+    }
+    for axis in 0..2 {
+        for block in 0..4 {
+            let mut left = words[axis][block] | ends[axis][block];
+            while left != 0 {
+                let bit = left & left.wrapping_neg();
+                left ^= bit;
+                let square = 64 * block + bit.trailing_zeros() as usize;
+                let mut fresh = Cell { anchor: true, ..cells[axis][square] };
+                if words[axis][block] & bit != 0 {
+                    let mut runs = [[0u8; 14]; 2];
+                    let mut counts = [0; 2];
+                    fresh.cross = true;
+                    fresh.cross_score = 0;
+                    for (side, run) in runs.iter_mut().enumerate() {
+                        let mut at = square;
+                        while let Some(next) = crate::movegen::step(at, axis == 0, side == 1).filter(|&q| board[q] != 0) {
+                            run[counts[side]] = board[next] & 127;
+                            counts[side] += 1;
+                            fresh.cross_score += crate::movegen::value(board[next]) as u8;
+                            at = next;
+                        }
+                    }
+                    fresh.mask = check(&runs[0][..counts[0]], &runs[1][..counts[1]]);
                 }
+                set(cells, axis, square, fresh);
             }
         }
     }
     // The first placement also clears the empty-board center anchor.
     if board[112] == 0 && cells[0][112].anchor {
-        mark(112);
-    }
-    let mut dirty = LaneSet::default();
-    for (block, mut mask) in touched.into_iter().enumerate() {
-        while mask != 0 {
-            let square = 64 * block + mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            for axis in 0..2 {
-                let fresh = Cell::compute(kwg, board, axis, square);
-                if fresh != cells[axis][square] {
-                    record(axis, square, cells[axis][square]);
-                    cells[axis][square] = fresh;
-                    dirty.insert(lane_of(axis, square));
-                }
-            }
+        for axis in 0..2 {
+            set(cells, axis, 112, Cell::compute(kwg, board, axis, 112));
         }
     }
     dirty

@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.2.0
+
+Crab plays better. With the GPU engine and 60 seconds a side, 0.2.0 scored 55.7% (standard error
+2.5) against 0.1.0 over 290 games. We ended that match early, while 0.2.0 was ahead, so the true
+lead may be a little smaller.
+
+### Playing and analysing
+
+- **The GPU engine decides on two judges together**, its network and the CPU engine's rollouts,
+  at every bag of 8 tiles or more. It now also searches with the network at 15 to 30 tiles.
+- **The guess about the opponent's tiles is better.** How much a move says about the tiles kept
+  is now fitted to recorded games, for each size of the bag.
+- **The CPU engine judges the end of the bag better.** When a rollout runs the bag out, Crab now
+  looks at the tiles both sides are left with. That matters most from 8 to 14 tiles in the bag.
+- **Longer turns end with better rollouts.** With eight or more tiles in the bag, once only a few
+  moves are still close, the CPU engine no longer plays more of the same rollouts for them. It
+  plays longer ones and searches replies in them.
+- In an analysis each player draws from their own end of the bag, so the difference between two
+  moves settles sooner.
+- **An analysis goes on getting better until you stop it**, on the CPU and on the GPU. It used to
+  run out of things to do, on the GPU after some seconds. Now it always does what is most likely to
+  improve the choice: play out more games, look further ahead, compare more replies, solve more
+  endings, or try a move it has not looked at yet. The progress line shows how far it has come. An
+  hour takes no more memory than a minute. It ends by itself only with four tiles or fewer in the
+  bag, once the result is proved.
+- **An endgame analysis that runs out of time answers with the best it has worked out.** With less
+  than a second it could answer with a move it had not searched, and `crab review` could skip an
+  endgame turn.
+
+### Using it
+
+- **`crab setup macondo` makes Macondo 1.0 use Crab**, in its desktop app and its shell. Add
+  `--gpu` for the GPU engine, and `--undo` to go back to Macondo's own. In the console it is
+  `setup macondo`.
+- Long analyses on the GPU use a second network beside CrabNet. Crab fetches it by itself during
+  the first one (18 MB), without making you wait, and `crab setup gpu` brings it along.
+- An analysis on the GPU with a set number of iterations (`go sim iterations 5000`) no longer hangs
+  when three moves are about equally good. In 0.1.1 it can. Use `movetime` instead of `iterations`
+  there.
+- By default Crab uses one search thread for each core of the processor. On processors that run
+  one thread a core it used only half of them.
+- `crab bench` prints another signature than 0.1.1, because the engine plays other moves.
+
+### Known limits
+
+- With a limit of less than a second on a busy computer, an endgame analysis can still show a move
+  that it has not searched.
+- The build that played the match against 0.1.0 is a little older than this release. It did not have
+  the analysis that goes on until you stop it, and the last stage of its turns worked differently.
+  See [the benchmarks](docs/benchmarks.md#version-020-against-010).
+
 ## 0.1.1
 
 Crab now needs no other program. Unzip it, start it and play.
@@ -46,6 +97,8 @@ Crab now needs no other program. Unzip it, start it and play.
   include what has not been searched yet.
 - Analysis with the GPU engine is one search that goes on, drops no moves, and also gives the
   expected score. It takes a list of moves, a width and known tiles.
+- From 20 seconds on, analysis with the GPU engine also uses the CPU engine's analysis, and the
+  network looks at each position in more ways.
 - Every analysis is answered at its time limit or its `stop`, whatever it is doing.
 
 ### For programs that use Crab

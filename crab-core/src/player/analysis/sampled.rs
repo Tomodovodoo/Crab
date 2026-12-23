@@ -1,129 +1,116 @@
 //! The analysis with tiles in the bag: levels of worlds, each kept and
 //! added to, and one estimate of every move from all of them.
+//!
+//! What is played next is [`next`]'s choice among every level and every move,
+//! taken in pieces. No thread waits for another: more pieces are chosen as
+//! soon as the queue runs low, though one world of the most careful levels
+//! may take a thread minutes. Where the work is fixed ([`Run::fixed`]) two
+//! pieces are under way at a time and each is chosen from the results of the
+//! last but one, never from what happens to be done, so that it is the same
+//! work on any number of threads.
 use super::{
-    Limits, Line, Phase, Report, Rule, Settings, Wake, Watch,
-    evidence::{Estimate, RUNGS, Seen, combine, moments, read_error, urgency},
-    leave_of, mix,
-    playout::{self, Afterboard, Outcome, Until},
+    Care, FEW, SEVEN, cap, deeper::Judged, Limits, Line, MIDGAME_PLIES, Phase, Reach, Report, Rule, Settings, Wake, Watch, doubt,
+    evidence::{Apart, Estimate, RUNGS, combine},
+    first_care, leave_of, mix,
+    playout::{self, Afterboard, Guess, Outcome, Until},
     schedule,
+    sums::{self, MP, Moments, SPREAD, Sums},
 };
 use crate::{
     Rack,
-    belief::snis::TracedLeave,
+    belief::snis::{TracedLeave, Weigher, WorldBook},
     klv::Klv,
     movegen::{Kwg, Prepared, words::CommonReplies},
     player::{
-        Candidate, Rng, View, count, draw_bag,
+        Candidate, DrawBag, Rng, View, count, draw_bag,
+        next::{self, Aim, Offer, Part, Seen, Shares, Way, sizes, worth},
         plystats::{ArmStats, Summary},
         shortlist,
     },
 };
 use std::{
-    sync::atomic::{AtomicUsize, Ordering},
+    collections::VecDeque,
+    sync::{Arc, OnceLock, atomic::{AtomicBool, AtomicU64, Ordering}, mpsc},
     time::{Duration, Instant},
 };
 
-/// Every move gets this many first-level worlds before any is judged.
+/// Every move of the first field gets this many first-level worlds before any
+/// is judged, and every move that joins later so many.
 pub const SCOUT: u64 = 16;
-/// The field a long run grows to, in steps.
-const WIDER: [usize; 2] = [256, 1024];
-/// Worlds a level keeps for one move. A level's sampling error is far below
-/// its own bias by then, and what a run holds stays bounded: at the last
-/// level this is days of work.
-const MOST: u64 = 1 << 17;
-/// First-level worlds are cheap and sooner enough.
-const MOST_SHALLOW: u64 = 1 << 16;
-/// Worlds a move keeps when there is one level only.
-const MOST_ALONE: u64 = 1 << 18;
-/// First-level worlds a weighted rack read rests on before a deeper level
-/// may start and freeze it.
-const READ: u64 = 1 << 11;
-/// Where a level started after the freeze numbers its worlds: past any
-/// freeze boundary.
+const LOOK: u64 = 4;
+/// A long run lets in four times as many moves at a time, in order of static
+/// equity, as soon as a look at them is cheap beside the work done. Within a
+/// minute or so that is every legal move, exchanges included: no rack has as
+/// many as this.
+const MOVES: usize = 1 << 16;
+/// Moves that keep the board after them, and those that keep what each ply of
+/// their rollouts did: enough for any table, and no more memory than that.
+const BOARDS: usize = 1 << 12;
+const FIGURES: usize = 1 << 8;
+/// The work of one piece, in static moves (25 microseconds each or so): at
+/// first a twentieth of a second on 24 threads, then a small share of all
+/// that was done, up to half a second or so for each thread.
+const PIECE: f64 = 48_000.;
+const SHARE: f64 = 1. / 256.;
+const THREAD: f64 = 24_000.;
+/// A world that takes more work than this, half a second, is a long one. Half
+/// of the threads at most are at those, so that the others go on bringing
+/// news.
+const LONG: f64 = 20_000.;
+/// Pieces under way at a time where the work is fixed.
+const UNDER_WAY: usize = 2;
+/// Rivals whose gaps are priced at every level.
+const RIVALS: usize = 48;
+/// First-level worlds of the leader from which deeper levels may start, if
+/// the read of the opponent's rack is not complete before.
+const READY: u64 = 2048;
+/// Effective leaves from which that read goes by its exact weights.
+const EXACT: f64 = 512.;
+/// Deeper worlds dealt from the leaves scored by then, which costs nothing.
+/// Later ones draw and score new leaves, for so few leaves have an error of
+/// their own that no more worlds would take away.
+const PARTICLES: u64 = 4096;
+/// Where a sampler deals those particles.
 const FROZEN_WORLDS: u64 = 1 << 62;
-/// Work in one wave for one move, in static moves: about a second on one
-/// thread, shared by all of them.
-const WAVE_COST: f64 = 24_000.;
+/// What scoring a leave costs, in static moves.
+const LEAVE: f64 = 4.;
 
-/// World weights by world index under the tempering in force, and each
-/// world's leave, once a weighted rack read is in use.
-#[derive(Default)]
-struct Book {
-    worlds: crate::belief::snis::WorldBook,
-    /// Weights in force by world, empty while every weight is one.
-    weights: Vec<f64>,
-    /// Added to a world's number when the sampler draws it. A level that
-    /// starts after the freeze numbers its worlds past the freeze boundary,
-    /// so every one of them draws from the frozen particles and no new
-    /// leave is scored; a world redone after an interruption still draws
-    /// exactly as it first did.
-    offset: u64,
-    /// Which leave each world holds, as an index in order of first sight.
-    leaf: Vec<u32>,
-    leaves: std::collections::HashMap<Rack, u32>,
-    /// Worlds drawn before the freeze, and different leaves among them.
-    scored: Option<(usize, usize)>,
+/// The first level's weights: how far the last move speaks for each world's
+/// rack.
+enum Weights {
+    /// All alike.
+    One,
+    /// Still being read: the weights of all worlds so far may change with
+    /// every piece.
+    Reading(WorldBook),
+    /// The read is made, and a world's weight depends on its rack alone.
+    Made,
 }
 
-impl Book {
-    /// A level's book. A level after the freeze continues the frozen
-    /// posterior: the same particles and gamma, every world drawn from them.
-    fn new(weigher: Option<&crate::belief::snis::Weigher<'_>>) -> Self {
-        let frozen = weigher.is_some_and(|w| w.frozen.get().is_some());
-        Self {
-            worlds: weigher.map_or_else(Default::default, |w| w.book()),
-            offset: if frozen { FROZEN_WORLDS } else { 0 },
-            ..Self::default()
-        }
-    }
-
-    fn add(&mut self, worlds: &[TracedLeave], log_w: &[f64]) {
-        self.worlds.record(worlds, log_w);
-        self.worlds.settle();
-        for w in worlds {
-            let next = self.leaves.len() as u32;
-            self.leaf.push(*self.leaves.entry(w.leave).or_insert(next));
-        }
-        // A frozen book keeps its weights even when every one is one: the
-        // error of the read needs to know its worlds reuse the particles.
-        self.weights = if self.worlds.unit() && !self.worlds.frozen() {
-            Vec::new()
-        } else {
-            (0..self.worlds.len() as u32).map(|i| self.worlds.weight(i)).collect()
-        };
-    }
-
-    /// Freeze the read once it has scored all the leaves it is allowed to,
-    /// or `now`, if there is a posterior to freeze.
-    fn freeze(&mut self, weigher: &crate::belief::snis::Weigher<'_>, now: bool) {
-        weigher.cap(&mut self.worlds);
-        if now && !self.worlds.frozen() && !self.worlds.unit() && !weigher.likelihood.impossible() {
-            let mut particles = self.worlds.freeze();
-            particles.scored = weigher.likelihood.cached();
-            assert!(weigher.frozen.set(particles).is_ok(), "the root's posterior froze twice");
-        }
-        if self.worlds.frozen() && self.scored.is_none() {
-            self.scored = Some((self.worlds.len(), self.leaves.len()));
-        }
-    }
-
-    fn weights(&self) -> Option<&[f64]> {
-        (!self.weights.is_empty()).then_some(self.weights.as_slice())
-    }
-}
-
-/// One move's results at one level: (match points, spread) per world in
-/// world order, and endgame counts.
+/// One move's results at one level.
 #[derive(Default, Clone)]
 struct Arm {
-    values: Vec<(f32, f32)>,
+    sums: Sums,
+    /// The first level's values, world by world, while their weights may
+    /// still change.
+    raw: Vec<[f32; 2]>,
+    /// Worlds it holds or has under way.
+    asked: u64,
     endgames: u64,
     proved: u64,
 }
 
 impl Arm {
     fn n(&self) -> u64 {
-        self.values.len() as u64
+        self.sums.n()
+    }
+
+    /// Sums its raw values up again under the book's weights.
+    fn weigh(&mut self, book: &WorldBook) {
+        self.sums = Sums::default();
+        for (w, x) in self.raw.iter().enumerate() {
+            self.sums.add(book.weight(w as u32), x.map(f64::from));
+        }
     }
 }
 
@@ -133,7 +120,6 @@ impl Arm {
 struct Level {
     rule: Rule,
     arms: Vec<Arm>,
-    book: Book,
     /// Work done and playouts it bought.
     cost: f64,
     playouts: u64,
@@ -149,35 +135,50 @@ impl Level {
     /// Match-point variance of a paired gap in an even game, and how many
     /// worlds that guess counts for against what was seen.
     fn usual(&self) -> (f64, f64) {
-        (if matches!(self.rule, Rule::Plies(_)) { 0.05 } else { 0.2 }, 8.)
+        (match self.rule {
+            Rule::Plies(usize::MAX) => 0.2,
+            Rule::Plies(_) => 0.06,
+            Rule::On { .. } => 0.15,
+            Rule::Reply { .. } => 0.008,
+            Rule::Replies(_) => 0.02,
+            Rule::Late { .. } => 0.2,
+            Rule::Ending(_) => 0.1,
+        }, 8.)
     }
 
     /// The sampling noise of a mean seen as `m`, with too few worlds to
     /// trust their own variance steadied by the usual one.
-    fn seen(&self, m: super::evidence::Moments, scale: f64) -> Option<Seen> {
+    fn seen(&self, m: Moments, scale: f64) -> Option<Seen> {
         let (var, weight) = self.usual();
         (m.k > 0.).then(|| Seen { mean: m.mean, noise: (weight * var * scale * scale + m.k * m.var) / (weight + m.k) / m.k })
     }
+
+    /// A gap or a value that showed `seen` on `worlds` worlds, as a part whose
+    /// size is `apart`.
+    fn part(&self, seen: Option<Seen>, worlds: u64, asked: u64, apart: f64, scale: f64) -> Part {
+        let each = seen.map_or_else(|| self.usual().0 * scale * scale, |s| s.noise * worlds as f64);
+        Part { open: apart * apart, each, worlds: asked as f64 }
+    }
 }
 
-/// How far each level's values may be from the next one's, in match points
-/// in an even game: what more worlds of that level cannot fix. No panel has
-/// measured these. The first is bounded by what is known of six-ply
-/// rollouts: the two engines' disagreements settled 0.025, 0.068 and 0.043
-/// apart by band with every interval reaching zero, and a perfect pick among
-/// the top four would have gained 0.3 points in 100, so it is set
-/// low. Each level then plays its replies more than four times as carefully
-/// and is taken to halve what is left.
-fn drift(bag: usize) -> [f64; RUNGS] {
-    let first = match bag {
-        31.. => 0.015,
-        15..=30 => 0.02,
-        8..=14 => 0.025,
-        // Endgames played out with static moves, against proved ones.
-        _ => return [0.08, 0.03, 0.015, 0.01],
-    };
-    [first, first / 2., first / 4., first / 4.]
+/// How far a level's part usually lies apart between two moves, in match
+/// points in an even game: the first level's from static equity. A run learns
+/// its own from the moves it tries ([`next::learn`]).
+pub(super) fn apart(rule: Rule, bag: usize) -> f64 {
+    let at = |row| sizes::at(row, bag);
+    match rule {
+        Rule::Plies(_) => playout::static_spread(bag),
+        Rule::On { from: MIDGAME_PLIES, .. } => at(sizes::FURTHER),
+        Rule::On { .. } => at(sizes::TO_THE_END),
+        Rule::Reply { .. } => at(sizes::REPLY),
+        Rule::Late { .. } => at(sizes::LATE),
+        Rule::Replies(n) => sizes::doubled(at(sizes::REPLIES), n),
+        Rule::Ending(n) => sizes::doubled(at(sizes::ENDING), n),
+    }
 }
+
+/// And what no level measures.
+pub(super) const REST: f64 = 0.001;
 
 /// What the worlds so far say of every move.
 struct Verdict {
@@ -193,107 +194,380 @@ struct Verdict {
     seen: Vec<[Option<Seen>; RUNGS]>,
     /// Each move's own value, for its error.
     own: Vec<Estimate>,
-    /// The part of each gap's error, and of each value's, that comes from
-    /// the finite rack read.
-    read: Vec<(f64, f64)>,
     scale: f64,
 }
 
-struct Run<'a, 'k> {
-    kwg: &'k Kwg,
-    klv: &'k Klv,
-    view: &'a View,
-    settings: &'a Settings<'a>,
-    bag: usize,
-    candidates: Vec<Candidate>,
-    /// The candidates are every legal move.
-    whole: bool,
-    wider: usize,
-    prepared: Prepared<'k>,
-    after: Vec<Afterboard<'k>>,
-    stats: Vec<ArmStats>,
-    levels: Vec<Level>,
-    drift: Vec<f64>,
-    statics: Vec<f64>,
-    pool: Vec<u8>,
-    /// The opponent's racks by weight, where every one is known.
-    racks: Option<crate::belief::late::Sampler>,
-    lead: usize,
-    work: u64,
-    start: Instant,
+/// A move, as the workers need it.
+struct Side<'k> {
+    row: Candidate,
+    /// The board after it, once a world asks.
+    after: OnceLock<Afterboard<'k>>,
+    keeps: bool,
+    /// What the opponent makes of it, once a searched world asks.
+    guess: OnceLock<Guess>,
 }
 
-/// A wave of one level: how many worlds each move should hold after it.
-struct Plan {
+/// One world for some of the moves.
+struct Task<'k> {
+    piece: u64,
+    at: usize,
     level: usize,
-    targets: Vec<u64>,
+    rule: Rule,
+    world: u64,
+    sides: Vec<(usize, Arc<Side<'k>>)>,
 }
 
 /// One world as some of the moves played it.
 struct Played {
     world: u64,
     theirs: Rack,
-    /// How the rack was drawn, from the world's first task, which scored it.
+    /// How the first level drew the rack.
     traced: Option<TracedLeave>,
+    /// The first level's log W, a deeper one's weight.
+    weight: f64,
     out: Vec<(usize, Outcome)>,
+    /// The work all of it took.
+    cost: f64,
+}
+
+struct Answer {
+    piece: u64,
+    at: usize,
+    /// None: cut short. An error is a worker's panic.
+    played: std::thread::Result<Option<Played>>,
+}
+
+/// A piece of work under way.
+struct Piece {
+    number: u64,
+    level: usize,
+    answers: Vec<Option<Played>>,
+    left: usize,
+    cost: f64,
+    /// Of long worlds.
+    long: bool,
+}
+
+/// How many worlds of one level some of the moves go on to.
+#[derive(Debug)]
+struct Plan {
+    level: usize,
+    targets: Vec<(usize, u64)>,
+}
+
+/// All that the workers share. Nothing in it changes a result but the read,
+/// which is made once, before the first task that needs it is given.
+struct Work<'a, 'k> {
+    kwg: &'k Kwg,
+    klv: &'k Klv,
+    view: &'a View,
+    prepared: Prepared<'k>,
+    sampler: Option<&'a super::RackSampler<'a>>,
+    weigher: Option<&'a Weigher<'a>>,
+    gate: Option<&'a (dyn Fn() + Sync)>,
+    pool: Vec<u8>,
+    /// The opponent's racks by weight, where every one is known.
+    racks: Option<crate::belief::late::Sampler>,
+    /// How any leave weighs once the read is made, and what a particle does.
+    read: OnceLock<(WorldBook, f64)>,
+    seed: u64,
+    bag: usize,
+    plies: usize,
+    /// Rollouts played, those of a world under way and of a reply's search
+    /// included.
+    rolls: AtomicU64,
+}
+
+impl<'k> Work<'_, 'k> {
+    fn after(&self, side: &Side<'k>) -> Afterboard<'k> {
+        let make = || playout::afterboard(self.kwg, &self.view.board, &self.prepared, side.row.action);
+        if side.keeps { side.after.get_or_init(make).clone() } else { make() }
+    }
+
+    /// The other rack and the bag of a world, with its weight and the work of
+    /// finding them. The first level draws from what the rack model gives
+    /// each leave and says how the last move weighs it. A deeper one draws
+    /// racks that weigh alike, from the read the first level made.
+    fn deal(&self, first: bool, world: u64, rng: &mut Rng) -> (Rack, DrawBag, Option<TracedLeave>, f64, f64) {
+        let dealt = |rack: Rack, rng: &mut Rng| (rack, draw_bag(&self.view.unseen, &rack, rng));
+        if let Some(racks) = &self.racks {
+            let (theirs, bag) = dealt(racks.draw(rng), rng);
+            return (theirs, bag, None, if first { 0. } else { 1. }, 0.);
+        }
+        let Some(sampler) = self.sampler else {
+            let (theirs, bag) = playout::deal_uniform(&self.pool, self.view.opponent_rack_size, rng);
+            return (theirs, bag, None, if first { 0. } else { 1. }, 0.);
+        };
+        let weigher = self.weigher.filter(|w| !w.likelihood.unit());
+        // World 0 of a sampler is always a new draw.
+        let new = |rng: &mut Rng| sampler(0, rng).expect("a sampler deals every world");
+        let log_w = |t: &TracedLeave| if t.scored && let Some(w) = weigher {
+            (t.log_ratio + w.likelihood.log_psi(&t.leave), LEAVE)
+        } else {
+            (t.log_ratio, 0.)
+        };
+        if first {
+            let t = new(rng);
+            let (weight, cost) = log_w(&t);
+            let (theirs, bag) = dealt(t.rack, rng);
+            return (theirs, bag, Some(t), weight, cost);
+        }
+        let read = self.read.get().filter(|_| weigher.is_some_and(|w| w.frozen.get().is_some()));
+        let Some((read, usual)) = read else {
+            let (theirs, bag) = dealt(new(rng).rack, rng);
+            return (theirs, bag, None, 1., 0.);
+        };
+        if world < PARTICLES {
+            let t = sampler(FROZEN_WORLDS + world, rng).expect("a sampler deals every world");
+            let (theirs, bag) = dealt(t.rack, rng);
+            return (theirs, bag, None, *usual, 0.);
+        }
+        // Draws are kept as often as they weigh, up to a most, and one that
+        // weighs more counts for more.
+        const TRIES: usize = 64;
+        let most = 4. * usual;
+        let mut cost = 0.;
+        for n in 1.. {
+            let t = new(rng);
+            let (log_w, one) = log_w(&t);
+            let w = read.weigh(log_w);
+            cost += one;
+            if (rng.next() >> 11) as f64 / (1u64 << 53) as f64 * most < w || n == TRIES {
+                let (theirs, bag) = dealt(t.rack, rng);
+                return (theirs, bag, None, usual * (w / most).max(1.), cost);
+            }
+        }
+        unreachable!("the last try is kept")
+    }
+
+    fn play(&self, task: &Task<'k>, until: Until<'_>) -> Option<Played> {
+        let salt = mix(self.seed ^ (task.level as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15));
+        let mut rng = Rng::new(mix(salt ^ task.world.wrapping_mul(0xd1342543de82ef95)));
+        let (theirs, bag, traced, weight, cost) = self.deal(task.level == 0, task.world, &mut rng);
+        let stream = rng.next();
+        let mut replies: Option<CommonReplies> = None;
+        let mut out = Vec::with_capacity(task.sides.len());
+        let mut player = playout::Player {
+            kwg: self.kwg, klv: self.klv, until, plies: self.plies, bag: self.bag, guess: None, rolls: &self.rolls, cost,
+        };
+        for (i, side) in &task.sides {
+            let (board, prepared, dirty) = self.after(side);
+            let c = &side.row;
+            let mut state = playout::root(self.kwg, self.view, board, prepared, theirs, bag.own_ends());
+            let mut rng = Rng(stream);
+            let mut leaves = [[0; 27]; 2];
+            leaves[0] = state.advance(c.action, c.score, c.action.consumed(), &mut rng);
+            let plain = matches!(task.rule, Rule::Plies(2..));
+            // Static replies share the opponent's move list across the moves
+            // of a world.
+            let first = (plain && !state.terminal && !state.bag.is_empty()).then(|| {
+                let r = replies.get_or_insert_with(|| CommonReplies::new(&state.racks[1], self.klv));
+                let top = r.best(&state.prepared, state.bag.len(), dirty.0);
+                (top.action, top.score)
+            });
+            if matches!(task.rule, Rule::Reply { ply: 1, .. } | Rule::Replies(_)) {
+                player.guess = Some(side.guess.get_or_init(|| Guess::of(self.kwg, self.klv, self.view, c.action)));
+            }
+            // A world the stop or the time limit reached is dropped, so a
+            // level's values never depend on when it was interrupted.
+            out.push((*i, player.world(state, leaves, rng, first, task.rule, stream)?));
+            if until.over() {
+                return None;
+            }
+        }
+        Some(Played { world: task.world, theirs, traced, weight, out, cost: player.cost })
+    }
+}
+
+/// The threads at work, and the way to them and back.
+struct Crew<'c, 'k> {
+    tasks: crossbeam_channel::Sender<Task<'k>>,
+    answers: mpsc::Receiver<Answer>,
+    /// Set, it cuts short all that is under way.
+    home: &'c AtomicBool,
+}
+
+/// Runs `body` with a crew on every thread of `workers`, which goes home when
+/// it returns.
+fn with_crew<'k, R>(work: &Arc<Work<'_, 'k>>, workers: &rayon::ThreadPool, limits: &Limits, body: impl FnOnce(&Crew<'_, 'k>) -> R) -> R {
+    let home = &AtomicBool::new(false);
+    let until = Until { stop: limits.stop, home, deadline: limits.until.unwrap_or_else(|| Instant::now() + Duration::from_secs(365 * 86_400)) };
+    let (tasks, take) = crossbeam_channel::unbounded::<Task<'k>>();
+    let (send, answers) = mpsc::channel();
+    workers.in_place_scope(|scope| {
+        for _ in 0..workers.current_num_threads() {
+            let (work, take, send) = (work.clone(), take.clone(), send.clone());
+            scope.spawn(move |_| {
+                for task in &take {
+                    if let Some(gate) = work.gate {
+                        gate();
+                    }
+                    let played = if until.over() {
+                        Ok(None)
+                    } else {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.play(&task, until)))
+                    };
+                    if send.send(Answer { piece: task.piece, at: task.at, played }).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop((take, send));
+        /// Sends the crew home however `body` ends.
+        struct Home<'h>(&'h AtomicBool);
+        impl Drop for Home<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let _home = Home(home);
+        body(&Crew { tasks, answers, home })
+    })
+}
+
+pub(super) struct Run<'a, 'k> {
+    work: Arc<Work<'a, 'k>>,
+    settings: Settings<'a>,
+    sides: Vec<Arc<Side<'k>>>,
+    /// Moves of the first field.
+    field: usize,
+    /// The candidates are every legal move.
+    whole: bool,
+    stats: Vec<ArmStats>,
+    levels: Vec<Level>,
+    weights: Weights,
+    /// What another search's worlds say of each move, in place of the first
+    /// level: its value, and its own half of the noise of a gap.
+    given: Option<Vec<Seen>>,
+    /// The usual figures, and those of this position.
+    usual: Apart,
+    apart: Apart,
+    /// The least and the most work of a piece.
+    piece: [f64; 2],
+    /// The caller asks for so much work and not for so much time: then the
+    /// same work must give the same answer.
+    fixed: bool,
+    shares: Shares,
+    statics: Vec<f64>,
+    lead: usize,
+    /// Pieces given so far, and those not summed up yet.
+    pieces: u64,
+    under_way: VecDeque<Piece>,
+    /// Long worlds that wait for their turn, and how many are under way.
+    later: VecDeque<Task<'k>>,
+    long: usize,
+    /// Values summed up.
+    values: u64,
+    start: Instant,
 }
 
 impl<'a, 'k> Run<'a, 'k> {
-    fn new(kwg: &'k Kwg, klv: &'k Klv, view: &'a View, settings: &'a Settings<'a>, candidates: Vec<Candidate>, whole: bool, start: Instant) -> Self {
+    pub(super) fn new(kwg: &'k Kwg, klv: &'k Klv, view: &'a View, settings: Settings<'a>, candidates: Vec<Candidate>, whole: bool, start: Instant) -> Self {
         let bag = count(&view.unseen) - view.opponent_rack_size;
-        let all = drift(bag);
-        let (rules, drift) = match settings.plies {
+        let rules = match settings.plies {
             // SIU's depth counts replies; a rule counts the root move too.
-            // Its one level is as far from the truth as every rung together.
-            Some(p) => (vec![Rule::Plies(p.max(1) + 1)], vec![all.iter().map(|d| d * d).sum::<f64>().sqrt()]),
-            None => (schedule(bag), all.to_vec()),
+            Some(p) => vec![Rule::Plies(p.max(1) + 1)],
+            None => schedule(bag),
         };
-        let mut run = Self {
-            kwg, klv, view, settings, bag,
-            candidates: Vec::new(),
-            whole,
-            wider: 0,
+        // One level alone leaves all the others would have found.
+        let mut usual = Apart { parts: [0.; RUNGS], rest: if settings.plies.is_some() { doubt(bag, 0.5) } else { REST } };
+        for (part, &rule) in usual.parts.iter_mut().zip(&rules) {
+            *part = apart(rule, bag);
+        }
+        let weights = match settings.weigher.filter(|w| settings.racks.is_none() && !w.likelihood.unit()) {
+            None => Weights::One,
+            Some(w) if w.frozen.get().is_some() => Weights::Made,
+            Some(w) => Weights::Reading(w.book()),
+        };
+        let work = Work {
+            kwg, klv, view,
             prepared: Prepared::new(kwg, &view.board),
-            after: Vec::new(),
-            stats: Vec::new(),
-            levels: rules.iter().map(|&rule| Level {
-                rule, arms: Vec::new(), book: Book::new(settings.weigher), cost: 0., playouts: 0, guess: guess(rule, bag),
-            }).collect(),
-            drift,
-            statics: Vec::new(),
+            sampler: settings.sampler,
+            weigher: settings.weigher,
+            gate: settings.gate,
             pool: playout::tiles(&view.unseen),
             racks: settings.racks.map(|r| r.sampler()),
+            read: OnceLock::new(),
+            seed: settings.seed,
+            bag,
+            plies: if let Rule::Plies(p) = rules[0] { p } else { MIDGAME_PLIES },
+            rolls: AtomicU64::new(0),
+        };
+        let mut run = Self {
+            work: Arc::new(work),
+            sides: Vec::new(),
+            field: candidates.len(),
+            whole,
+            stats: Vec::new(),
+            levels: rules.iter().map(|&rule| Level { rule, arms: Vec::new(), cost: 0., playouts: 0, guess: guess(rule, bag) }).collect(),
+            weights,
+            given: None,
+            usual,
+            apart: usual,
+            piece: [PIECE, PIECE.max(THREAD * settings.threads as f64)],
+            fixed: false,
+            shares: Shares::default(),
+            statics: Vec::new(),
+            settings,
             lead: 0,
-            work: 0,
+            pieces: 0,
+            under_way: VecDeque::new(),
+            later: VecDeque::new(),
+            long: 0,
+            values: 0,
             start,
         };
+        run.tell_read();
         run.admit(candidates);
         // A user's list comes in any order: start from its best static move.
         run.lead = (0..run.statics.len()).rev().max_by(|&a, &b| run.statics[a].total_cmp(&run.statics[b])).expect("a move");
         run
     }
 
+    /// The workers may go by the read, once it is made.
+    fn tell_read(&self) {
+        if matches!(self.weights, Weights::Made) && let Some(p) = self.work.weigher.and_then(|w| w.frozen.get()) {
+            self.work.read.get_or_init(|| {
+                let book = WorldBook::after(p);
+                let usual = book.weigh(p.log_w);
+                (book, usual)
+            });
+        }
+    }
+
     fn admit(&mut self, more: Vec<Candidate>) {
-        self.after.extend(more.iter().map(|c| playout::afterboard(self.kwg, &self.view.board, &self.prepared, c.action)));
-        self.candidates.extend(more);
-        let n = self.candidates.len();
-        self.stats.resize_with(n, ArmStats::default);
+        for row in more {
+            self.sides.push(Arc::new(Side { row, after: OnceLock::new(), keeps: self.sides.len() < BOARDS, guess: OnceLock::new() }));
+        }
+        let n = self.sides.len();
+        self.stats.resize_with(n.min(FIGURES), ArmStats::default);
         for l in &mut self.levels {
             l.arms.resize_with(n, Arm::default);
         }
-        let margin = self.view.scores[0] - self.view.scores[1];
-        self.statics = playout::static_values(margin, self.bag, self.candidates.iter().map(|c| c.prior));
+        let view = self.work.view;
+        self.statics = playout::static_values(view.scores[0] - view.scores[1], self.work.bag, self.sides.iter().map(|s| s.row.prior));
     }
 
-    /// Grow the field to its next size. False when it is as wide as it gets.
+    /// The work done so far.
+    fn done(&self) -> f64 {
+        self.levels.iter().map(|l| l.cost).sum()
+    }
+
+    /// The work of the next piece.
+    fn size(&self) -> f64 {
+        (self.done() * SHARE).clamp(self.piece[0], self.piece[1])
+    }
+
+    /// Let more moves in once so much is done that a look at them is cheap.
     fn widen(&mut self) -> bool {
-        let have = self.candidates.len();
-        if self.whole || !self.settings.widen || !self.settings.moves.is_empty() {
+        let have = self.sides.len();
+        let width = (4 * have).min(MOVES);
+        let look = (width.saturating_sub(have) as u64 * LOOK) as f64 * self.levels[0].cost();
+        if self.whole || width <= have || !self.settings.widen || !self.settings.moves.is_empty() || !next::cheap(look, self.done()) {
             return false;
         }
-        let Some(&width) = WIDER[self.wider..].iter().find(|&&w| w > have) else { return false };
-        self.wider = WIDER.iter().position(|&w| w == width).expect("a step") + 1;
-        let mut all = shortlist(self.kwg, self.klv, self.view, width + 1);
+        let mut all = shortlist(self.work.kwg, self.work.klv, self.work.view, width + 1);
         self.whole = all.len() <= width;
         all.truncate(width);
         // A longer list starts with the shorter one.
@@ -306,46 +580,62 @@ impl<'a, 'k> Run<'a, 'k> {
     /// Each level's sight of a gap (`other` given) or of a move's own value.
     fn seen(&self, lead: usize, other: Option<usize>, scale: f64) -> [Option<Seen>; RUNGS] {
         let mut out = [None; RUNGS];
-        for (l, out) in self.levels.iter().zip(&mut out) {
-            let w = l.book.weights();
-            let a = &l.arms[lead].values;
-            let m = match other {
-                Some(o) => moments(a.iter().zip(&l.arms[o].values).map(|(a, b)| f64::from(a.0) - f64::from(b.0)), w),
-                None => moments(a.iter().map(|v| f64::from(v.0)), w),
-            };
-            *out = l.seen(m, scale);
+        for (t, (l, out)) in self.levels.iter().zip(&mut out).enumerate() {
+            if let (0, Some(given)) = (t, &self.given) {
+                let a = given[lead];
+                *out = Some(other.map_or(a, |o| Seen { mean: a.mean - given[o].mean, noise: a.noise + given[o].noise }));
+            } else if l.arms[lead].n() > 0 && other.is_none_or(|o| l.arms[o].n() > 0) {
+                *out = l.seen(l.arms[lead].sums.moments(other.map(|o| &l.arms[o].sums), MP), scale);
+            }
         }
         out
     }
 
     /// Every move's gap to `lead`, with what each level showed of it.
     fn gaps(&self, lead: usize, scale: f64) -> (Vec<Estimate>, Vec<[Option<Seen>; RUNGS]>) {
-        let drift: Vec<f64> = self.drift.iter().map(|d| d * scale).collect();
-        let spread = playout::static_spread(self.bag) * scale;
-        (0..self.candidates.len()).map(|a| {
+        let apart = self.apart.times(scale);
+        (0..self.sides.len()).map(|a| {
             if a == lead {
                 return (Estimate::default(), self.seen(lead, None, scale));
             }
             let seen = self.seen(lead, Some(a), scale);
-            (combine(self.statics[lead] - self.statics[a], spread, &seen[..drift.len()], &drift), seen)
+            (combine(self.statics[lead] - self.statics[a], &seen, &apart), seen)
         }).unzip()
     }
 
-    /// A move's own value. Rollouts share more of their error between moves
-    /// than within one, so its drifts count double.
+    /// How far each level may move a move's own value. Rollouts share more of
+    /// their error between moves than within one, so what a level adds may be
+    /// twice as far from nothing.
+    fn own_apart(&self, scale: f64) -> Apart {
+        let mut apart = self.apart.times(2. * scale);
+        apart.parts[0] = 0.2;
+        apart
+    }
+
+    /// A move's own value.
     fn own(&self, arm: usize) -> Estimate {
         let scale = playout::scale(self.statics[arm]);
-        let seen = self.seen(arm, None, 2. * scale);
-        let drift: Vec<f64> = self.drift.iter().map(|d| 2. * d * scale).collect();
-        combine(self.statics[arm], 0.2, &seen[..drift.len()], &drift)
+        combine(self.statics[arm], &self.seen(arm, None, 2. * scale), &self.own_apart(scale))
+    }
+
+    /// How far each level's part lies apart here, from the moves tried on it.
+    fn learn(&mut self, lead: usize, seen: &[[Option<Seen>; RUNGS]], scale: f64) {
+        for t in 0..self.levels.len() {
+            let off = |a: usize| if t == 0 { self.statics[lead] - self.statics[a] } else { 0. };
+            self.apart.parts[t] = next::learn(self.usual.parts[t], seen.iter().enumerate().filter(|(a, _)| *a != lead).filter_map(|(a, s)| {
+                s[t].map(|s| Seen { mean: (s.mean - off(a)) / scale, noise: s.noise / (scale * scale) })
+            }));
+        }
     }
 
     fn judge(&mut self) -> Verdict {
-        let n = self.candidates.len();
-        let valued = |a: usize| self.levels[0].arms[a].n() > 0;
-        let own: Vec<Estimate> = (0..n).map(|a| self.own(a)).collect();
-        let scale = playout::scale(own[self.lead].mean);
+        let n = self.sides.len();
+        let scale = playout::scale(self.own(self.lead).mean);
         let mut lead = self.lead;
+        let (_, seen) = self.gaps(lead, scale);
+        self.learn(lead, &seen, scale);
+        let valued = |a: usize| self.given.is_some() || self.levels[0].arms[a].n() > 0;
+        let own: Vec<Estimate> = (0..n).map(|a| self.own(a)).collect();
         let (mut gaps, mut seen) = self.gaps(lead, scale);
         // Pairs share different prefixes, so a new leader is checked
         // against the field again.
@@ -357,314 +647,451 @@ impl<'a, 'k> Run<'a, 'k> {
             lead = a;
             (gaps, seen) = self.gaps(lead, scale);
         }
-        self.lead = lead;
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by(|&a, &b| {
             (b == lead).cmp(&(a == lead)).then(valued(b).cmp(&valued(a))).then_with(|| {
                 if valued(a) { gaps[a].mean.total_cmp(&gaps[b].mean) } else { std::cmp::Ordering::Equal }
             }).then(a.cmp(&b))
         });
-        let first = &self.levels[0];
-        let read = match (first.book.scored, first.book.worlds.particle_ess()) {
-            (Some((worlds, leaves)), Some(ess)) => {
-                let (w, leaf) = (&first.book.weights, &first.book.leaf);
-                let repeats = worlds as f64 / leaves as f64;
-                let all = first.book.leaves.len();
-                let ours = &first.arms[lead].values;
-                first.arms.iter().map(|a| (
-                    read_error(ours.iter().zip(&a.values).map(|(x, y)| f64::from(x.0) - f64::from(y.0)), w, leaf, all, repeats, ess),
-                    read_error(a.values.iter().map(|x| f64::from(x.0)), w, leaf, all, repeats, ess),
-                )).collect()
-            }
-            _ => vec![(0., 0.); n],
-        };
-        Verdict { lead, order, gaps, seen, own, read, scale }
+        self.lead = lead;
+        Verdict { lead, order, gaps, seen, own, scale }
     }
 
-    /// The most worlds one move keeps at a level.
-    fn most(&self, level: usize, limits: &Limits) -> u64 {
-        let most = if self.levels.len() == 1 { MOST_ALONE } else if level == 0 { MOST_SHALLOW } else { MOST };
-        limits.leader_worlds.map_or(most, |n| most.max(n))
-    }
-
-    /// The leader's worlds at every level.
+    /// A move's worlds at every level.
     fn worlds(&self, arm: usize) -> u64 {
         self.levels.iter().map(|l| l.arms[arm].n()).sum()
     }
 
-    /// The next wave: the level and the rival where a unit of work lowers
-    /// the expected loss of playing the leader the most, with every rival
-    /// for which the same work does at least a quarter as much. `None` when
-    /// every level holds all the worlds it keeps.
-    fn plan(&self, v: &Verdict, limits: &Limits) -> Option<Plan> {
-        let first = &self.levels[0];
-        let lead = v.lead;
-        // Never run past an iteration limit, even in the first wave.
-        let room = limits.leader_worlds.map_or(u64::MAX, |n| n.max(1).saturating_sub(self.worlds(lead)));
-        let scout = SCOUT.min(room.saturating_add(first.arms[lead].n()));
-        let least = first.arms.iter().map(Arm::n).min().unwrap_or(0);
-        if least < scout {
-            // In small steps, so that the shortest search on the busiest
-            // machine has an answer from worlds.
-            let next = scout.min((2 * least).max(2));
-            return Some(Plan { level: 0, targets: first.arms.iter().map(|a| a.n().max(next)).collect() });
-        }
-        let last = self.settings.max_level.unwrap_or(if limits.leader_worlds.is_some() { 0 } else { usize::MAX }).min(self.levels.len() - 1);
-        // A deeper level reads the opponent's rack as the first one left it.
-        let n = first.arms[lead].n();
-        let ready = self.settings.weigher.is_none() || first.book.worlds.frozen()
-            || n >= READ || n >= 256 && first.book.worlds.unit();
-        let last = if ready { last } else { 0 };
-        let step = |n: u64| (n / 8).max(SCOUT);
-        let rivals: Vec<usize> = if v.order.len() > 1 { v.order[1..].to_vec() } else { vec![lead] };
-        let drift: Vec<f64> = self.drift.iter().map(|d| d * v.scale).collect();
-        let spread = playout::static_spread(self.bag) * v.scale;
-        // What a wave at each level does for each rival, per unit of work.
-        let gains: Vec<Vec<f64>> = rivals.iter().map(|&a| {
-            let alone = a == lead;
-            let seen = v.seen[a];
-            let e = combine(0., spread, &seen[..drift.len()], &drift);
-            let worth = if alone { 1. } else { urgency(v.gaps[a].mean, e.var) };
-            (0..=last).map(|t| {
-                let l = &self.levels[t];
-                let n = l.arms[a].n().min(l.arms[lead].n());
-                if n >= self.most(t, limits) || worth == 0. {
-                    return 0.;
-                }
-                let more = step(n);
-                let mut then = seen;
-                let noise = seen[t].map_or_else(|| l.usual().0 * v.scale * v.scale / more as f64, |s| s.noise * n as f64 / (n + more) as f64);
-                then[t] = Some(Seen { mean: 0., noise });
-                let e2 = combine(0., spread, &then[..drift.len()], &drift);
-                worth * (e.var - e2.var).max(0.) / (more as f64 * l.cost())
-            }).collect()
-        }).collect();
-        let (mut star, mut level, mut best) = (0, 0, 0.);
-        for (r, g) in gains.iter().enumerate() {
-            for (t, &g) in g.iter().enumerate() {
-                if g > best {
-                    (star, level, best) = (r, t, g);
-                }
-            }
-        }
-        if best == 0. {
-            // Nothing left to learn about any rival: add to the leader where
-            // there is room, deepest first.
-            level = (0..=last).rev().find(|&t| self.levels[t].arms[lead].n() < self.most(t, limits))?;
-        }
-        let l = &self.levels[level];
-        let have = |a: usize| l.arms[a].n();
-        let n_lead = have(lead);
-        let wave = {
-            let cap = (WAVE_COST / l.cost()) as u64;
-            if level == 0 { (n_lead / 8).clamp(SCOUT, cap.clamp(SCOUT, 4096)) } else { (n_lead / 8).clamp(2 * SCOUT, cap.max(2 * SCOUT)) }
-        };
-        // A rival behind the leader catches up first. A new leader behind
-        // its rivals closes half the distance at a time.
-        let ahead = l.arms.iter().map(Arm::n).max().unwrap_or(0);
-        let top = if n_lead < ahead {
-            ahead.min(n_lead + n_lead.max(wave))
-        } else if best > 0. && have(rivals[star]) < n_lead {
-            n_lead
-        } else {
-            n_lead + wave
-        };
-        let top = top.min(self.most(level, limits)).min(n_lead.saturating_add(room));
-        let mut targets: Vec<u64> = l.arms.iter().map(Arm::n).collect();
-        for (r, &a) in rivals.iter().enumerate() {
-            // Every move keeps some first-level worlds coming, so one ranked
-            // low early can climb back; the lines shown get more.
-            let shown = r + 1 < self.settings.multipv.max(1);
-            let goal = if best > 0. && gains[r][level] >= best / 4. || shown && level == 0 {
-                top
-            } else if shown {
-                top / 8
-            } else if level == 0 {
-                top / 32
-            } else {
-                0
-            };
-            targets[a] = goal.min((2 * have(a)).max(have(a) + wave)).max(have(a));
-        }
-        targets[lead] = top.max(n_lead);
-        // Every target may already be met (a rounded share): then the leader
-        // and its closest rival go on.
-        if l.arms.iter().zip(&targets).all(|(a, &t)| a.n() >= t) {
-            let top = (n_lead + wave).min(self.most(level, limits)).min(n_lead.saturating_add(room));
-            targets[lead] = top.max(n_lead);
-            targets[rivals[star]] = top.max(have(rivals[star]));
-        }
-        Some(Plan { level, targets })
+    /// The fewest worlds a move goes on by at a level, and the most in a
+    /// piece shared by `moves`.
+    fn batch(&self, level: usize, moves: usize) -> [u64; 2] {
+        let cost = self.levels[level].cost();
+        let least = if level == 0 { SCOUT } else { (self.size() / 2. / cost).clamp(2., 8.) as u64 };
+        [least, ((self.size() / (moves as f64 * cost)) as u64).max(least)]
     }
 
-    /// Run a wave and keep each move's unbroken run of finished worlds.
-    /// `tick` is called on this thread while the wave runs.
-    fn wave(&mut self, plan: &Plan, limits: &Limits, workers: &rayon::ThreadPool, tick: &mut dyn FnMut(&Self, &std::sync::mpsc::Receiver<()>)) {
-        let until = Until { stop: limits.stop, deadline: limits.until.unwrap_or_else(|| Instant::now() + Duration::from_secs(365 * 86_400)) };
-        let settings = self.settings;
-        let level = &self.levels[plan.level];
-        let have: Vec<u64> = level.arms.iter().map(Arm::n).collect();
-        let low = have.iter().zip(&plan.targets).filter(|(h, t)| h < t).map(|(h, _)| *h).min().unwrap_or(0);
-        let high = plan.targets.iter().copied().max().unwrap_or(0);
-        let salt = mix(settings.seed ^ (plan.level as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15));
-        let world_rng = |w: u64| Rng::new(mix(salt ^ w.wrapping_mul(0xd1342543de82ef95)));
-        // Static replies share the opponent's move list across the moves of
-        // a world; a searched game is a task of its own. The first worlds
-        // come in small tasks, so that the shortest search on the busiest
-        // machine still values its leading moves.
-        let searched = matches!(level.rule, Rule::Game { replies: Some(_), .. });
-        let together = if searched { 1 } else if low == 0 { 8 } else { 64 };
-        let moves: Vec<usize> = (0..have.len()).filter(|&i| have[i] < plan.targets[i]).collect();
-        let tasks: Vec<(u64, &[usize])> = (low..high).flat_map(|w| moves.chunks(together).map(move |c| (w, c)))
-            .filter(|(w, c)| c.iter().any(|&i| (have[i]..plan.targets[i]).contains(w)))
-            .collect();
-        // Worlds the book has not weighed yet. Their leaves are scored by the
-        // workers that play them, so a stop never waits for a queue of them;
-        // a world in several tasks is scored by the first.
-        let known = level.book.worlds.len() as u64;
-        let (this, have, offset) = (&*self, &have, level.book.offset);
-        let play = |w: u64, moves: &[usize], first_task: bool| {
-            let mut rng = world_rng(w);
-            let traced = if this.racks.is_some() { None } else { settings.sampler.and_then(|s| s(offset + w, &mut rng)) };
-            if let (Some(weigher), Some(t)) = (settings.weigher, &traced)
-                && first_task && w >= known && t.scored && !weigher.likelihood.unit()
-            {
-                weigher.likelihood.log_psi(&t.leave);
+    /// Whether deeper levels may start: they deal from the first one's read
+    /// of the opponent's rack.
+    fn ready(&self, lead: usize) -> bool {
+        match &self.weights {
+            Weights::Reading(book) if self.given.is_none() => {
+                let n = self.levels[0].arms[lead].n();
+                n >= READY || n >= 256 && book.unit()
             }
-            let drawn = this.racks.as_ref().map(|r| r.draw(&mut rng)).or(traced.map(|t| t.rack));
-            let (theirs, bag) = match drawn {
-                Some(rack) => (rack, draw_bag(&this.view.unseen, &rack, &mut rng)),
-                None => playout::deal_uniform(&this.pool, this.view.opponent_rack_size, &mut rng),
-            };
-            let stream = rng.next();
-            let mut replies: Option<CommonReplies> = None;
-            let mut out = Vec::with_capacity(moves.len());
-            for &i in moves {
-                if !(have[i]..plan.targets[i]).contains(&w) {
-                    continue;
-                }
-                let (board, prepared, dirty) = &this.after[i];
-                let c = &this.candidates[i];
-                let mut state = playout::root(this.kwg, this.view, *board, prepared.clone(), theirs, bag);
-                let mut rng = Rng(stream);
-                let mut leaves = [[0; 27]; 2];
-                leaves[0] = state.advance(c.action, c.score, c.action.consumed(), &mut rng);
-                let first = (!searched && level.rule != Rule::Plies(1) && !state.terminal && !state.bag.is_empty()).then(|| {
-                    let r = replies.get_or_insert_with(|| CommonReplies::new(&state.racks[1], this.klv));
-                    let top = r.best(&state.prepared, state.bag.len(), dirty.0);
-                    (top.action, top.score)
-                });
-                out.push((i, playout::playout(this.kwg, this.klv, state, leaves, &mut rng, first, level.rule, stream, until)));
-                // A world the stop or the time limit reached may hold solves
-                // it cut short: it is dropped, so a level's values never
-                // depend on when it was interrupted.
-                if until.over() {
-                    return None;
-                }
+            _ => true,
+        }
+    }
+
+    /// The next piece of work. `None` where nothing may be started: with a
+    /// number of worlds to play, once they are all under way.
+    fn plan(&mut self, v: &Verdict, limits: &Limits) -> Option<Plan> {
+        let lead = v.lead;
+        let asked = |t: usize, a: usize| self.levels[t].arms[a].asked;
+        // Never run past an iteration limit, even in the first piece.
+        let under_way = (0..self.levels.len()).map(|t| asked(t, lead)).sum::<u64>();
+        let room = limits.leader_worlds.map_or(u64::MAX, |n| n.max(1).saturating_sub(under_way));
+        if self.given.is_none() {
+            let scout = SCOUT.min(room.saturating_add(asked(0, lead)));
+            let enough = |a: usize| if a < self.field { scout } else { scout.min(LOOK) };
+            let short = (0..self.sides.len()).filter(|&a| asked(0, a) < enough(a)).map(|a| asked(0, a)).min();
+            if let Some(least) = short {
+                // In small steps, so that the shortest search on the busiest
+                // machine has an answer from worlds.
+                let next = (2 * least).max(2);
+                let targets = (0..self.sides.len()).map(|a| (a, next.min(enough(a)))).filter(|&(a, n)| n > asked(0, a)).collect();
+                return Some(Plan { level: 0, targets });
             }
-            Some(Played { world: w, theirs, traced: traced.filter(|_| first_task), out })
-        };
-        // Tasks start in order, so what a stop leaves unfinished is the last
-        // few worlds and not a share of every thread's.
-        let next = AtomicUsize::new(0);
-        let run = || {
-            let mut done: Vec<(usize, Played)> = workers.broadcast(|_| {
-                let mut mine = Vec::new();
-                while !until.over() {
-                    let k = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(played) = tasks.get(k).and_then(|&(w, moves)| play(w, moves, k == 0 || tasks[k - 1].0 < w)) else { break };
-                    mine.push((k, played));
-                }
-                mine
-            }).into_iter().flatten().collect();
-            done.sort_unstable_by_key(|d| d.0);
-            done
-        };
-        // The wave runs beside this thread, which reports on the interval.
-        let results = std::thread::scope(|scope| {
-            let (done, finished) = std::sync::mpsc::channel::<()>();
-            let wave = scope.spawn(move || {
-                let r = run();
-                let _ = done.send(());
-                r
-            });
-            tick(this, &finished);
-            wave.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
+        }
+        if room == 0 {
+            return None;
+        }
+        let from = usize::from(self.given.is_some());
+        let last = self.settings.max_level.unwrap_or(if limits.leader_worlds.is_some() { 0 } else { usize::MAX }).min(self.levels.len() - 1);
+        let last = if self.ready(lead) { last } else { 0 };
+        let rivals: Vec<usize> = v.order[1..].iter().copied().take(RIVALS).collect();
+
+        // A level never tried on the leader gets a look as soon as that is
+        // cheap, whatever it seems worth.
+        let close = &rivals[..rivals.len().min(2)];
+        let new = (from.max(1)..=last).filter(|&t| asked(t, lead) == 0 && self.open(t)).find(|&t| {
+            let look = (self.batch(t, 3)[0] * (1 + close.len() as u64)) as f64 * self.levels[t].cost();
+            next::cheap(look, self.done())
         });
-        let under_way = self.levels[1..].iter().any(|l| l.playouts > 0);
+        if let Some(level) = new {
+            let n = self.batch(level, 3)[0].min(room);
+            let targets = close.iter().copied().chain([lead]).filter(|&a| asked(level, a) < n).map(|a| (a, n)).collect();
+            return Some(Plan { level, targets });
+        }
+
+        // Beside another search only the choice counts.
+        let aim = self.shares.next(|aim| aim == Aim::Choice || self.given.is_none());
+        let plan = match aim {
+            Aim::Choice => self.for_the_choice(v, &rivals, from..=last, room),
+            Aim::Values => None,
+            Aim::Field => self.for_the_field(v),
+        };
+        let plan = plan.or_else(|| self.for_the_table(v, from..=last, room))?;
+        let level = &self.levels[plan.level];
+        self.shares.give(aim, plan.targets.iter().map(|&(a, n)| (n - level.arms[a].asked) as f64).sum::<f64>() * level.cost());
+        Some(plan)
+    }
+
+    /// The work that lowers the expected loss of playing the leader the most.
+    fn for_the_choice(&self, v: &Verdict, rivals: &[usize], levels: std::ops::RangeInclusive<usize>, room: u64) -> Option<Plan> {
+        // Batches are priced up to this many times the least.
+        const BULK: f64 = 8192.;
+        let (lead, apart, first) = (v.lead, self.apart.times(v.scale), *levels.start());
+        let mut offers = Vec::with_capacity(rivals.len() * RUNGS);
+        let ways: Vec<Way> = levels.map(|t| {
+            let l = &self.levels[t];
+            let (held, cost) = (l.arms[lead].asked, l.cost());
+            offers.extend(rivals.iter().filter(|_| self.open(t)).map(|&a| {
+                let (both, mine) = (l.arms[a].n().min(l.arms[lead].n()), l.arms[a].asked);
+                Offer {
+                    way: t - first,
+                    rival: a,
+                    gap: v.gaps[a].mean,
+                    part: l.part(v.seen[a][t], both, mine.min(held), apart.parts[t], v.scale),
+                    held: mine as f64,
+                    cost,
+                }
+            }));
+            let least = self.batch(t, 2)[0].max(held / 8).min(room) as f64;
+            Way { lead: held as f64, cost, batch: [least, (least * BULK).min(room as f64)] }
+        }).collect();
+        let choice = next::choose(&ways, &offers)?;
+        let level = choice.way + first;
+        let arms = &self.levels[level].arms;
+        // The first part of it, if it is more than one piece.
+        let [_, most] = self.batch(level, choice.rivals.len() + 1);
+        let held = arms[lead].asked;
+        let to = |a: usize, n: u64| sums::whole(n.min(arms[a].asked + most)).min(held.saturating_add(room)).max(arms[a].asked);
+        let top = to(lead, (choice.worlds as u64).max(held));
+        let targets: Vec<(usize, u64)> = choice.rivals.iter().map(|&a| (a, to(a, top.min(choice.worlds as u64)))).chain([(lead, top)]).filter(|&(a, n)| n > arms[a].asked).collect();
+        (!targets.is_empty()).then_some(Plan { level, targets })
+    }
+
+    /// The work that takes the most off the error of a value shown.
+    fn for_the_table(&self, v: &Verdict, levels: std::ops::RangeInclusive<usize>, room: u64) -> Option<Plan> {
+        let held = |t: usize, a: usize| self.levels[t].arms[a].asked;
+        let shown = &v.order[..v.order.len().min(self.settings.multipv.max(1))];
+        let mut best = (f64::NEG_INFINITY, *levels.start(), v.lead);
+        for &a in shown {
+            let scale = playout::scale(self.statics[a]);
+            let (apart, seen) = (self.own_apart(scale), self.seen(a, None, 2. * scale));
+            for t in levels.clone().filter(|&t| self.open(t)) {
+                let l = &self.levels[t];
+                let part = l.part(seen[t], l.arms[a].n(), held(t, a), apart.parts[t], 2. * scale);
+                let more = self.batch(t, 2)[0].max(held(t, a) / 8) as f64;
+                let worth = worth(0., part.moved(part.worlds + more), more * l.cost());
+                if worth > best.0 {
+                    best = (worth, t, a);
+                }
+            }
+        }
+        let (_, level, a) = best;
+        let [least, most] = self.batch(level, 2);
+        let limit = held(level, v.lead).saturating_add(room);
+        let to = sums::whole(held(level, a) + (held(level, a) / 8).clamp(least, most)).min(limit);
+        // The leader too: pairs need both.
+        let mut targets = vec![(v.lead, to)];
+        if a != v.lead {
+            targets.insert(0, (a, to));
+        }
+        targets.retain(|&(a, n)| n > held(level, a));
+        (!targets.is_empty()).then_some(Plan { level, targets })
+    }
+
+    /// More first-level worlds for the moves that have the fewest.
+    fn for_the_field(&self, v: &Verdict) -> Option<Plan> {
+        let asked = |a: usize| self.levels[0].arms[a].asked;
+        let least = v.order[1..].iter().map(|&a| asked(a)).min()?;
+        let to = sums::whole((2 * least).max(LOOK)).min(asked(v.lead));
+        let mut left = self.size() / self.levels[0].cost();
+        let targets: Vec<(usize, u64)> = v.order[1..].iter().map(|&a| (a, to)).filter(|&(a, n)| n > asked(a)).take_while(|&(a, n)| {
+            let some = left > 0.;
+            left -= (n - asked(a)) as f64;
+            some
+        }).collect();
+        (!targets.is_empty()).then_some(Plan { level: 0, targets })
+    }
+
+    /// Adds the worlds that take the matched moves as far as any other move
+    /// goes at the first level, in the same piece.
+    fn keep_up(&self, plan: &mut Plan) {
+        if plan.level > 0 || self.settings.matched.is_empty() {
+            return;
+        }
+        let asked = self.levels[0].arms.iter().map(|a| a.asked);
+        let top = asked.chain(plan.targets.iter().map(|t| t.1)).max().unwrap_or(0);
+        for a in (0..self.sides.len()).filter(|&a| self.settings.matched.contains(&self.sides[a].row.action)) {
+            match plan.targets.iter_mut().find(|t| t.0 == a) {
+                Some(t) => t.1 = top,
+                None => plan.targets.push((a, top)),
+            }
+        }
+    }
+
+    /// Gives a piece to the crew.
+    fn give(&mut self, mut plan: Plan, crew: &Crew<'_, 'k>) {
+        self.keep_up(&mut plan);
+        if plan.level > 0 {
+            self.fix_read();
+        }
         let level = &mut self.levels[plan.level];
-        // The unbroken run of new worlds that were played enters the book.
-        let mut weighed = u64::MAX;
-        if let Some(weigher) = settings.weigher {
-            let mut fresh = Vec::new();
-            for (_, played) in &results {
-                if played.world == known + fresh.len() as u64 && let Some(t) = played.traced {
+        let rows: Vec<(usize, u64, u64)> = plan.targets.iter().map(|&(a, n)| (a, level.arms[a].asked, n)).filter(|r| r.1 < r.2).collect();
+        let low = rows.iter().map(|r| r.1).min().unwrap_or(0);
+        let high = rows.iter().map(|r| r.2).max().unwrap_or(0);
+        // A searched game is a task of its own. The first worlds come in small
+        // tasks, so that the shortest search on the busiest machine still
+        // values its leading moves.
+        let together = if !matches!(level.rule, Rule::Plies(_)) { 1 } else if low == 0 { 8 } else { 64 };
+        self.pieces += 1;
+        let long = !self.fixed && level.cost() > LONG;
+        let mut answers = Vec::new();
+        for world in low..high {
+            for some in rows.chunks(together) {
+                let sides: Vec<_> = some.iter().filter(|r| (r.1..r.2).contains(&world)).map(|r| (r.0, self.sides[r.0].clone())).collect();
+                if !sides.is_empty() {
+                    let task = Task { piece: self.pieces, at: answers.len(), level: plan.level, rule: level.rule, world, sides };
+                    answers.push(None);
+                    if long {
+                        self.later.push_back(task);
+                    } else {
+                        crew.tasks.send(task).expect("the crew is at work");
+                    }
+                }
+            }
+        }
+        let cost = rows.iter().map(|r| (r.2 - r.1) as f64).sum::<f64>() * level.cost();
+        for (a, _, n) in rows {
+            level.arms[a].asked = n;
+        }
+        self.under_way.push_back(Piece { number: self.pieces, level: plan.level, left: answers.len(), answers, cost, long });
+        self.go_long(crew);
+    }
+
+    /// Gives long worlds out while there is room for them.
+    fn go_long(&mut self, crew: &Crew<'_, 'k>) {
+        while self.long < self.settings.threads.div_ceil(2) && let Some(task) = self.later.pop_front() {
+            self.long += 1;
+            crew.tasks.send(task).expect("the crew is at work");
+        }
+    }
+
+    /// Whether more work may be chosen at a level: not at a long one while
+    /// enough of those wait.
+    fn open(&self, level: usize) -> bool {
+        self.later.len() < self.settings.threads || self.levels[level].cost() <= LONG
+    }
+
+    fn take(&mut self, answer: Answer) {
+        let piece = self.under_way.iter_mut().find(|p| p.number == answer.piece).expect("a piece under way");
+        piece.left -= 1;
+        self.long -= usize::from(piece.long);
+        piece.answers[answer.at] = answer.played.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+
+    /// Whether the crew can do with another piece.
+    fn wanted(&self, crew: &Crew<'_, '_>) -> bool {
+        if self.fixed {
+            return self.under_way.len() < UNDER_WAY;
+        }
+        // Half of the last one must last until the next is chosen.
+        let last = self.under_way.back().map_or(0, |p| p.answers.len());
+        crew.tasks.len() < self.settings.threads.max(last / 2)
+    }
+
+    /// A piece that is done and may be summed up: the oldest where the work
+    /// is fixed, else the oldest of its level, whose worlds come in order.
+    fn settled(&self) -> Option<usize> {
+        let mut waiting = 0u32;
+        for (at, p) in self.under_way.iter().enumerate() {
+            if p.left == 0 && waiting & 1 << p.level == 0 {
+                return Some(at);
+            }
+            if self.fixed {
+                return None;
+            }
+            waiting |= 1 << p.level;
+        }
+        None
+    }
+
+    /// Sums up a piece: each move's unbroken run of finished worlds.
+    fn sum_up(&mut self, at: usize) {
+        let piece = self.under_way.remove(at).expect("a piece under way");
+        let played = || piece.answers.iter().flatten();
+        let first = piece.level == 0;
+        if first && let Weights::Reading(book) = &mut self.weights {
+            let (mut fresh, mut log_w) = (Vec::new(), Vec::new());
+            for p in played() {
+                if p.world == (book.len() + fresh.len()) as u64 && let Some(t) = p.traced {
                     fresh.push(t);
+                    log_w.push(p.weight);
                 }
             }
             if !fresh.is_empty() {
-                level.book.add(&fresh, &weigher.log_weights(&fresh));
-            }
-            if plan.level == 0 && !under_way {
-                level.book.freeze(weigher, false);
-            }
-            weighed = level.book.worlds.len() as u64;
-        }
-        for (_, played) in results {
-            for (i, o) in played.out {
-                let arm = &mut level.arms[i];
-                if arm.n() == played.world && played.world < weighed {
-                    arm.values.push((o.mp as f32, o.spread as f32));
-                    arm.endgames += u64::from(o.endgame);
-                    arm.proved += u64::from(o.proved);
-                    level.cost += o.cost;
-                    level.playouts += 1;
-                    self.stats[i].add(&o.trace, &played.theirs);
-                    self.work += 1;
+                book.record(&fresh, &log_w);
+                if book.settle() {
+                    self.levels[0].arms.iter_mut().for_each(|a| a.weigh(book));
                 }
             }
         }
-    }
-
-    /// Before a deeper level plays, fix the read of the opponent's rack where
-    /// the first level has it, and deal every deeper world from that. All
-    /// levels then speak of the same racks at the same weights.
-    fn fix_read(&mut self) {
-        let Some(weigher) = self.settings.weigher else { return };
-        let (first, deeper) = self.levels.split_at_mut(1);
-        if deeper.iter().all(|l| l.playouts == 0) {
-            first[0].book.freeze(weigher, true);
-            for l in deeper {
-                l.book = Book::new(Some(weigher));
+        let level = &mut self.levels[piece.level];
+        for p in played() {
+            let weight = match &self.weights {
+                _ if !first => p.weight,
+                Weights::One => 1.,
+                Weights::Reading(book) if p.world < book.len() as u64 => book.weight(p.world as u32),
+                Weights::Reading(_) => continue,
+                Weights::Made => self.work.read.get().map_or(1., |(book, _)| book.weigh(p.weight)),
+            };
+            let each = p.cost / p.out.len().max(1) as f64;
+            for (i, o) in &p.out {
+                let arm = &mut level.arms[*i];
+                if arm.n() != p.world {
+                    continue;
+                }
+                let x = [o.mp as f32, o.spread as f32];
+                arm.sums.add(weight, x.map(f64::from));
+                if first {
+                    if matches!(self.weights, Weights::Reading(_)) {
+                        arm.raw.push(x);
+                    }
+                    if let Some(stats) = self.stats.get_mut(*i) {
+                        stats.add(&o.trace, &p.theirs);
+                    }
+                }
+                arm.endgames += u64::from(o.endgame);
+                arm.proved += u64::from(o.proved);
+                level.cost += each;
+                level.playouts += 1;
+                self.values += 1;
             }
         }
+        // All the leaves the time allows are scored.
+        if let (Weights::Reading(_), Some(w)) = (&self.weights, self.work.weigher)
+            && w.likelihood.cached() >= w.likelihood.most()
+        {
+            self.fix_read();
+        }
+    }
+
+    /// Makes the read of the opponent's rack from the worlds so far: how a
+    /// rack weighs changes no more, and every deeper world is dealt by it.
+    /// The first level goes on to draw and score new racks.
+    fn fix_read(&mut self) {
+        let Weights::Reading(book) = &mut self.weights else { return };
+        let weigher = self.work.weigher.expect("only a weigher's worlds are read");
+        book.trust(EXACT);
+        // Not where no rack could have played the last move, or it says
+        // nothing: there all worlds weigh alike.
+        weigher.freeze_now(book);
+        for arm in &mut self.levels[0].arms {
+            arm.weigh(book);
+            arm.raw = Vec::new();
+        }
+        if weigher.likelihood.impossible() {
+            // Tells the caller, and scores no more.
+            weigher.cap(book);
+        }
+        self.weights = Weights::Made;
+        self.tell_read();
+    }
+
+    /// Goes by another search's worlds in place of the first level's.
+    pub(super) fn know(&mut self, given: Vec<Seen>) {
+        assert_eq!(given.len(), self.sides.len(), "a figure for each move");
+        if self.given.is_none() {
+            self.lead = (0..given.len()).rev().max_by(|&a, &b| given[a].mean.total_cmp(&given[b].mean)).expect("a move");
+        }
+        self.given = Some(given);
+    }
+
+    /// More worlds of the further levels, about `work` of them.
+    pub(super) fn deepen(&mut self, limits: &Limits, workers: &rayon::ThreadPool, work: f64) -> bool {
+        assert!(self.given.is_some(), "nothing known of the moves");
+        let end = self.done() + work;
+        self.piece = [(2. * work / self.sides.len() as f64).min(PIECE); 2];
+        self.fixed = true;
+        with_crew(&self.work.clone(), workers, limits, |crew| {
+            let mut verdict = self.judge();
+            loop {
+                while self.wanted(crew)
+                    && self.done() + self.under_way.iter().map(|p| p.cost).sum::<f64>() < end
+                    && limits.reason(0).is_none()
+                    && let Some(plan) = self.plan(&verdict, limits)
+                {
+                    self.give(plan, crew);
+                }
+                if self.under_way.is_empty() {
+                    return self.done() >= end || limits.reason(0).is_some();
+                }
+                let at = loop {
+                    if let Some(at) = self.settled() {
+                        break at;
+                    }
+                    self.take(crew.answers.recv().expect("the crew is at work"));
+                };
+                self.sum_up(at);
+                verdict = self.judge();
+            }
+        })
+    }
+
+    pub(super) fn judged(&mut self) -> Vec<Judged> {
+        let v = self.judge();
+        v.order.iter().map(|&at| {
+            let gap = v.gaps[at];
+            Judged { at, value: (v.own[v.lead].mean - gap.mean).clamp(0., 1.), gap: gap.mean, se: gap.var.sqrt(), worlds: self.worlds(at) }
+        }).collect()
+    }
+
+    /// How far the levels go that the leader was tried on.
+    fn reach(&self, lead: usize) -> Reach {
+        let moves = self.levels[0].arms.iter().filter(|a| a.n() > 0).count();
+        let mut r = Reach { moves, ..Reach::default() };
+        let (first, replies) = first_care(self.work.bag);
+        for l in self.levels.iter().filter(|l| l.arms[lead].n() > 0) {
+            let (plies, cares) = match l.rule {
+                Rule::Plies(p) | Rule::On { to: p, .. } => (p, vec![]),
+                Rule::Reply { care, .. } => (MIDGAME_PLIES, vec![care]),
+                Rule::Replies(n) => (MIDGAME_PLIES.max(replies + 2 * n), vec![first.doubled(n)]),
+                Rule::Late { few, seven, .. } => (usize::MAX, vec![few, seven]),
+                Rule::Ending(n) => (usize::MAX, vec![FEW.doubled(n), SEVEN.doubled(n)]),
+            };
+            r.plies = r.plies.max(plies);
+            for Care { rounds, .. } in cares {
+                r.replies = r.replies.max(rounds[0].0);
+                r.deals = r.deals.max(rounds[3].1);
+            }
+        }
+        r
     }
 
     fn report(&self, v: &Verdict, stop: Option<&'static str>) -> Report {
-        let now = f64::from(self.view.scores[0] - self.view.scores[1]);
+        let view = self.work.view;
+        let now = f64::from(view.scores[0] - view.scores[1]);
         let lead = v.lead;
-        // Mean spreads by level, combined with the weights the match points
+        // Mean spreads by level, added up with the weights the match points
         // got, on the same pairs.
-        let spread = |a: usize, b: Option<usize>, weights: &[f64; RUNGS + 1], guess: f64| {
-            let (mut mean, mut var) = (weights[0] * guess, 0.);
-            for (l, &k) in self.levels.iter().zip(&weights[1..]) {
+        let spread = |a: usize, b: Option<usize>, weights: &[f64; RUNGS], guess: f64| {
+            let (mut mean, mut var) = ((1. - weights[0]) * guess, 0.);
+            for (l, &k) in self.levels.iter().zip(weights) {
                 if k == 0. {
                     continue;
                 }
-                let (x, w) = (&l.arms[a].values, l.book.weights());
-                let m = match b {
-                    Some(b) => moments(x.iter().zip(&l.arms[b].values).map(|(x, y)| f64::from(x.1) - f64::from(y.1)), w),
-                    None => moments(x.iter().map(|x| f64::from(x.1)), w),
-                };
+                let m = l.arms[a].sums.moments(b.map(|b| &l.arms[b].sums), SPREAD);
                 mean += k * m.mean;
                 var += k * k * m.var / m.k.max(1.);
             }
             (mean, var)
         };
-        let equity = |a: usize| f64::from(self.candidates[a].prior);
+        let equity = |a: usize| f64::from(self.sides[a].row.prior);
         let top = spread(lead, None, &v.own[lead].weights, now + equity(lead)).0;
         let lines = v.order.iter().map(|&a| {
-            let c = &self.candidates[a];
+            let c = &self.sides[a].row;
             let (gap, own) = (&v.gaps[a], &v.own[a]);
             let worlds = self.worlds(a);
             // A move no world has valued yet: `worlds` 0 marks it, and it
@@ -675,16 +1102,15 @@ impl<'a, 'k> Run<'a, 'k> {
             } else {
                 (v.own[lead].mean - gap.mean, if a == lead { top } else { top - spread(lead, Some(a), &gap.weights, equity(lead) - equity(a)).0 })
             };
-            let error = |var: f64, read: f64| if worlds == 0 { 0. } else { (var + read).sqrt() };
             Line {
                 action: c.action,
                 score: c.score,
-                leave: leave_of(&self.view.rack, c.action),
+                leave: leave_of(&view.rack, c.action),
                 equity: c.prior,
                 worlds,
                 win: win.clamp(0., 1.),
-                win_se: error(own.var, v.read[a].1),
-                gap_se: if a == lead { 0. } else { error(gap.var, v.read[a].0) },
+                win_se: if worlds == 0 { 0. } else { own.var.sqrt() },
+                gap_se: if a == lead || worlds == 0 { 0. } else { gap.var.sqrt() },
                 spread: mean,
                 spread_se: spread(a, None, &own.weights, 0.).1.sqrt(),
                 endgames: self.levels.iter().map(|l| l.arms[a].endgames).sum(),
@@ -692,17 +1118,23 @@ impl<'a, 'k> Run<'a, 'k> {
                 exact: false,
                 depth: 0,
                 pv: Vec::new(),
-                plies: self.stats[a].stats(),
+                plies: self.stats.get(a).map(|s| s.stats()).unwrap_or_default(),
             }
         }).collect();
-        let level = self.levels.iter().rposition(|l| l.arms[lead].n() > 0).unwrap_or(0);
+        let used = || self.levels.iter().enumerate().filter(|(_, l)| l.arms[lead].n() > 0);
+        let reach = self.reach(lead);
         Report {
-            phase: if self.bag <= 7 { Phase::PreEndgame } else { Phase::Midgame },
-            level,
-            plies: if let Rule::Plies(p) = self.levels[level].rule { p } else { 0 },
-            node_cap: if let Rule::Game { cap, .. } = self.levels[level].rule { cap } else { 0 },
+            phase: if self.work.bag <= 7 { Phase::PreEndgame } else { Phase::Midgame },
+            level: used().last().map_or(0, |(t, _)| t),
+            plies: if reach.plies == usize::MAX { 0 } else { reach.plies },
+            node_cap: used().map(|(_, l)| match l.rule {
+                Rule::Late { cap, .. } => cap,
+                Rule::Ending(n) => cap(n),
+                _ => 0,
+            }).max().unwrap_or(0),
+            reach,
             lines,
-            work: self.work,
+            work: self.work.rolls.load(Ordering::Relaxed),
             nodes: 0,
             elapsed: self.start.elapsed(),
             done: false,
@@ -712,26 +1144,38 @@ impl<'a, 'k> Run<'a, 'k> {
             belief_impossible: false,
             // The final report keeps the summaries the `result` queries read.
             summary: stop.filter(|_| self.settings.summaries).map(|_| {
-                std::sync::Arc::new(Summary {
-                    arms: self.candidates.iter().zip(&self.stats).map(|(c, s)| (c.action, s.clone())).collect(),
-                    leader: lead,
+                let kept: Vec<usize> = (0..self.sides.len()).filter(|&a| a < FIGURES || a == lead).collect();
+                Arc::new(Summary {
+                    leader: kept.iter().position(|&a| a == lead).expect("the leader is kept"),
+                    arms: kept.into_iter().map(|a| (self.sides[a].row.action, self.stats.get(a).cloned().unwrap_or_default())).collect(),
                 })
             }),
         }
     }
 }
 
-/// The work of one playout before any has run: `bag` tiles at four and a
-/// half a move, then the endgame.
+/// The work of one world before any has run: `bag` tiles at four and a half a
+/// move, then the endgame.
 fn guess(rule: Rule, bag: usize) -> f64 {
+    let moves = |tiles: usize| tiles as f64 / 4.5 + 1.;
+    // Play-outs of one searched reply.
+    let tried = |care: Care| care.rounds.iter().scan(0, |before, &(keep, n)| Some(keep * (n - std::mem::replace(before, n)))).sum::<usize>() as f64;
+    // The last tiles: two replies, and a proof long before its cap in most
+    // endgames.
+    let last = |cares: [Care; 2], cap: u64| cares.map(tried).iter().sum::<f64>() * 3. + 4. * (cap as f64).sqrt();
+    let (care, replies) = first_care(bag);
+    let searched = |n: usize| {
+        let plies = (replies + 2 * n.saturating_sub(1)).min(bag.saturating_sub(14) / 5 + 1);
+        plies as f64 * (tried(care.doubled(n)) * care.doubled(n).ahead as f64 + 40.)
+    };
     match rule {
-        Rule::Plies(p) => p as f64,
-        Rule::Game { replies, cap } => {
-            let moves = |tiles: usize| tiles as f64 / 4.5 + 1.;
-            let searched = replies.map_or(0., |i| moves(bag.min(i.bag)) * 1.5 * (i.width * i.worlds) as f64);
-            // A proof ends long before its cap in most endgames.
-            moves(bag) + searched + 6. + 8. * (cap as f64).sqrt()
-        }
+        Rule::Plies(usize::MAX) => moves(bag) + 5.,
+        Rule::Plies(p) => (p as f64).min(moves(bag) + 1.),
+        Rule::On { to, .. } => (to as f64).min(moves(bag) + 6.),
+        Rule::Reply { ply, care } => tried(care) * care.ahead as f64 + ply as f64 + 20.,
+        Rule::Late { few, seven, cap } => moves(bag) + 10. + last([few, seven], cap),
+        Rule::Replies(n) => searched(n) + searched(n - 1),
+        Rule::Ending(n) => moves(bag) + 10. + (n - 1..=n).map(|n| last([FEW.doubled(n), SEVEN.doubled(n)], cap(n))).sum::<f64>(),
     }
 }
 
@@ -748,109 +1192,88 @@ pub(super) fn run(
     start: Instant,
     report: &mut dyn FnMut(&Report),
 ) -> Report {
-    let mut run = Run::new(kwg, klv, view, settings, candidates, whole, start);
+    let mut run = Run::new(kwg, klv, view, settings.clone(), candidates, whole, start);
+    if limits.leader_worlds.is_some() {
+        run.piece[1] = 12. * PIECE;
+        run.fixed = true;
+    }
     let mut watch = Watch::new(limits, settings.interval, start);
     let mut verdict = run.judge();
-    loop {
-        let lead = verdict.lead;
-        let mut stop = limits.reason(run.worlds(lead));
-        if stop.is_none()
-            && let Some(z) = limits.threshold_z
-            && run.worlds(lead) >= 256
-            && verdict.order[1..].iter().all(|&a| {
-                let g = &verdict.gaps[a];
-                g.mean > z * (g.noise + verdict.read[a].0).sqrt()
-            })
-        {
-            stop = Some("threshold");
-        }
-        if stop.is_some() {
-            let done = run.report(&verdict, stop);
-            report(&done);
-            return done;
-        }
-        let mut plan = run.plan(&verdict, limits);
-        // Before deeper worlds go to the moves in the field, moves outside
-        // it get a look; and once more when the deeper level is under way.
-        let deeper = plan.as_ref().is_some_and(|p| p.level > 0);
-        if deeper && (run.wider == 0 || run.wider < WIDER.len() && run.levels[1].arms[lead].n() >= 512) && run.widen() {
-            verdict = run.judge();
-            plan = run.plan(&verdict, limits);
-        }
-        let mut answered = None;
-        let mut tick = |run: &Run<'_, '_>, finished: &std::sync::mpsc::Receiver<()>| loop {
-            match watch.wait(finished) {
-                Wake::Got(()) | Wake::Over => break,
-                Wake::Report => report(&run.report(&verdict, None)),
-                // A time limit in the first wave waits for its values.
-                Wake::Late(reason) => {
-                    if run.work > 0 || reason == "stop" {
-                        let r = run.report(&verdict, Some(reason));
-                        report(&r);
-                        answered = Some(r);
+    with_crew(&run.work.clone(), workers, limits, |crew| {
+        let mut ended = None;
+        loop {
+            let lead = verdict.lead;
+            let mut stop = ended.or_else(|| limits.reason(run.worlds(lead)));
+            if stop.is_none()
+                && let Some(z) = limits.threshold_z
+                && run.worlds(lead) >= 256
+                && verdict.order[1..].iter().all(|&a| verdict.gaps[a].mean > z * verdict.gaps[a].noise.sqrt())
+            {
+                stop = Some("threshold");
+            }
+            if stop.is_some() && !run.fixed {
+                ended = stop;
+                crew.home.store(true, Ordering::Relaxed);
+                // What waits is done with, and comes back at once.
+                run.long += run.later.len();
+                run.later.drain(..).for_each(|task| crew.tasks.send(task).expect("the crew is at work"));
+            }
+            let mut more = stop.is_none();
+            if more {
+                if !run.fixed && run.widen() {
+                    verdict = run.judge();
+                }
+                // Once the time is up the crew hands every task back at once
+                // and always wants more: that is no reason to go on.
+                while more && run.wanted(crew) && limits.reason(run.worlds(lead)).is_none() {
+                    match run.plan(&verdict, limits) {
+                        Some(plan) => run.give(plan, crew),
+                        // Every world that was asked for is there or on its
+                        // way.
+                        None => more = false,
                     }
-                    let _ = finished.recv();
-                    break;
+                }
+            } else if run.under_way.is_empty() {
+                let done = run.report(&verdict, stop);
+                report(&done);
+                return done;
+            }
+            while run.settled().is_none() && !(more && run.wanted(crew)) {
+                match watch.wait(&crew.answers) {
+                    Wake::Got(answer) => {
+                        run.take(answer);
+                        run.go_long(crew);
+                        if watch.due() {
+                            report(&run.report(&verdict, None));
+                        }
+                    }
+                    Wake::Over => unreachable!("the crew stays until it is sent home"),
+                    Wake::Report => report(&run.report(&verdict, None)),
+                    Wake::Late(reason) if run.values > 0 || reason == "stop" => {
+                        let late = run.report(&verdict, Some(reason));
+                        report(&late);
+                        return late;
+                    }
+                    // A time limit in the first worlds waits for their values.
+                    Wake::Late(_) => run.take(crew.answers.recv().expect("the crew is at work")),
                 }
             }
-        };
-        let Some(plan) = plan else {
-            // Every level holds all the worlds it keeps: wait for the end.
-            std::thread::sleep(Duration::from_millis(1));
-            if watch.due() {
+            let Some(at) = run.settled() else { continue };
+            let first = run.values == 0;
+            run.sum_up(at);
+            verdict = run.judge();
+            // The first values are shown at once, later ones on the interval.
+            if watch.due() || first && run.values > 0 {
                 report(&run.report(&verdict, None));
             }
-            continue;
-        };
-        if plan.level > 0 {
-            run.fix_read();
         }
-        let first = run.work == 0;
-        run.wave(&plan, limits, workers, &mut tick);
-        if let Some(r) = answered {
-            return r;
-        }
-        verdict = run.judge();
-        // The first values are shown at once, later ones on the interval.
-        if watch.due() || first && run.work > 0 {
-            report(&run.report(&verdict, None));
-        }
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::player::analysis::tests::{b15, data, midgame};
-    use std::sync::atomic::AtomicBool;
-
-    #[test]
-    fn a_frozen_book_keeps_its_weights_when_every_one_is_one() {
-        use crate::belief::snis::{Likelihood, Weigher, WorldBook, pool};
-        // A last move no rack could have played: every leave's Psi is 0,
-        // so every log weight is -inf, tempering ends at gamma 0, and the
-        // posterior freezes there with a recorded log weight of 0.
-        let world = |i: u8| {
-            let mut l = [0u8; 27];
-            l[usize::from(i % 27)] = i / 27 + 1;
-            TracedLeave { rack: l, leave: l, log_ratio: 0., scored: true }
-        };
-        let mut root = WorldBook::default();
-        root.record(&(0..64).map(world).collect::<Vec<_>>(), &[f64::NEG_INFINITY; 64]);
-        root.settle();
-        assert_eq!(root.gamma(), 0., "tempering kept a positive gamma");
-        let frozen = std::sync::OnceLock::new();
-        frozen.set(root.freeze()).unwrap();
-        let p = frozen.get().unwrap();
-        assert_eq!(p.log_w, 0.);
-        // A deeper level continues the posterior: every world weighs one.
-        let weigher = Weigher { likelihood: Likelihood::given(|_| f64::NEG_INFINITY), pool: pool(1), frozen: &frozen, barrier: Default::default() };
-        let mut book = Book::new(Some(&weigher));
-        let later: Vec<TracedLeave> = (0..8).map(|i| TracedLeave { scored: false, ..world(i) }).collect();
-        book.add(&later, &[p.log_w; 8]);
-        assert!(book.worlds.unit() && book.worlds.frozen());
-        assert!(book.weights().is_some(), "the frozen book dropped its weights, and with them the error of its read");
-    }
 
     const FREE: AtomicBool = AtomicBool::new(false);
 
@@ -864,11 +1287,31 @@ mod tests {
 
     /// Fill a level with made-up worlds: `value(world)` for each.
     fn fill(run: &mut Run, level: usize, arm: usize, n: u64, value: impl Fn(u64) -> f64) {
-        run.levels[level].arms[arm].values = (0..n).map(|w| (value(w) as f32, 0.)).collect();
+        let arm = &mut run.levels[level].arms[arm];
+        *arm = Arm { asked: n, ..Arm::default() };
+        (0..n).for_each(|w| arm.sums.add(1., [value(w), 0.]));
     }
 
     fn noise(seed: u64, w: u64) -> f64 {
         (mix(seed ^ w.wrapping_mul(0x9e3779b97f4a7c15)) >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// Plays these pieces one after another.
+    fn play(run: &mut Run, limits: &Limits, workers: &rayon::ThreadPool, plans: impl IntoIterator<Item = Plan>) {
+        run.fixed = true;
+        with_crew(&run.work.clone(), workers, limits, |crew| {
+            for plan in plans {
+                run.give(plan, crew);
+                while run.settled().is_none() {
+                    run.take(crew.answers.recv().unwrap());
+                }
+                run.sum_up(0);
+            }
+        });
+    }
+
+    fn all(moves: usize, level: usize, n: u64) -> Plan {
+        Plan { level, targets: (0..moves).map(|a| (a, n)).collect() }
     }
 
     #[test]
@@ -877,7 +1320,7 @@ mod tests {
         let Some((kwg, klv)) = data() else { return };
         let view = midgame();
         let settings = Settings { width: 3, ..Settings::default() };
-        let mut run = Run::new(&kwg, &klv, &view, &settings, shortlist(&kwg, &klv, &view, 3), false, Instant::now());
+        let mut run = Run::new(&kwg, &klv, &view, settings, shortlist(&kwg, &klv, &view, 3), false, Instant::now());
         // The second move holds only the first 256 worlds, kind ones: its own
         // mean is far higher, yet on every world they share it does worse.
         fill(&mut run, 0, 0, 8192, |w| if w < 256 { 0.8 } else { 0.3 } + 0.1 * noise(1, w));
@@ -887,7 +1330,7 @@ mod tests {
         assert_eq!((v.lead, &v.order[..]), (0, &[0, 1, 2][..]));
         let r = run.report(&v, None);
         assert!(r.lines[0].win > r.lines[1].win);
-        // Two moves alike but for noise: the leader stays, wave after wave,
+        // Two moves alike but for noise: the leader stays, piece after piece,
         // whichever is ahead by a hair.
         let mut changes = 0;
         let mut ahead = 0;
@@ -907,26 +1350,36 @@ mod tests {
 
     #[test]
     #[ignore = "requires CRAB_KWG and CRAB_KLV"]
-    fn enough_cheap_worlds_lead_to_deeper_ones_at_every_bag() {
+    fn a_way_that_is_known_gives_place_to_one_that_is_open() {
         let Some((kwg, klv)) = data() else { return };
         let stop = FREE;
         for view in [midgame(), b15()] {
-            let settings = Settings::default();
-            let mut run = Run::new(&kwg, &klv, &view, &settings, shortlist(&kwg, &klv, &view, 64), false, Instant::now());
-            assert_eq!(run.levels.len(), 4);
-            let level = |run: &mut Run, n: u64, deep: u64| {
+            let mut run = Run::new(&kwg, &klv, &view, Settings::default(), shortlist(&kwg, &klv, &view, 64), false, Instant::now());
+            // So many worlds of a level bring the next piece to which one.
+            let mut level = |t: usize, n: u64, wide: f64| {
                 for a in 0..64 {
-                    fill(run, 0, a, n, |w| 0.3 + 0.4 * noise(a as u64, w));
-                    if deep > 0 {
-                        fill(run, 1, a, deep, |w| f64::from(u8::from(noise(a as u64, w) < 0.5)));
-                    }
+                    let from = if t == 0 { 0.3 } else { -wide / 2. };
+                    fill(&mut run, t, a, n, |w| from + wide * noise((t * 64 + a) as u64, w));
                 }
+                run.shares = Shares::default();
                 let v = run.judge();
                 run.plan(&v, &open(&stop)).unwrap().level
             };
-            assert_eq!(level(&mut run, 256, 0), 0, "close moves first get cheap worlds");
-            assert_eq!(level(&mut run, 30_000, 0), 1);
-            assert_eq!(level(&mut run, 60_000, 60_000), 2);
+            assert_eq!(level(0, 256, 0.4), 0, "close moves first get cheap worlds");
+            let deeper = level(0, 60_000, 0.4);
+            assert!(deeper > 0);
+            assert_ne!(level(deeper, 60_000, 0.1), deeper);
+            // There is always something to do.
+            for t in 0..run.levels.len() {
+                (0..64).for_each(|a| fill(&mut run, t, a, 2_000, |_| if a == 0 { 0.5 } else { 0.1 }));
+            }
+            for aim in [Aim::Choice, Aim::Values, Aim::Field] {
+                run.shares = Shares::default();
+                [Aim::Choice, Aim::Values, Aim::Field].into_iter().filter(|a| *a != aim).for_each(|a| run.shares.give(a, 1.));
+                let v = run.judge();
+                let plan = run.plan(&v, &open(&stop)).unwrap();
+                assert!(plan.targets.iter().any(|t| t.1 > 2_000), "{plan:?}");
+            }
             // A number of rollouts asked for is a number of rollouts.
             let v = run.judge();
             let rolls = Limits { leader_worlds: Some(1 << 20), ..open(&stop) };
@@ -934,7 +1387,7 @@ mod tests {
         }
     }
 
-    /// The first root over a few games at bags 15 to 30 whose last move kept
+    /// The first root over a few games at bags 23 to 30 whose last move kept
     /// four tiles or more: too many leaves to have scored them all.
     fn read_root(kwg: &Kwg, klv: &Klv) -> (View, crate::belief::RootBelief) {
         use crate::{Seat, belief::{RackBelief, RootBelief}, referee::Referee};
@@ -943,7 +1396,7 @@ mod tests {
             let mut game = Referee::new(seed);
             for ply in 0..40 {
                 let obs = game.observation(if ply % 2 == 0 { Seat::First } else { Seat::Second });
-                if obs.public.terminal || obs.bag_size < 15 { return None }
+                if obs.public.terminal || obs.bag_size < 23 { return None }
                 let view = View::of(&obs);
                 if obs.bag_size <= 30 && view.last.as_ref().is_some_and(|l| l.draws() <= 3)
                     && let Some(b) = RootBelief::prepare(kwg, klv, &view, RackBelief::BayesianSnis(3.), 5,
@@ -954,14 +1407,14 @@ mod tests {
                 game.play(top.action.try_into().unwrap(), |w| kwg.contains_word(w)).ok()?;
             }
             None
-        }).expect("a root at bags 15 to 30")
+        }).expect("a root at bags 23 to 30")
     }
 
-    /// Worlds at the first two levels, and what is made of them, on any
-    /// number of threads; and a deeper level keeps to the frozen rack read.
+    /// Worlds at every level, and what is made of them and chosen next, on
+    /// any number of threads.
     #[test]
     #[ignore = "requires CRAB_KWG and CRAB_KLV"]
-    fn deep_worlds_do_not_depend_on_threads_and_share_one_read() {
+    fn worlds_and_choices_do_not_depend_on_threads() {
         let Some((kwg, klv)) = data() else { return };
         let stop = FREE;
         let results: Vec<_> = [1, 7, 24].into_iter().map(|threads| {
@@ -969,31 +1422,49 @@ mod tests {
             let weigher = belief.weigher(&kwg, &klv, 2).unwrap();
             let sampler = |w: u64, rng: &mut Rng| Some(belief.sample_world(w, rng));
             let settings = Settings { sampler: Some(&sampler), weigher: Some(&weigher), ..Settings::default() };
-            let mut run = Run::new(&kwg, &klv, &view, &settings, shortlist(&kwg, &klv, &view, 3), false, Instant::now());
-            let pool = workers(threads);
-            let wave = |run: &mut Run, level: usize, n: u64| {
-                run.wave(&Plan { level, targets: vec![n; 3] }, &open(&stop), &pool, &mut |_, _| {});
-            };
+            let mut run = Run::new(&kwg, &klv, &view, settings, shortlist(&kwg, &klv, &view, 3), false, Instant::now());
+            run.piece[1] = PIECE;
+            run.fixed = true;
+            let (limits, pool) = (open(&stop), workers(threads));
+            play(&mut run, &limits, &pool, [all(3, 0, 256), all(3, 0, 600)]);
+            assert!(weigher.frozen.get().is_none() && matches!(run.weights, Weights::Reading(_)));
             // The deeper level fixes the read long before the first one has
             // scored all the leaves it may.
-            wave(&mut run, 0, 256);
-            wave(&mut run, 0, 600);
-            assert!(weigher.frozen.get().is_none());
-            run.fix_read();
-            wave(&mut run, 1, 4);
-            run.fix_read();
-            wave(&mut run, 1, 5);
-            wave(&mut run, 0, 700);
-            assert!(run.levels[..2].iter().all(|l| l.book.worlds.frozen()));
-            // Deeper worlds drew only frozen particles.
-            let p = weigher.frozen.get().unwrap();
-            assert_eq!(weigher.likelihood.cached(), p.scored, "the likelihood cache grew after the freeze");
-            let v = run.judge();
-            assert!(v.read.iter().enumerate().all(|(a, r)| r.1 > 0. && (a == v.lead || r.0 > 0.)));
-            let bits: Vec<_> = run.levels.iter().flat_map(|l| &l.arms).map(|a| (a.values.clone(), a.proved)).collect();
+            let levels: Vec<usize> = (1..run.levels.len()).filter(|&t| !matches!(run.levels[t].rule, Rule::Replies(2..) | Rule::Ending(2..))).collect();
+            assert!([Rule::Replies(1), Rule::Ending(1)].iter().all(|r| levels.iter().any(|&t| run.levels[t].rule == *r)));
+            play(&mut run, &limits, &pool, levels.iter().map(|&t| all(3, t, 4)));
+            assert!(weigher.frozen.get().is_some() && matches!(run.weights, Weights::Made));
+            assert!(run.levels[0].arms.iter().all(|a| a.raw.is_empty()));
+            // Racks past the particles are new ones, kept by their weight.
+            let scored = weigher.likelihood.cached();
+            for arm in &mut run.levels[1].arms {
+                let mut sums = Sums::default();
+                (0..PARTICLES).for_each(|w| sums.add(1., [0.01 * noise(4, w), 0.]));
+                *arm = Arm { sums, asked: PARTICLES, ..Arm::default() };
+            }
+            play(&mut run, &limits, &pool, [all(3, 1, PARTICLES + 40), all(3, 0, 700)]);
+            assert!(weigher.likelihood.cached() > scored, "no new rack after the read was made");
+            // And what the chooser makes of all that, two pieces at a time.
+            let mut plans = Vec::new();
+            let mut v = run.judge();
+            with_crew(&run.work.clone(), &pool, &limits, |crew| {
+                for _ in 0..12 {
+                    while run.under_way.len() < UNDER_WAY {
+                        let plan = run.plan(&v, &limits).unwrap();
+                        plans.push(format!("{plan:?}"));
+                        run.give(plan, crew);
+                    }
+                    while run.settled().is_none() {
+                        run.take(crew.answers.recv().unwrap());
+                    }
+                    run.sum_up(0);
+                    v = run.judge();
+                }
+            });
+            let arms: Vec<_> = run.levels.iter().flat_map(|l| &l.arms).map(|a| (a.n(), a.sums.moments(None, MP).mean.to_bits(), a.sums.moments(None, SPREAD).var.to_bits(), a.proved)).collect();
             let r = run.report(&v, None);
-            assert_eq!(r.level, 1);
-            (bits, run.levels[1].cost.to_bits(), r.lines.iter().map(|l| (l.action, l.win.to_bits(), l.win_se.to_bits(), l.gap_se.to_bits())).collect::<Vec<_>>())
+            assert!(r.reach.deals > 0 && r.reach.replies > 0 && r.work > 0);
+            (plans, arms, run.levels.iter().map(|l| l.cost.to_bits()).collect::<Vec<_>>(), r.lines.iter().map(|l| (l.action, l.win.to_bits(), l.win_se.to_bits(), l.gap_se.to_bits())).collect::<Vec<_>>())
         }).collect();
         assert_eq!(results[0], results[1]);
         assert_eq!(results[0], results[2]);
@@ -1001,12 +1472,12 @@ mod tests {
 
     #[test]
     #[ignore = "requires CRAB_KWG and CRAB_KLV"]
-    fn a_stop_ends_every_kind_of_wave_at_once() {
+    fn a_stop_ends_every_kind_of_piece_at_once() {
         let Some((kwg, klv)) = data() else { return };
         kwg.word_map();
-        // A read root's cheap worlds bring thousands of unscored leaves.
         let (read, _) = read_root(&kwg, &klv);
-        for (view, level) in [(midgame(), 1), (midgame(), 3), (b15(), 1), (b15(), 3), (read, 0)] {
+        const LAST: usize = usize::MAX;
+        for (view, level) in [(midgame(), 1), (midgame(), 3), (midgame(), LAST - 1), (midgame(), LAST), (b15(), 1), (b15(), LAST), (read, 0)] {
             let pool = workers(4);
             // A few milliseconds on a free machine, which CRAB_TIMING_GATE
             // promises. Beside other work the scheduler alone takes longer.
@@ -1014,30 +1485,56 @@ mod tests {
                 let belief = (level == 0).then(|| read_root(&kwg, &klv).1);
                 let weigher = belief.as_ref().map(|b| b.weigher(&kwg, &klv, 2).unwrap());
                 let sampler = |w: u64, rng: &mut Rng| belief.as_ref().map(|b| b.sample_world(w, rng));
-                let settings = Settings { width: 4, sampler: Some(&sampler), weigher: weigher.as_ref(), ..Settings::default() };
-                let mut run = Run::new(&kwg, &klv, &view, &settings, shortlist(&kwg, &klv, &view, 4), false, Instant::now());
+                let settings = Settings { width: 4, sampler: belief.is_some().then_some(&sampler as &super::super::RackSampler), weigher: weigher.as_ref(), ..Settings::default() };
+                let mut run = Run::new(&kwg, &klv, &view, settings, shortlist(&kwg, &klv, &view, 4), false, Instant::now());
+                let last = run.levels.len() - 1;
+                let level = if level > LAST - 2 { last - (LAST - level) } else { level };
                 let stop = FREE;
-                let scored = || weigher.as_ref().map_or(0, |w| w.likelihood.cached());
                 std::thread::scope(|scope| {
                     let asked = scope.spawn(|| {
                         std::thread::sleep(Duration::from_millis(200));
-                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                        (Instant::now(), scored())
+                        stop.store(true, Ordering::Relaxed);
+                        Instant::now()
                     });
-                    run.wave(&Plan { level, targets: vec![20_000; 4] }, &open(&stop), &pool, &mut |_, _| {});
+                    play(&mut run, &open(&stop), &pool, [all(4, level, 20_000)]);
                     let v = run.judge();
                     run.report(&v, Some("stop"));
-                    let (asked, before) = asked.join().unwrap();
-                    let took = asked.elapsed();
-                    assert!(run.levels[level].playouts < 80_000, "the wave ended before the stop");
-                    // After the stop a worker scores at most the leave of the
-                    // world it is on.
-                    assert!(scored() <= before + 4, "{before} leaves at the stop, {} at the end", scored());
+                    let took = asked.join().unwrap().elapsed();
+                    assert!(run.levels[level].playouts < 80_000, "the piece ended before the stop");
                     took
                 })
             }).min().unwrap();
             let gate = std::env::var("CRAB_TIMING_GATE").is_ok_and(|v| v == "1");
             assert!(took < Duration::from_millis(if gate { 50 } else { 3_000 }), "level {level}: stopped after {took:?}");
+        }
+    }
+
+    /// The time is up while work is being given out. From then on every task
+    /// comes back at once, and the crew never has enough of them.
+    #[test]
+    #[ignore = "requires CRAB_KWG and CRAB_KLV"]
+    fn an_end_while_work_is_given_out_ends_the_run() {
+        let Some((kwg, klv)) = data() else { return };
+        kwg.word_map();
+        let view = midgame();
+        for at in 0..60 {
+            let (stop, begun) = (FREE, AtomicU64::new(0));
+            // The first tasks, or some later ones, bring the end with them.
+            let gate = || if begun.fetch_add(1, Ordering::Relaxed) == at * at { stop.store(true, Ordering::Relaxed) };
+            let settings = Settings { threads: 12, gate: Some(&gate), ..Settings::default() };
+            let (send, ended) = mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    // A run without an end would keep the scope waiting.
+                    if ended.recv_timeout(Duration::from_secs(60)).is_err() {
+                        eprintln!("task {}: the run does not end", at * at);
+                        std::process::exit(1);
+                    }
+                });
+                let r = super::super::analyze(&kwg, &klv, &view, &settings, &open(&stop), |_| ());
+                assert_eq!(r.stop, Some("stop"));
+                send.send(()).unwrap();
+            });
         }
     }
 
@@ -1048,12 +1545,17 @@ mod tests {
         let view = b15();
         let legal = shortlist(&kwg, &klv, &view, usize::MAX >> 1);
         assert!((65..=256).contains(&legal.len()));
-        let settings = Settings::default();
-        let mut run = Run::new(&kwg, &klv, &view, &settings, legal[..64].to_vec(), false, Instant::now());
+        let mut run = Run::new(&kwg, &klv, &view, Settings::default(), legal[..64].to_vec(), false, Instant::now());
+        assert!(!run.widen(), "wider before the first moves had their worlds");
+        run.levels[0].cost = 1e9;
+        run.levels[0].playouts = 1 << 27;
         assert!(run.widen());
-        assert!(run.whole && run.candidates.iter().map(|c| c.action).eq(legal.iter().map(|c| c.action)));
+        assert!(run.whole && run.sides.iter().map(|s| s.row.action).eq(legal.iter().map(|c| c.action)));
         assert!(!run.widen());
         let narrow = Settings { widen: false, ..Settings::default() };
-        assert!(!Run::new(&kwg, &klv, &view, &narrow, legal[..64].to_vec(), false, Instant::now()).widen());
+        let mut run = Run::new(&kwg, &klv, &view, narrow, legal[..64].to_vec(), false, Instant::now());
+        run.levels[0].cost = 1e9;
+        run.levels[0].playouts = 1 << 27;
+        assert!(!run.widen());
     }
 }

@@ -3,6 +3,7 @@
 //! Analysis uses `crab_core::player::analysis`; a game turn calls the
 //! champion `crab-deep-v2` unchanged.
 mod clock;
+mod cores;
 pub mod position;
 mod format;
 mod peg;
@@ -20,7 +21,7 @@ mod source;
 mod commands;
 pub mod setup;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use crab_core::{
@@ -475,7 +476,7 @@ fn static_report_among(data: &Data, pos: &Position, moves: &[(Action, i32)], sta
     let bag = pos.bag().unwrap_or(0);
     Report {
         phase: if bag == 0 { analysis::Phase::Endgame } else if bag <= 7 { analysis::Phase::PreEndgame } else { analysis::Phase::Midgame },
-        level: 0, plies: 0, node_cap: 0,
+        level: 0, plies: 0, node_cap: 0, reach: Default::default(),
         lines: vec![analysis::Line {
             action, score, leave, equity: score as f32, worlds: 0, win: 0.5, win_se: 0., gap_se: 0.,
             spread: f64::from(pos.scores[0] - pos.scores[1] + score), spread_se: 0., endgames: 0, proved: 0, exact: false, depth: 0, pv: Vec::new(), plies: Vec::new(),
@@ -913,6 +914,7 @@ fn classical(
     flag: &AtomicBool,
     start: Instant,
     until: Option<Instant>,
+    behind: bool,
     answer: &mut dyn FnMut(&Report),
 ) -> Result<Report> {
     let view = pos.view()?;
@@ -939,11 +941,17 @@ fn classical(
         tick += interval;
     }
     let deadline = until.unwrap_or(start + Duration::from_secs(60));
-    // At bags 1 to 7 every rack the opponent can hold is weighed, in a
-    // quarter of the time at most.
+    // Every rack the opponent can hold is weighed, in a quarter of the time at
+    // most: at bags 1 to 7, and up to 14 for the search that plays to the end,
+    // there soon enough for a first table.
     use crab_core::belief::late;
-    let racks = (1..=late::MOST_BAG).contains(&pos.bag()?).then(|| {
-        let by = until.map_or(deadline, |u| start + u.saturating_duration_since(start) / 4);
+    let bag = pos.bag()?;
+    let time = until.map(|u| u.saturating_duration_since(start));
+    let whole = req.worlds.is_none() && req.threshold_z.is_none() && req.max_level.is_none() && req.plies.is_none()
+        && analysis::plays_to_the_end(bag, threads, time);
+    let racks = ((1..=7).contains(&bag) || (8..=late::MOST_BAG).contains(&bag) && whole).then(|| {
+        let quarter = deadline.saturating_duration_since(start) / 4;
+        let by = start + if bag <= 7 { quarter } else { quarter.min(Duration::from_millis(300)) };
         let pins = pos.opponent_pins();
         late::RackWeights::of(&data.kwg, &data.klv, &view, model, (!pins.is_empty()).then_some(&pins), by, threads)
     });
@@ -955,9 +963,14 @@ fn classical(
     // A weighted belief's worlds are scored for their likelihood as the
     // analysis runs; every mean, gap and SE applies the weights.
     let weigher = deals.weigher(data);
+    // What the user adds is compared with the best on as many worlds.
+    let matched = req.also.iter()
+        .map(|m| Ok(if req.strict { pos.find_siu(m, &data.kwg)? } else { pos.find_move(m, &data.kwg)? }.0))
+        .collect::<Result<Vec<_>>>()?;
     let settings = Settings {
         width,
         moves,
+        matched,
         multipv: req.multipv,
         threads,
         seed: req.seed,
@@ -970,6 +983,7 @@ fn classical(
         // A width the user named is kept.
         widen: req.width.is_none(),
         summaries: req.summaries,
+        behind,
         ..Settings::default()
     };
     let limits = Limits { stop: flag, until, leader_worlds: req.worlds, threshold_z: req.threshold_z };
@@ -1775,7 +1789,7 @@ impl Engine {
             let listed = moves.clone();
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _ordinary = clock::Prompt::ordinary();
-                classical(&data, &pos, &req, moves, width, model, threads, &flag, start, None, &mut answer)
+                classical(&data, &pos, &req, moves, width, model, threads, &flag, start, None, false, &mut answer)
             }));
             let failed = match ran {
                 Ok(Ok(_)) => None,
@@ -1857,7 +1871,7 @@ fn conditional_turn(data: &Data, pos: &Position, until: Instant, seed: u64, thre
             published::post(&view, Leader { action: l.action, score: l.score, source: "analysis", rounds: r.level as u64, samples: l.worlds, mean: l.win, proven: false });
         }
     };
-    let r = classical(data, pos, &req, Vec::new(), 64, model, threads, &answered, Instant::now(), Some(until), &mut post)?;
+    let r = classical(data, pos, &req, Vec::new(), 64, model, threads, &answered, Instant::now(), Some(until), false, &mut post)?;
     let l = &r.lines[0];
     Ok((l.action, l.score, (l.worlds > 0).then(|| conditional_trace(&r))))
 }
@@ -1904,15 +1918,11 @@ pub struct Options {
     pub rest: Vec<String>,
 }
 
-fn default_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 64) / 2
-}
-
 /// Read the shared flags. Anything else is a usage error, except for
 /// `analyze`, which reads its own flags from `rest`.
 pub fn options(args: &[String], own_flags: bool) -> Result<Options> {
     let mut o = Options {
-        data: None, lexicon: "NWL23".into(), threads: default_threads().max(1),
+        data: None, lexicon: "NWL23".into(), threads: cores::default_threads(),
         rack_model: RackBelief::searched_default(),
         player: CHAMPION.into(), rest: Vec::new(),
     };

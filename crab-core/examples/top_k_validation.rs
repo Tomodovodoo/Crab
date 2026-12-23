@@ -2,7 +2,7 @@
 use crab_core::{
     klv::Klv,
     movegen::{Action, Kwg, Prepared, best::Best, generate, tiles_left, words},
-    player::leave_term,
+    player::static_term,
     referee::DISTRIBUTION,
     warm,
 };
@@ -45,7 +45,7 @@ fn main() {
                 }
                 rem
             });
-            let term = leave_term(&klv, other.as_ref());
+            let term = static_term(klv.statics(bag), other.as_ref());
             let start = Instant::now();
             let prepared = Prepared::new(&kwg, &r.board);
             let prep = start.elapsed();

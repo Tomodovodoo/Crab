@@ -643,7 +643,8 @@ pub struct Law {
 }
 
 /// Normalized step log probabilities keyed by the canonical prefix, in
-/// shards so search threads rarely wait on each other.
+/// shards so search threads rarely meet. They never wait on each other: on a
+/// full machine the thread that holds a shard may not run for seconds.
 #[derive(Clone)]
 struct Prefixes(std::sync::Arc<[std::sync::RwLock<std::collections::HashMap<Rack, [f64; 27]>>; SHARDS]>);
 const SHARDS: usize = 16;
@@ -659,12 +660,15 @@ impl Prefixes {
     }
     fn get_or(&self, acc: &Rack, f: impl FnOnce() -> [f64; 27]) -> [f64; 27] {
         let shard = &self.0[Self::shard(acc)];
-        if let Some(lp) = shard.read().unwrap().get(acc) {
+        if let Ok(map) = shard.try_read()
+            && let Some(lp) = map.get(acc)
+        {
             return *lp;
         }
         let lp = f();
-        let mut map = shard.write().unwrap();
-        if map.len() < SHARD_ENTRIES {
+        if let Ok(mut map) = shard.try_write()
+            && map.len() < SHARD_ENTRIES
+        {
             map.insert(*acc, lp);
         }
         lp

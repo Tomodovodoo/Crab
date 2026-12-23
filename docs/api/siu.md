@@ -14,12 +14,12 @@ adds starts with `x-crab-` (`X-Crab-` for options).
 
 ```
 > siu
-< id name Crab 0.1.1
+< id name Crab 0.2.0
 < id author Crab authors
 < id protocol siu 0.3
 < capability gen sim infer endgame peg auto stream stop seed top
 < results heatmap scores lanes followups tiles leave leaves leavetiles outcomes pegtiles
-< option name Threads type spin default <half the logical processors> min 1 max 256
+< option name Threads type spin default <one a core> min 1 max 256
 < option name DataPath type string default <empty>
 < option name EndgameHash type spin default 80 min 1 max 65536
 < option name Lexicon type string default NWL23
@@ -112,7 +112,7 @@ pre-endgame ([Results](#results)).
 | `EndgameHash` | 1–65536 declared | Any value is accepted, unchecked. Crab sizes its own tables, so a value gets `info string ignored option endgamehash` |
 | `FullRacks` | `true`, `false` (also `1`/`0`, `on`/`off`, `yes`/`no`) | Macondo's option: the opponent holds a full rack of unknown tiles, which is always Crab's model. A false value gets `info string ignored option fullracks`; any other spelling gets `bad-option` |
 | `X-Crab-RackModel` | `uniform`, `bayesian`, `bayesian:<T>`, `racknet` | How sampled worlds deal the opponent's rack ([cli.md](cli.md#rack-models)). `<T>` is a plain decimal (`3`, `0.5`, `.5`); any other spelling, such as `1e2`, `+3` or `3.`, gets `bad-option` and leaves the setting unchanged. `racknet` is the learned rack model. Crab downloads its V2 file on first use and has a small V1 model built in. Both need NWL23 as Crab downloads it, or the NWL23 files of Macondo or MAGPIE |
-| `X-Crab-Engine` | `crab-deep-v2`, `crab-deep-hybrid` | The player for `go auto` and for analysis at bag 8 and above. The hybrid needs a CUDA build and its verified weights |
+| `X-Crab-Engine` | `crab-deep-v2`, `crab-deep-hybrid` (also `v2`/`cpu`, `hybrid`/`gpu`) | The player for `go auto` and for analysis at bag 8 and above. Declared as a `combo` option for hosts with an engine-option UI. The hybrid needs a CUDA build and its verified weights |
 | `X-Crab-Opp-Kept`, `X-Crab-Opp-Drawn`, `X-Crab-Opp-Known` | up to seven tiles, `A`–`Z` in any case and `?`, `.` or `_` for a blank | Pin tiles of the opponent's rack: kept through their last move, drawn after it, or held either way ([cli.md](cli.md#opponent-tiles)). They need a position (`no-position` otherwise) and apply to it; a new `position` clears all three. An empty value or `<empty>` unpins. Pins that do not fit get `bad-position opponent-pins: …` and change nothing. While the bag holds tiles, `go sim` and `go auto` on a position with known opponent tiles write `info string x-crab-opp-rack <display>` after `info string x-crab-known-opponent-tiles conditioned: …`. `go gen` writes neither line, `go infer` refuses the position with `cannot-infer opponent-tiles-known`, and `go endgame` (an empty bag) shows nothing |
 
 These options are accepted with `info string ignored option <name>`, so that
@@ -271,7 +271,7 @@ at this bag.
 every `x-crab-interval`, then once more after the status line:
 
 ```
-info progress time <ms> nodes <n> nps <n> iters <n> wp <x> eq <x> best <m> x-crab-level <k> [x-crab-nodecap <n>]
+info progress time <ms> nodes <n> nps <n> iters <n> wp <x> eq <x> best <m> x-crab-moves <n> x-crab-plies <n> x-crab-replies <n> x-crab-deals <n> x-crab-level <k> [x-crab-nodecap <n>]
 info sim move <m> score <n> leave <tiles> wp <x> wpse <x> eq <x> eqse <x> x-crab-spread <x> iters <n> x-crab-gapse <x> x-crab-level <k> [x-crab-unvalued 1] [endgames <n> x-crab-endgamesproved <n>] [ply<k>score <x> ply<k>sd <x> ply<k>bingo <x> ply<k>iters <n> ...]
 info sim status <iterations|movetime|threshold|stop|exact> iters <n> rollouts <n> time <ms> threads <n> x-crab-level <k>
 ```
@@ -283,15 +283,26 @@ info sim status <iterations|movetime|threshold|stop|exact> iters <n> rollouts <n
 | `iters` | Worlds this move was valued on, all levels together; at bags 1 to 4 the opponent's racks priced. `rollouts` on the status line, and `nodes` on the progress line, are the sum over every move |
 | `x-crab-unvalued 1` | No world has valued this move yet: its `wp` and `eq` are the static fallback (50 and its static equity), placeholders and not estimates |
 | `x-crab-spread` | The mover's expected final spread: the spread now plus `eq` |
-| `x-crab-gapse` | Standard error of the paired difference in win % to the leader (0 for the leader), counting what `wpse` counts. The first line keeps its place until another leads it by one paired sampling error, so a line below it can show a slightly higher `wp` |
+| `x-crab-gapse` | Standard error of the paired difference in win % to the leader (0 for the leader), counting what `wpse` counts. The first line keeps its place until another leads it by one paired sampling error (at bags 5 to 14 by 0.5, if that is less), so a line below it can show a slightly higher `wp` |
 | `x-crab-level` | The deepest analysis level the leader has worlds at ([how it deepens](../architecture.md#analysis-without-a-time-limit)); at bags 1 to 4 the passes the solver finished |
-| `ply<k>score`, `ply<k>sd`, `ply<k>bingo`, `ply<k>iters` | For each ply k after the move (1 is the opponent's reply) that any of its rollouts reached, up to ply 8: the mean score of the move made there, its sample standard deviation, the share of bingos in %, and how many of the move's `iters` rollouts reached it. They cover the same worlds as `iters`. At level 0 of bags 8 and up a rollout's plies are its replies (five at the default six plies, `depth` of them with `depth`). In whole games, and wherever a rollout empties the bag, its plies end at the move that empties it: the endgame after it, solved or played out, counts no ply, so no `ply<k>searched` is written. A move whose rollouts end the game sooner reaches fewer plies. The solver of bags 1 to 4 writes none |
+| `x-crab-moves`, `x-crab-plies`, `x-crab-replies`, `x-crab-deals` | How far the analysis has gone, all of which grows for as long as it runs: the moves with worlds of their own, the longest line the leader was judged on (0: to the end of the game), and where a reply was searched the most replies tried and the most deals for one of them (0 while replies are static) |
+| `ply<k>score`, `ply<k>sd`, `ply<k>bingo`, `ply<k>iters` | For each ply k after the move (1 is the opponent's reply) that any of its rollouts reached, up to ply 8: the mean score of the move made there, its sample standard deviation, the share of bingos in %, and how many of the move's `iters` rollouts reached it. They cover the level-0 worlds among `iters`. At level 0 of bags 8 and up a rollout's plies are its replies (five at the default six plies, `depth` of them with `depth`). Where a rollout empties the bag, its plies end at the move that empties it: the endgame after it counts no ply, so no `ply<k>searched` is written. A move whose rollouts end the game sooner reaches fewer plies. The searches of bags 1 to 7 write none, unless a depth, a level, `iterations` or a `stopcondition` asks for rollouts |
 | `endgames`, `x-crab-endgamesproved` | Rollouts whose endgame was searched under a node cap (levels 1 and up); of those, how many had their win, draw or loss proved. The others were played out with static moves. At bags 1 to 4 the opponent's racks priced, and how many of them the proved part of the result amounts to. Neither count makes a value or the ranking exact |
 
 When the provenance says `x-crab-search=crab-deep-hybrid`, `x-crab-level 0` is
-the classical opening and `x-crab-level 1` the net's own search. At level 1
+the classical opening and `x-crab-level 1` the net's own search. An analysis
+that may take 20 seconds or more goes on without an end once its leading
+moves are steady, or after 20 seconds: the classical analysis then runs beside
+the net, every value is both judges' word, and the net judges moves in more and
+more ways ([how](../architecture.md#analysis-without-a-time-limit)).
+`x-crab-level` is 2 or more there: the number of ways the leader has been judged
+in, which keeps rising. The list can grow to every legal move. At level 1
 `iters` is the worlds the net valued the move on, and `iterations` limits
-those; `rollouts` and `nodes` sum over every move and both levels. Each line's
+those. From level 2 on it is the worlds of all ways and of the classical
+analysis together. `rollouts` and `nodes` sum over every move and all levels.
+`endgames` and `x-crab-endgamesproved` count the classical analysis's. `wpse`
+and `x-crab-gapse` include how far the judges may be from the truth, so they
+shrink as more ways are tried and never reach zero. Each line's
 `wp` is the leader's less the paired gap, so the order and the values agree. A
 rival takes the first place once it leads by 0.2 or by one standard error,
 whichever is less. `eq` is the spread at the rollout's horizon with leave
@@ -300,7 +311,7 @@ values, as in the classical analysis: the net itself values win % only.
 The hybrid's first player build usually takes a few seconds after the first
 `position`. Analysis, `stop` and `isready` are answered throughout.
 
-At level 1 the hybrid writes no `ply<k>` keys, and keeps no summary for
+From level 1 on the hybrid writes no `ply<k>` keys, and keeps no summary for
 `result` queries.
 
 **endgame.** `info progress time <ms> nodes <n> nps <n> depth <d> spread <n>
@@ -676,7 +687,7 @@ SIU leaves these to the engine:
   `iterations`, `stopcondition` or `depth` it samples worlds there too.
   `x-crab-ranking proved` (bag 0) says the ranking is exact. `go peg` counts
   orderings of the bag ([Peg](#peg)).
-- **Threads** default to half the logical processors.
+- **Threads** default to one a core, or all cores but one where a core runs one thread.
 - **End of input** acts like `quit`, except that a search with a limit runs
   to its limit and writes its `bestmove` first.
 

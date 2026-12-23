@@ -168,7 +168,7 @@ pub fn run(lex: &Kwg, klv: &Klv, threads: usize, scale: usize, mut report: impl 
         }
         emit(Workload { name: "movegen", positions: n, work, unit: "moves", signature: h.finish(), elapsed: start.elapsed() });
     }
-    // crab-deep-v2's D4/D6 rollouts on the native screen field at bags 15+.
+    // crab-deep-v2's rollouts on the screen's field and deals at bags 15+.
     {
         let (mut h, mut work, mut n) = (Fnv::default(), 0, 0);
         let start = Instant::now();
@@ -181,7 +181,7 @@ pub fn run(lex: &Kwg, klv: &Klv, threads: usize, scale: usize, mut report: impl 
                     .take(32 * scale)
                     .collect();
                 for chunk in deals.chunks(32) {
-                    let prices = control::prices(lex, klv, &v, &field, chunk, &pool, until, control::Stage::Search)
+                    let prices = control::prices(lex, klv, &v, &field, chunk, &pool, until, control::Stage::Screen)
                         .expect("unbounded controls");
                     work += prices.len() as u64;
                     for p in prices {

@@ -1,6 +1,6 @@
 use super::{Candidate, Prepared, Rng, State, View, best};
-use crate::movegen::words::CommonReplies;
-use std::collections::HashMap;
+use crate::movegen::words::Replies;
+use rollout::{Rollouts, Steer};
 
 pub(super) fn next_deal<'a>(rng: &mut Rng, tiles: &'a mut [u8], held: usize) -> (crate::Rack, &'a [u8], u64) {
     crate::profile_scope!(Draw);
@@ -115,8 +115,11 @@ pub mod joint;
 pub mod greedy;
 pub mod top_two;
 pub mod inject;
+pub mod judges;
 pub mod prior;
+mod line;
 mod refills;
+mod rollout;
 /// One common physical deal per round. A round contributes only when every
 /// surviving candidate has a native settlement or a complete D3 prediction.
 pub fn search_d3(
@@ -304,6 +307,8 @@ pub enum StopReason {
     Separated,
     /// More worlds would not pay: see [`prior::STAKE`].
     Settled,
+    /// The last moves are played on: see [`super::finalists`].
+    HandedOver,
 }
 
 pub struct Cut {
@@ -311,26 +316,31 @@ pub struct Cut {
     pub rounds: u64,
     pub elapsed: std::time::Duration,
     /// Bit i is set while static shortlist entry i remains in the race.
-    pub survivors: u64,
+    pub survivors: u128,
 }
 
-/// Native 64-candidate race, timed from before root admission.
+/// Native race of up to 128 moves, timed from before root admission.
 pub struct RaceTrace {
     pub stop: StopReason,
     pub elapsed: std::time::Duration,
     pub cuts: Vec<Cut>,
     /// World weighting under a live SNIS belief.
     pub snis: Option<crate::belief::snis::Report>,
+    /// The standard error of the leader's gap to the runner-up.
+    pub gap_se: f64,
+    /// The moves played on at the end of the turn, best first.
+    pub finalists: Vec<super::finalists::Finalist>,
     start: std::time::Instant,
+    /// Set where the turn may end with [`super::finalists`].
+    turn: Option<super::finalists::Turn>,
     /// `go peg`'s stop: no wave starts once it is set. None in play.
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl RaceTrace {
     fn cut(&mut self, halving: bool, rounds: u64, active: &[bool]) {
-        let survivors = active.iter().enumerate().fold(0, |bits, (i, &on)| {
-            bits | (u64::from(on) << i)
-        });
+        debug_assert!(active.len() <= 128, "a cut has a bit for each of 128 moves");
+        let survivors = active.iter().enumerate().fold(0, |bits, (i, &on)| bits | (u128::from(on) << i));
         self.cuts.push(Cut { halving, rounds, elapsed: self.start.elapsed(), survivors });
     }
 }
@@ -412,6 +422,8 @@ pub struct PipelineTiming {
     /// Consecutive common deals in the final stage that required no device rows.
     pub trailing_free_worlds: std::sync::atomic::AtomicU64,
     pub free_world_limit: std::sync::atomic::AtomicU64,
+    /// The bits of the standard error of the leader's gap to the runner-up.
+    pub gap_se: std::sync::atomic::AtomicU64,
     /// Branches that reached a selective-extension cutoff, and those extended.
     pub extension_eligible: std::sync::atomic::AtomicU64,
     pub extension_taken: std::sync::atomic::AtomicU64,
@@ -485,6 +497,8 @@ enum Branch<T> {
     Settled(f64, bool),
     Empty(f64, bool),
     Cutoff(T, f64),
+    /// A cutoff that both engines judge (`greedy::Valuation::BothJudges`).
+    Judged(T, judges::Seen),
 }
 
 fn race<T: Send>(
@@ -551,9 +565,12 @@ fn race<T: Send>(
     } else {
         None
     };
-    let reply_map = match &evaluation {
-        Evaluation::ReplyMap(map) => Some(*map),
-        _ => allocator.and_then(|(options, _)| options.replies),
+    let steer = match &evaluation {
+        Evaluation::SearchedAfterboards(replies) => Steer::Searched(*replies),
+        Evaluation::FirstReply(reply) => Steer::First(*reply),
+        Evaluation::Prefetched(p) => Steer::Prefetched(*p),
+        Evaluation::ReplyMap(map) => Steer::Map(map),
+        _ => allocator.and_then(|(options, _)| options.replies).map_or(Steer::Static, Steer::Map),
     };
     let native = native || matches!(evaluation, Evaluation::ReplyMap(_))
         || (allocator.is_some() && pipeline.is_none());
@@ -567,6 +584,10 @@ fn race<T: Send>(
         return super::Choice { action: candidates[0].action, score: candidates[0].score, candidates,
             rounds: 0, challenge: None, belief: None };
     }
+    // A clocked race that leaves the rollouts to others has little to do, and
+    // on a full machine they must not wait for it, nor its caller at the end.
+    let _ahead = (native && allocator.is_none() && pipeline.is_none() && max_rounds == u64::MAX && workers.current_thread_index().is_none())
+        .then(super::crew::Ahead::of_the_rest);
     let sampled = matches!(evaluation, Evaluation::SampledResidual);
     // Timed search may eliminate a move. Fixed-work requests promise every
     // admitted move the full set of common worlds, even after the first look.
@@ -579,20 +600,6 @@ fn race<T: Send>(
         "known opponent tiles need the uniform dealer");
     let mut dealer = Dealer::new(view, seed, known_opponent);
     assert!(root_belief.is_none() || (pipeline.is_some() && known_opponent.is_none()));
-    let prepared = Prepared::new(kwg, &view.board);
-    // All deals for a candidate have the same public afterboard.
-    let afterboards: Vec<_> = candidates
-        .iter()
-        .map(|c| {
-            let mut board = view.board;
-            let mut child = prepared.clone();
-            let dirty = match c.action {
-                crate::movegen::Action::Place(slots) => State::place(kwg, &mut board, &mut child, &slots),
-                _ => crate::lanes::LaneSet::default(),
-            };
-            (board, child, c.action.consumed(), dirty)
-        })
-        .collect();
     let bag_size = dealer.bag_size();
     let reuse_refills = matches!(evaluation, Evaluation::CachedRefills | Evaluation::FixedPrunedNative)
         || (!prune && matches!(evaluation, Evaluation::Native { .. } | Evaluation::Kept(_)));
@@ -636,18 +643,165 @@ fn race<T: Send>(
     };
     let mut next_cut = if halving { stage_end(k) } else { until };
     let mut stage_start = 0;
+    let mut rollouts = Rollouts::new(kwg, klv, view, &candidates, seed, plies, steer);
+    // How many tiles a move draws then leaves the other seat's next tiles as
+    // they are, and gaps between moves vary 17% less (SEAT-DRAWS.md). Fixed
+    // work keeps the draws its records were made with.
+    // So do the kinds that add values worked out with those draws.
+    rollouts.seat_draws = match &evaluation {
+        Evaluation::SeatDraws => true,
+        Evaluation::Native { .. } | Evaluation::Kept(_) => statics.is_some() && bag_size >= 8,
+        _ => false,
+    };
+    rollouts.weights = state_weights.copied();
+    rollouts.own_curve = own_curve;
+    let both_judge = matches!(valuation, Some(greedy::Valuation::BothJudges));
+    // From fewer tiles too many lines have the root move itself empty the
+    // bag, and the curve leans against those by 4.6 points of 100.
+    rollouts.ends_empty = (native && state_weights.is_none() || both_judge) && bag_size >= 8;
+    rollouts.history = valuation.is_some();
+    rollouts.public_afterboard = public_afterboard;
     let mut rows = Vec::with_capacity(batch_size);
     let mut slots = Vec::with_capacity(batch_size);
     let mut mp = Vec::with_capacity(batch_size);
     let cancelled = |t: &Option<&mut RaceTrace>| {
         t.as_ref().and_then(|t| t.cancel.as_ref()).is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) || super::published::answered()
     };
-    while rounds < max_rounds && (allocator.is_some() || Instant::now() < until) && !cancelled(&trace) {
+    // Plays move `i` in world `number`. None once the time is up.
+    let play_deal = |deal: &greedy::Deal, number: u64, i: usize, until: Instant, replies: Option<&mut Replies>| {
+        let end = rollouts.play(deal, number, None, i, until, || Instant::now() >= until, replies)?;
+        let native_mp = rollouts.value(&end);
+        let use_model = deal.3;
+        let rollout::End { state, kept, mut draws, history, last, base } = end;
+        let native_mp = match valuation {
+            Some(greedy::Valuation::NativeReference { total_plies }) if total_plies > plies => {
+                state.clone().finish_rollout(klv, kept, &mut draws, total_plies - plies,
+                    Some(until), None, super::FixedObjective::WinCurve { ends_empty: false })?
+            }
+            _ => native_mp,
+        };
+        let bypass_empty = state.bag.is_empty() && !valuation.is_some_and(|v| v.scores_empty());
+        Some(if valuation.is_some() && !state.terminal && bypass_empty {
+            let proved = match valuation {
+                Some(greedy::Valuation::Model { empty_nodes }) if empty_nodes > 0 => {
+                    super::endgame::solve_match_capped(kwg, &state.reply_view(), until, empty_nodes).outcome
+                }
+                _ => None,
+            };
+            let mp = proved.map(|order| match order {
+                std::cmp::Ordering::Equal => 0.5,
+                _ => f64::from((order.is_gt() == (state.turn == 0)) as u8),
+            });
+            Branch::Empty(mp.unwrap_or(native_mp), mp.is_some())
+        } else if !use_model || state.terminal || bypass_empty {
+            Branch::Settled(native_mp, state.terminal)
+        } else {
+            // The net reads the formula it was trained with.
+            let read = if both_judge { super::match_expectation::value(base, state.bag.len(), state.turn, false) } else { native_mp };
+            match encode(&state, kept, base, last, read, history) {
+                Some(row) if both_judge => {
+                    let own = if state.bag.is_empty() { native_mp } else { state.match_points(klv, &kept) };
+                    Branch::Judged(row, judges::Seen { own, share: judges::curve_share(state.bag.len()), ours: state.turn == 1 })
+                }
+                Some(row) => Branch::Cutoff(row, native_mp),
+                None => Branch::Settled(native_mp, false),
+            }
+        })
+    };
+    // Two searches keep a stream of their own.
+    let streamed = allocator.is_some() || pipeline.is_some();
+    if rounds >= max_rounds || (allocator.is_none() && Instant::now() >= until) || cancelled(&trace) {
+        // There is no time to play anything.
+    } else if let Some((options, receipt)) = allocator {
+        let mut scored = candidates.clone();
+        let deal = || {
+            let (rack, bag, seed) = dealer.root_world(view, root_belief);
+            (rack, bag, seed, !native)
+        };
+        let fallback_timing = PipelineTiming::default();
+        let result = greedy::run_top_two(pipeline.as_deref_mut(), &mut scored,
+            max_rounds, batch_size, workers, until, options, timing.unwrap_or(&fallback_timing),
+            deal, |deal, i, deadline, cache| play_deal(deal, 0, i, deadline, Some(cache)));
+        match result {
+            Ok(mut report) => {
+                if let (Some(indices), Some(pair)) = (&original_indices, &mut report.closest_rival) {
+                    pair.winner = indices[pair.winner];
+                    pair.rival = indices[pair.rival];
+                }
+                rounds = report.full_deals + report.pair_deals;
+                candidates = scored;
+                receipt.set(report).expect("one allocator receipt per search");
+            }
+            Err(e) => pipeline.as_deref_mut().expect("only the leaf scorer is fallible").error = Some(e),
+        }
+    } else if let Some(pipe) = pipeline.as_deref_mut() {
+        let mut scored = candidates.clone();
+        let stopping = (prune && pipe.paired_stopping).then_some(&mut pairs);
+        let leaf_cap = match evaluation { Evaluation::FixedHalving(cap) => Some(cap), _ => None };
+        let pack = plies == 6 && (8..=14).contains(&bag_size);
+        let rollout = |deal: &greedy::Deal, i, deadline, cache: &mut Replies| play_deal(deal, 0, i, deadline, Some(cache));
+        let stream_weigher = root_belief.and_then(|b| b.weigher(kwg, klv, crate::belief::snis::threads()));
+        let result = match &stream_weigher {
+            None => {
+                let deal = || {
+                    let (rack, bag, seed) = dealer.root_world(view, root_belief);
+                    (rack, bag, seed, true)
+                };
+                pipe.run(&mut scored, &mut active, max_rounds, leaf_cap, batch_size, pack, workers,
+                    until, timing.unwrap(), stopping, statics.as_ref(), None, deal, rollout)
+            }
+            Some(w) => {
+                // Draws are traced in deal order; each new leave is
+                // scored on the background pool as it is drawn, and a
+                // stage's worlds take their weights at its end.
+                let traces = std::sync::Mutex::new(Vec::new());
+                let mut snis = greedy::Snis { weigher: w, traces: &traces, book: w.book(),
+                    weighted: vec![crate::belief::snis::Weighted::default(); k] };
+                // Each new leave is scored in the background as it is
+                // drawn; the stream records the wait at its join.
+                let result = w.stream(until, |score| {
+                    let deal = || {
+                        let ((rack, bag, seed), t) = dealer.root_world_traced(view, root_belief);
+                        if t.scored {
+                            score(&t.leave);
+                        }
+                        traces.lock().expect("snis traces").push(t);
+                        (rack, bag, seed, true)
+                    };
+                    pipe.run(&mut scored, &mut active, max_rounds, leaf_cap, batch_size, pack, workers,
+                        until, timing.unwrap(), stopping, statics.as_ref(), Some(&mut snis), deal, rollout)
+                });
+                trust = prior::trust(&snis.book);
+                pipe.snis = Some(crate::belief::snis::Report::of(&snis.book, w));
+                result
+            }
+        };
+        match result {
+            Ok(n) => { candidates = scored; rounds = n; }
+            Err(e) => pipe.error = Some(e),
+        }
+    }
+    let native_world = |dealer: &mut Dealer| {
+        let before = dealer.rng.clone();
+        let ((rack, bag, common), trace) = if let Evaluation::Kept(deals) = &evaluation {
+            let (deal, trace) = deals.sample_traced(dealer.rng.next());
+            (deal.rollout(), trace)
+        } else {
+            dealer.root_world_traced(view, None)
+        };
+        // Every sibling in a world gets the same policy.
+        let menu = match &evaluation {
+            Evaluation::Prefetched(p) => p.menu(&rack),
+            _ => None,
+        };
+        line::World { deal: (rack, bag, common, false), trace, menu, before }
+    };
+    // Which refills to play depends on every value so far.
+    let deal_ahead = refills.is_none();
+    let mut waves = |mut line: Option<line::Line<'_>>| while rounds < max_rounds && Instant::now() < until && !cancelled(&trace) {
         let wave_start = Instant::now();
         let active_count = active.iter().filter(|&&on| on).count();
-        let width = if pipeline.is_some() || allocator.is_some() {
-            0 // The device pipeline draws common worlds continuously inside each stage.
-        } else if rounds == 0 {
+        let width = if rounds == 0 {
             1
         } else {
             let next_look = 24 * ((rounds / 24 + 1u64).next_power_of_two());
@@ -672,315 +826,85 @@ fn race<T: Send>(
             });
             p.wave(rounds + width, mask);
         }
-        let mut worlds = Vec::new();
-        let mut traces = Vec::new();
-        for _ in 0..width {
-            let inferred = match &evaluation {
-                Evaluation::SearchedAfterboards(replies) => replies.belief.and_then(|b| b.sample(&mut dealer.rng)),
-                _ => None,
-            };
-            let (rack, bag, common) = if let Evaluation::Kept(deals) = &evaluation {
-                let (deal, traced) = deals.sample_traced(dealer.rng.next());
-                traces.push(traced);
-                deal.rollout()
-            } else if let Some(rack) = inferred {
-                assert_eq!(super::count(&rack), view.opponent_rack_size);
-                (rack, super::draw_bag(&view.unseen, &rack, &mut dealer.rng), dealer.rng.next())
-            } else {
-                let (rack, bag, common) = dealer.next();
-                (rack, super::DrawBag::new(bag), common)
-            };
-            // A separate stream makes the common routing coin independent of the deal.
-            let use_model = !native && (!sampled || routing.below(4) == 0);
-            worlds.push((rack, bag, common, use_model));
-        }
-        // Freeze routing for the entire physical deal before workers start.
-        // Every eligible sibling gets the same policy if a menu arrives mid-wave.
-        let menus = match &evaluation {
-            Evaluation::Prefetched(p) => worlds.iter().map(|w| p.menu(&w.0)).collect::<Vec<_>>(),
-            _ => Vec::new(),
-        };
-        let play_deal = |deal: &greedy::Deal, w: usize, i: usize, until: Instant, mut replies: Option<&mut HashMap<crate::Rack, CommonReplies>>| {
-            crate::profile_scope!(Tree);
-            let (rack, bag, common, use_model) = deal;
-            let c = &candidates[i];
-            let (board, prepared, used, dirty) = &afterboards[i];
-            let mut state = State {
-                kwg,
-                board: *board,
-                prepared: prepared.clone(),
-                racks: [view.rack, *rack],
-                bag: *bag,
-                scores: view.scores,
-                turn: 0,
-                scoreless: view.scoreless,
-                terminal: false,
-            };
-            let mut draws = Rng::new(*common);
-            let mut kept = [[0; 27]; 2];
-            kept[0] = state.advance(c.action, c.score, *used, &mut draws);
-            let mut history = greedy::BranchHistory::default();
-            if valuation.is_some() {
-                history.push(0, c.action, c.score);
-            }
-            let mut last = None;
-            // Inner re-deals use an ordinal stream. Never seed a public reply
-            // from a private refill, bag permutation or exchange stream.
-            let mut policy_seeds = Rng::new((seed ^ 0x40c309d4deaf9ef5).wrapping_add(rounds + w as u64));
-            // Every cached board descends from this turn's root. The union of
-            // its edits and ours covers every lane that can differ, at any ply.
-            let mut changed = dirty.0;
-            for ply in 1..plies {
-                if Instant::now() >= until {
-                    return None;
-                }
-                if state.terminal {
-                    break;
-                }
-                // Root seat already drew from the back. Reorient on each handoff,
-                // including a pass. Uniform insertion after an exchange is unchanged.
-                if matches!(evaluation, Evaluation::SeatDraws) {
-                    state.bag.reverse();
-                }
-                let supplied = if let Evaluation::SearchedAfterboards(replies) = &evaluation
-                    && !state.bag.is_empty()
-                    && !matches!(replies.policy, super::midgame::ReplySearch::Static)
-                {
-                    Some(super::midgame::decision(kwg, klv, &state.reply_view(),
-                        policy_seeds.next(), until, replies.policy)?)
-                } else if ply == 1 && state.bag.len() >= 8 && state.scoreless < 5 {
-                    match &evaluation {
-                        Evaluation::FirstReply(reply) => Some(reply(
-                            i, &state.prepared, &state.racks[state.turn], state.bag.len(),
-                        )),
-                        Evaluation::Prefetched(p) => menus[w].as_ref().and_then(|m| m[i]).map(|(action, score, changed)| {
-                            p.consumed(changed);
-                            (action, score)
-                        }),
-                        _ => None,
-                    }
-                } else { None };
-                let (a, s) = crate::profiled!(Replies, match supplied {
-                    Some(mv) => mv,
-                    _ if let Some(plane) = reply_map.and_then(|map| map.at(
-                        state.scores[state.turn] - state.scores[1 - state.turn], state.bag.len(),
-                    )) => {
-                        let rack = &state.racks[state.turn];
-                        let winner = if let Some(cache) = replies.as_deref_mut() {
-                            cache.entry(*rack).or_insert_with(|| CommonReplies::new(rack, klv))
-                                .best_mapped(&state.prepared, state.bag.len(), plane)
-                        } else {
-                            CommonReplies::new(rack, klv).best_mapped(&state.prepared, state.bag.len(), plane)
-                        };
-                        (winner.action, winner.score)
-                    }
-                    _ if !state.bag.is_empty() && let Some(cache) = replies.as_deref_mut() => {
-                        let rack = &state.racks[state.turn];
-                        let cache = cache.entry(*rack)
-                            .or_insert_with(|| CommonReplies::new(rack, klv));
-                        let winner = cache.best(&state.prepared, state.bag.len(), changed);
-                        #[cfg(test)]
-                        assert_eq!((winner.action, winner.score), best(kwg, klv, &state));
-                        (winner.action, winner.score)
-                    }
-                    _ => best(kwg, klv, &state),
-                });
-                if public_afterboard
-                    && ply + 1 == plies
-                    && state.bag.len() >= 8
-                    && state.scoreless < 5
-                {
-                    last = Some((state.reply_view(), a, s));
-                }
-                let seat = state.turn;
-                if valuation.is_some() { history.push(seat, a, s); }
-                kept[seat] = if ply + 1 == plies && !use_model {
-                    if state_weights.is_some() && let crate::movegen::Action::Place(slots) = a {
-                        for (square, tile) in crate::lanes::placed_tiles(&slots) {
-                            state.board[square] = tile;
-                        }
-                    }
-                    state.advance(a, s, a.consumed(), &mut draws)
-                } else {
-                    if let crate::movegen::Action::Place(slots) = a {
-                        changed |= State::place(kwg, &mut state.board, &mut state.prepared, &slots).0;
-                    }
-                    state.advance(a, s, a.consumed(), &mut draws)
-                };
-            }
-            let base = state.value(klv, 0, &kept);
-            let native_mp = match state_weights {
-                Some(weights) if !state.terminal => {
-                    debug_assert_eq!(state.turn, 0);
-                    let x = super::match_expectation::state_features(base, state.bag.len(),
-                        &state.racks[0], &state.racks[1], &state.board);
-                    let odds: f64 = x.iter().zip(weights).map(|(a, b)| a * b).sum();
-                    1. / (1. + (-odds).exp())
-                }
-                _ if own_curve => state.match_points(klv, &kept),
-                _ => super::match_expectation::value(base, state.bag.len(), state.turn, state.terminal),
-            };
-            let native_mp = match valuation {
-                Some(greedy::Valuation::NativeReference { total_plies }) if total_plies > plies => {
-                    state.clone().finish_rollout(klv, kept, &mut draws, total_plies - plies,
-                        Some(until), None, super::FixedObjective::WinCurve)?
-                }
-                _ => native_mp,
-            };
-            let bypass_empty = state.bag.is_empty()
-                && !matches!(valuation, Some(greedy::Valuation::ModelWithEmptyLeaves));
-            Some(if valuation.is_some() && !state.terminal && bypass_empty {
-                let proved = match valuation {
-                    Some(greedy::Valuation::Model { empty_nodes }) if empty_nodes > 0 => {
-                        super::endgame::solve_match_capped(kwg, &state.reply_view(), until, empty_nodes).outcome
-                    }
-                    _ => None,
-                };
-                let mp = proved.map(|order| match order {
-                    std::cmp::Ordering::Equal => 0.5,
-                    _ => f64::from((order.is_gt() == (state.turn == 0)) as u8),
-                });
-                Branch::Empty(mp.unwrap_or(native_mp), mp.is_some())
-            } else if !use_model || state.terminal || bypass_empty {
-                Branch::Settled(native_mp, state.terminal)
-            } else {
-                match encode(&state, kept, base, last, native_mp, history) {
-                    Some(row) => Branch::Cutoff(row, native_mp),
-                    None => Branch::Settled(native_mp, false),
-                }
-            })
-        };
-        if let Some((options, receipt)) = allocator {
-            let mut scored = candidates.clone();
-            let deal = || {
-                let (rack, bag, seed) = dealer.root_world(view, root_belief);
-                (rack, bag, seed, !native)
-            };
-            let fallback_timing = PipelineTiming::default();
-            let result = greedy::run_top_two(pipeline.as_deref_mut(), &mut scored,
-                max_rounds, batch_size, workers, until, options, timing.unwrap_or(&fallback_timing),
-                deal, |deal, i, deadline, cache| play_deal(deal, 0, i, deadline, Some(cache)));
-            match result {
-                Ok(mut report) => {
-                    if let (Some(indices), Some(pair)) = (&original_indices, &mut report.closest_rival) {
-                        pair.winner = indices[pair.winner];
-                        pair.rival = indices[pair.rival];
-                    }
-                    rounds = report.full_deals + report.pair_deals;
-                    candidates = scored;
-                    receipt.set(report).expect("one allocator receipt per search");
-                }
-                Err(e) => pipeline.as_deref_mut().expect("only the leaf scorer is fallible").error = Some(e),
-            }
-            break;
-        }
-        if let Some(pipe) = pipeline.as_deref_mut() {
-            let mut scored = candidates.clone();
-            let stopping = (prune && pipe.paired_stopping).then_some(&mut pairs);
-            let leaf_cap = match evaluation { Evaluation::FixedHalving(cap) => Some(cap), _ => None };
-            let pack = plies == 6 && (8..=14).contains(&bag_size);
-            let rollout = |deal: &greedy::Deal, i, deadline, cache: &mut HashMap<crate::Rack, CommonReplies>| play_deal(deal, 0, i, deadline, Some(cache));
-            let stream_weigher = root_belief.and_then(|b| b.weigher(kwg, klv, crate::belief::snis::threads()));
-            let result = match &stream_weigher {
-                None => {
-                    let deal = || {
-                        let (rack, bag, seed) = dealer.root_world(view, root_belief);
-                        (rack, bag, seed, true)
-                    };
-                    pipe.run(&mut scored, &mut active, max_rounds, leaf_cap, batch_size, pack, workers,
-                        until, timing.unwrap(), stopping, statics.as_ref(), None, deal, rollout)
-                }
-                Some(w) => {
-                    // Draws are traced in deal order; each new leave is
-                    // scored on the background pool as it is drawn, and a
-                    // stage's worlds take their weights at its end.
-                    let traces = std::sync::Mutex::new(Vec::new());
-                    let mut snis = greedy::Snis { weigher: w, traces: &traces, book: w.book(),
-                        weighted: vec![crate::belief::snis::Weighted::default(); k] };
-                    // Each new leave is scored in the background as it is
-                    // drawn; the stream records the wait at its join.
-                    let result = w.stream(until, |score| {
-                        let deal = || {
-                            let ((rack, bag, seed), t) = dealer.root_world_traced(view, root_belief);
-                            if t.scored {
-                                score(&t.leave);
-                            }
-                            traces.lock().expect("snis traces").push(t);
-                            (rack, bag, seed, true)
-                        };
-                        pipe.run(&mut scored, &mut active, max_rounds, leaf_cap, batch_size, pack, workers,
-                            until, timing.unwrap(), stopping, statics.as_ref(), Some(&mut snis), deal, rollout)
-                    });
-                    trust = prior::trust(&snis.book);
-                    pipe.snis = Some(crate::belief::snis::Report::of(&snis.book, w));
-                    result
-                }
-            };
-            match result {
-                Ok(n) => { candidates = scored; rounds = n; }
-                Err(e) => pipe.error = Some(e),
-            }
-            break;
-        }
-        let rollout = |w: usize, i, cache: Option<&mut HashMap<crate::Rack, CommonReplies>>|
-            play_deal(&worlds[w], w, i, until, cache);
-        let mut values = vec![vec![None; k]; width as usize];
-        let scheduled = refills.as_mut().map(|cache| {
-            worlds.iter().enumerate().map(|(w, (_, bag, _, _))| {
-                cache.schedule(w, bag, &active)
-            }).collect::<Vec<_>>()
-        });
-        // Build the next batch on CPU workers while this thread scores the
-        // previous batch. Keep at most one prepared batch waiting for CUDA.
         let mut neural_rows = 0u64;
         let mut terminal_rows = 0u64;
-        let mut run = || if native {
-            // Siblings share recurring racks within a chunk. Give Rayon several
-            // chunks per worker because blank racks and busy boards take longer.
-            let threads = workers.current_num_threads();
-            let groups = if threads == 1 {
-                1
-            } else {
-                (8 * threads).div_ceil(worlds.len())
+        let mut scheduled = refills.as_ref().map(|_| Vec::new());
+        let mut traces = Vec::new();
+        let mut last = false;
+        let (mut values, log_w) = if let Some(line) = &mut line {
+            let count = width as usize;
+            while line.len() < count {
+                let world = native_world(&mut dealer);
+                let some = refills.as_mut().zip(scheduled.as_mut()).map(|(cache, jobs)| {
+                    let row = cache.schedule(line.len(), &world.deal.1, &active);
+                    let arms = (0..k).filter(|&i| matches!(row[i], refills::Job::Evaluate(_))).collect();
+                    jobs.push(row);
+                    arms
+                });
+                line.push(world, some);
+            }
+            traces = line.traces(count);
+            // Worlds dealt before the posterior freezes are dealt again.
+            let ahead = if weigher.is_none() || book.frozen() { 2 * batch_size } else { 0 };
+            // This thread scores the wave's leaves while the others play. A
+            // thread of its own for that may not get to run on a full machine.
+            let mut weighed = 0;
+            let score = || {
+                while let (Some(w), Some(trace)) = (&weigher, traces.get(weighed)) {
+                    weighed += 1;
+                    if trace.scored {
+                        w.likelihood.log_psi(&trace.leave);
+                        return true;
+                    }
+                }
+                false
             };
-            let chunk = k.div_ceil(groups);
-            crate::profile_scope!(Native, WaitPool);
-            workers.install(|| {
-                values.par_iter_mut().enumerate().all(|(world, row)| {
-                    row.par_chunks_mut(chunk).enumerate().all(|(block, values)| {
-                        crate::profile_scope!(Native, Tree);
-                        let mut replies = HashMap::new();
-                        for (offset, value) in values.iter_mut().enumerate() {
-                            let arm = block * chunk + offset;
-                            if !active[arm] {
-                                continue;
-                            }
-                            if let Some(jobs) = &scheduled
-                                && !matches!(jobs[world][arm], refills::Job::Evaluate(_))
-                            {
-                                continue;
-                            }
-                            let cache = (chunk > 1).then_some(&mut replies);
-                            let Some(Branch::Settled(mp, _)) = rollout(world, arm, cache) else {
-                                return false;
-                            };
-                            *value = Some(mp);
-                        }
-                        true
-                    })
-                })
-            })
+            let complete = {
+                crate::profile_scope!(Native, WaitPool);
+                line.collect(count, ahead, || cancelled(&trace), |number| (deal_ahead && number < max_rounds).then(|| native_world(&mut dealer)), score)
+            };
+            last = !complete || Instant::now() >= until;
+            if !complete {
+                // What was played by then still counts, if it is weighed.
+                let known = if weigher.is_some() { weighed } else { count };
+                traces.truncate(line.played(known));
+                if traces.is_empty() || scheduled.is_some() {
+                    break;
+                }
+            }
+            (line.take(traces.len()), weigher.as_ref().map_or_else(Vec::new, |w| w.log_weights(&traces)))
         } else {
+            let worlds: Vec<_> = (0..width).map(|_| {
+                let inferred = match &evaluation {
+                    Evaluation::SearchedAfterboards(replies) => replies.belief.and_then(|b| b.sample(&mut dealer.rng)),
+                    _ => None,
+                };
+                let (rack, bag, common) = if let Some(rack) = inferred {
+                    assert_eq!(super::count(&rack), view.opponent_rack_size);
+                    (rack, super::draw_bag(&view.unseen, &rack, &mut dealer.rng), dealer.rng.next())
+                } else {
+                    let (rack, bag, common) = dealer.next();
+                    (rack, super::DrawBag::new(bag), common)
+                };
+                // A separate stream makes the common routing coin independent of the deal.
+                // Frozen for the whole world before workers start.
+                let use_model = !sampled || routing.below(4) == 0;
+                (rack, bag, common, use_model)
+            }).collect();
+            let rollout = |w: usize, i| play_deal(&worlds[w], rounds + w as u64, i, until, None);
+            let mut values = vec![vec![None; k]; width as usize];
+            // Build the next batch on CPU workers while this thread scores the
+            // previous batch. Keep at most one prepared batch waiting for CUDA.
             let arms: Vec<_> = (0..k).filter(|&i| active[i]).collect();
             let jobs: Vec<_> = (0..worlds.len())
                 .flat_map(|w| arms.iter().map(move |&i| (w, i)))
                 .collect();
-            workers.in_place_scope(|scope| {
+            let complete = workers.in_place_scope(|scope| {
                 let (send, recv) = std::sync::mpsc::sync_channel(1);
                 let jobs = &jobs;
                 scope.spawn(move |_| {
                     for chunk in jobs.chunks(batch_size) {
-                        let leaves: Option<Vec<_>> = timed_batch_op(timing.map(|t| &t.generation_us), || chunk.par_iter().map(|&(w, i)| rollout(w, i, None)).collect());
+                        let leaves: Option<Vec<_>> = timed_batch_op(timing.map(|t| &t.generation_us), || chunk.par_iter().map(|&(w, i)| rollout(w, i)).collect());
                         let Some(leaves) = leaves else { break };
                         let sent = timed_batch_op(timing.map(|t| &t.sender_wait_us), || send.send(leaves));
                         if sent.is_err() {
@@ -998,7 +922,7 @@ fn race<T: Send>(
                     mp.clear();
                     for ((w, i), leaf) in chunk.iter().copied().zip(leaves) {
                         match leaf {
-                            Branch::Empty(_, _) => unreachable!(),
+                            Branch::Empty(..) | Branch::Judged(..) => unreachable!(),
                             Branch::Settled(v, terminal) => {
                                 values[w][i] = Some(v);
                                 terminal_rows += u64::from(terminal);
@@ -1029,26 +953,19 @@ fn race<T: Send>(
                     }
                 }
                 true
-            })
+            });
+            if !complete || Instant::now() >= until {
+                break;
+            }
+            (values, Vec::new())
         };
-        let (complete, log_w) = match &weigher {
-            // The clock cuts the wave below at `until` whatever the work.
-            Some(w) => w.overlap(&traces, Some(until), run),
-            None => (run(), Some(Vec::new())),
-        };
-        // Weights are missing only once `until` has passed, which ends
-        // the search below as it always did.
-        let (true, Some(log_w)) = (complete, log_w) else { break };
-        if Instant::now() >= until {
-            break;
-        }
         if let Some(t) = timing {
             use std::sync::atomic::Ordering::Relaxed;
             t.committed_neural.fetch_add(neural_rows, Relaxed);
             t.committed_terminal.fetch_add(terminal_rows, Relaxed);
         }
         if native && let Some(t) = timing {
-            let evaluated = scheduled.as_ref().map_or(width * active_count as u64, |jobs| {
+            let evaluated = scheduled.as_ref().map_or((values.len() * active_count) as u64, |jobs| {
                 jobs.iter().flatten().filter(|j| matches!(j, refills::Job::Evaluate(_))).count() as u64
             });
             t.executed_native_branches.fetch_add(evaluated, std::sync::atomic::Ordering::Relaxed);
@@ -1056,17 +973,25 @@ fn race<T: Send>(
         if let (Some(cache), Some(jobs)) = (&mut refills, scheduled) {
             cache.finish(&jobs, &mut values);
         }
-        let observed = wave_start.elapsed().as_secs_f64() / (active_count * worlds.len()) as f64;
+        let observed = wave_start.elapsed().as_secs_f64() / (active_count * values.len()) as f64;
         seconds_per_branch = if rounds == 0 {
             observed
         } else {
             0.5 * (seconds_per_branch + observed)
         };
+        if let Some(line) = &mut line {
+            line.pace(seconds_per_branch);
+        }
         // Settle the wave's weights before any statistic reads them.
         let ids = weigher.as_ref().map(|_| book.record(&traces, &log_w));
         let replay = ids.is_some() && book.settle();
         if let Some(w) = &weigher {
+            let frozen = book.frozen();
             w.cap(&mut book);
+            // From here on worlds draw their leaves from the frozen posterior.
+            if book.frozen() && !frozen && let Some(before) = line.as_mut().and_then(|line| line.take_back()) {
+                dealer.rng = before;
+            }
         }
         for (n, world) in values.into_iter().enumerate() {
             rounds += 1;
@@ -1110,6 +1035,9 @@ fn race<T: Send>(
                 });
             }
         }
+        if last {
+            break;
+        }
         if statics.is_some() && k == 1 {
             if let Some(trace) = trace.as_deref_mut() {
                 trace.stop = StopReason::OnlyCandidate;
@@ -1131,6 +1059,27 @@ fn race<T: Send>(
                 let separated = |i: usize| super::race_separated(k, snis, &pairs, leader, i, look, offset);
                 if *on && i != leader && separated(i) {
                     *on = false;
+                }
+            }
+            // The rest of a longer turn goes to better worlds for its last moves.
+            if let Some(trace) = trace.as_deref_mut() && let Some(turn) = &mut trace.turn {
+                let standing = (0..k).filter(|&i| active[i]).map(|i| super::finalists::Standing {
+                    arm: i,
+                    value: value(i),
+                    noise: if i == leader { 0. } else { pairs.gap(leader, i).2.powi(2) / trust },
+                });
+                let (each, left) = ((plies - 1) as f64, until.saturating_duration_since(Instant::now()).as_secs_f64());
+                let stop = turn.look(leader, standing, rounds, each, left / seconds_per_branch * each);
+                for &i in &turn.gone {
+                    active[i] = false;
+                }
+                if let Some(stop) = stop {
+                    trace.stop = stop;
+                    trace.cut(false, rounds, &active);
+                    if let Some(w) = &weigher {
+                        w.freeze_now(&mut book);
+                    }
+                    break;
                 }
             }
             let survivors = active.iter().filter(|&&v| v).count();
@@ -1220,8 +1169,18 @@ fn race<T: Send>(
             stage_start = rounds;
             next_cut = stage_end(keep);
         }
+        if let Some(line) = &mut line {
+            line.keep(&active);
+        }
+    };
+    if streamed {
+        // Played above.
+    } else if native {
+        line::Line::open(&rollouts, k, until, workers, |line| waves(Some(line)));
+    } else {
+        waves(None);
     }
-    if let Some(trace) = trace {
+    if let Some(trace) = trace.as_deref_mut() {
         if rounds == max_rounds {
             trace.stop = StopReason::RoundLimit;
         }
@@ -1255,7 +1214,7 @@ fn race<T: Send>(
                     Evaluation::ConcurrentRoot(_) => concurrent.map_or(c.mean, |p| blended_root_mean(&c, p[i])),
                     _ => c.mean,
                 };
-                (active, estimate(i, value, c.samples, trust), c)
+                (active, estimate(i, value, c.samples, trust), c, i)
             })
             .collect();
         ranked.sort_by(|a, b| {
@@ -1271,7 +1230,16 @@ fn race<T: Send>(
                 })
                 .then_with(|| b.1.total_cmp(&a.1))
         });
-        candidates = ranked.into_iter().map(|(_, _, c)| c).collect();
+        if let [first, second, ..] = &ranked[..] && prune {
+            let se = pairs.gap(first.3, second.3).2 / trust.sqrt();
+            if let Some(t) = timing {
+                t.gap_se.store(se.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(t) = trace {
+                t.gap_se = se;
+            }
+        }
+        candidates = ranked.into_iter().map(|(_, _, c, _)| c).collect();
     }
     super::Choice {
         action: candidates[0].action,
@@ -1455,13 +1423,54 @@ pub fn search_deep_traced_with_deals(
         elapsed: Default::default(),
         cuts: Vec::new(),
         snis: None,
+        gap_se: 0.,
+        finalists: Vec::new(),
         cancel: None,
+        turn: None,
     };
-    let candidates = ranked_roots(kwg, klv, view, 64);
-    let choice = deep_field(kwg, klv, view, candidates, seed, until, max_rounds,
+    let candidates = if max_rounds == u64::MAX {
+        clocked_roots(kwg, klv, view, until.saturating_duration_since(trace.start) * workers.current_num_threads() as u32)
+    } else {
+        // The field that recorded fixed-work turns were played with.
+        ranked_roots(kwg, klv, view, 64)
+    };
+    // The search of a clocked turn ends with better worlds for its last
+    // moves. They are dealt by a rack model's read or evenly.
+    let belief = deals.map(|d| d.belief());
+    if max_rounds == u64::MAX && weights.is_none() && belief.as_ref().is_none_or(Option::is_some) {
+        trace.turn = super::finalists::Turn::of(view);
+    }
+    let field: Vec<_> = candidates.iter().map(|c| c.action).collect();
+    let mut choice = deep_field(kwg, klv, view, candidates, seed, until, max_rounds,
         workers, weights, Some(&mut trace), deals, None);
+    if trace.stop == StopReason::HandedOver {
+        let handed = trace.turn.take().expect("a turn hands over").handed;
+        trace.finalists = super::finalists::finish(kwg, klv, view, &field, &mut choice.candidates, &handed,
+            belief.flatten(), seed, workers.current_num_threads(), until, None);
+        if let [_, second, ..] = &trace.finalists[..] {
+            trace.gap_se = second.se;
+        }
+        (choice.action, choice.score) = (choice.candidates[0].action, choice.candidates[0].score);
+    }
     trace.elapsed = trace.start.elapsed();
     (choice, trace)
+}
+
+/// The root moves of a clocked crab-deep-v2 turn with `work` thread-time.
+/// Of an opening's two orientations it takes one. At 8 to 30 tiles in the bag
+/// it takes 128 moves once it can afford them: on 7 of 200 recorded positions
+/// there one of the second 64 beat the first 64 at equal worlds, on none of
+/// 160 at 31 and more (pull request 200). That is one more halving stage, about
+/// a seventh of the worlds of each later one, which a turn of a second on
+/// twelve threads does not miss.
+fn clocked_roots(kwg: &crate::movegen::Kwg, klv: &crate::klv::Klv, view: &View, work: std::time::Duration) -> Vec<Candidate> {
+    const WIDE: std::time::Duration = std::time::Duration::from_secs(12);
+    let bag = super::count(&view.unseen) - view.opponent_rack_size;
+    if (8..=30).contains(&bag) && work >= WIDE {
+        ranked_roots(kwg, klv, view, 128)
+    } else {
+        deep_candidates(kwg, klv, view)
+    }
 }
 
 /// crab-deep-v2's screen (`search_deep_traced_with_deals`) for `go peg`: on
@@ -1479,7 +1488,10 @@ pub fn search_deep_cancellable(
         elapsed: Default::default(),
         cuts: Vec::new(),
         snis: None,
+        gap_se: 0.,
+        finalists: Vec::new(),
         cancel: Some(cancel),
+        turn: None,
     };
     let candidates = candidates.unwrap_or_else(|| ranked_roots(kwg, klv, view, 64));
     assert!((1..=64).contains(&candidates.len()), "the screen takes 1 to 64 moves");
@@ -1776,7 +1788,7 @@ mod tests {
             let mut field = crate::player::static_field(&lex, &klv, &view, usize::MAX);
             field.drain(2..field.len() - 2);
             let mut trace = RaceTrace { start: Instant::now(), stop: StopReason::Deadline, elapsed: Default::default(),
-                cuts: Vec::new(), snis: None, cancel: None };
+                cuts: Vec::new(), snis: None, gap_se: 0., finalists: Vec::new(), cancel: None, turn: None };
             deep_field(&lex, &klv, &view, field, seed, trace.start + grant, u64::MAX, &pool, None, Some(&mut trace), None, None);
             if trace.stop == StopReason::Deadline && trace.cuts.iter().any(|c| !c.halving && c.survivors == 0b11) {
                 assert!(trace.start.elapsed() >= grant, "stopped at {:?} of {grant:?}", trace.start.elapsed());
@@ -1784,6 +1796,24 @@ mod tests {
             }
         }
         assert!(spent > 0, "separation left no pair unresolved");
+    }
+
+    /// One of the race's threads is busy elsewhere for three seconds.
+    #[test]
+    #[ignore = "requires CRAB_KWG and CRAB_KLV English NWL23"]
+    fn a_clocked_race_waits_for_no_thread() {
+        let read = |key| std::fs::read(std::env::var(key).unwrap()).unwrap();
+        let lex = Kwg::from_bytes(&read("CRAB_KWG")).unwrap();
+        let klv = Klv::from_bytes(&read("CRAB_KLV")).unwrap();
+        lex.word_map();
+        let (view, seed) = greedy::bench::roots("high").remove(0);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        pool.spawn(|| std::thread::sleep(Duration::from_secs(3)));
+        let start = Instant::now();
+        let choice = search_deep(&lex, &klv, &view, seed, start + Duration::from_millis(300), u64::MAX, &pool);
+        let spent = start.elapsed();
+        assert!(choice.rounds > 0, "nothing was played");
+        assert!(spent < Duration::from_millis(1500), "came back after {spent:?}");
     }
 
     #[test]
@@ -1842,6 +1872,59 @@ mod tests {
         let mut known = [0u8; 27];
         known[9] = 2;
         Dealer::new(&late_view(), 1, Some(known));
+    }
+
+    /// Each player drawing from its own end changes which worlds are seen and
+    /// not what a move is worth.
+    #[test]
+    #[ignore = "requires pinned NWL23 KWG and KLV2"]
+    fn own_end_draws_keep_every_value_and_clocked_roots_grow_with_time() {
+        let read = |key| std::fs::read(std::env::var(key).unwrap()).unwrap();
+        let lex = Kwg::from_bytes(&read("CRAB_KWG")).unwrap();
+        let klv = Klv::from_bytes(&read("CRAB_KLV")).unwrap();
+        let workers = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let far = Instant::now() + Duration::from_secs(3600);
+        const WORLDS: u64 = 1536;
+        let (mut z2, mut n, mut moved) = (0., 0, 0);
+        for band in ["high", "mid", "low"] {
+            for (view, seed) in greedy::bench::roots(band).into_iter().take(4) {
+                let field = super::super::shortlist(&lex, &klv, &view, 5);
+                let run = |own: bool| {
+                    let priors = vec![None; field.len()];
+                    let draws = if own { Evaluation::SeatDraws } else { Evaluation::Native { root_mp: &priors } };
+                    let c = search_batched(&lex, &klv, &view, field.clone(), seed, far, WORLDS, &workers,
+                        DEEP, draws, |_, _| (), |_, _, _| unreachable!());
+                    field.iter().map(|f| c.candidates.iter().find(|c| c.action == f.action).unwrap().mean).collect::<Vec<_>>()
+                };
+                for (a, b) in run(false).into_iter().zip(run(true)) {
+                    // A line's value lies in 0..=1, so its variance is at most p(1 - p).
+                    let p = 0.5 * (a + b);
+                    let z = (a - b) / (2. * (p * (1. - p)).max(1e-3) / WORLDS as f64).sqrt();
+                    assert!(z.abs() < 5., "{band}: {a} against {b}");
+                    z2 += z * z;
+                    n += 1;
+                    moved += usize::from(a != b);
+                }
+            }
+        }
+        println!("own ends: {n} values, {moved} moved, mean z squared {:.3}", z2 / n as f64);
+        assert!(moved > n / 2);
+        for (view, _) in greedy::bench::roots("mid") {
+            let bag = super::super::count(&view.unseen) - view.opponent_rack_size;
+            let all = ranked_roots(&lex, &klv, &view, usize::MAX);
+            let short = clocked_roots(&lex, &klv, &view, Duration::from_secs(11));
+            let long = clocked_roots(&lex, &klv, &view, Duration::from_secs(12));
+            assert_eq!(short.len(), all.len().min(64));
+            assert_eq!(long.len(), all.len().min(if (8..=30).contains(&bag) { 128 } else { 64 }));
+            assert!(long.iter().zip(&all).all(|(a, b)| a.action == b.action));
+        }
+        let mut opening = View { board: [0; 225], rack: [0; 27], unseen: [2; 27], opponent_rack_size: 7, scores: [0; 2], scoreless: 0, last: None };
+        for t in [1, 5, 9, 14, 18, 19, 20] {
+            opening.rack[t] = 1;
+        }
+        let field = clocked_roots(&lex, &klv, &opening, Duration::from_secs(60));
+        let keys: std::collections::HashSet<_> = field.iter().map(|c| opening_key(c.action)).collect();
+        assert_eq!((field.len(), keys.len()), (64, 64));
     }
 
     #[test]
@@ -2242,7 +2325,7 @@ mod tests {
                     5,
                     71,
                     candidates.clone(),
-                    super::super::FixedObjective::WinCurve,
+                    super::super::FixedObjective::WinCurve { ends_empty: obs.bag_size >= 8 },
                 );
                 for c in &mut candidates {
                     c.samples = 11;
@@ -2361,14 +2444,15 @@ mod snis_replay_tests {
 
     /// An old-style record's `bayesian` seat must replay exactly as main
     /// played it: the blocking posterior, unweighted means, the same deals.
-    /// The golden digest was recorded by this test on the build before live
-    /// weighting, where `Bayesian` is the same blocking path.
+    /// Every rollout reads static equity and the win curve, so a new fit of
+    /// either changes the golden digest. This one was recorded on 903c3d5e, the
+    /// first tree with the letter corrections.
     #[test]
     #[ignore = "requires CRAB_KWG and CRAB_KLV English NWL23; golden digest from main"]
     fn old_bayesian_records_replay_on_the_blocking_path() {
         use crate::{Seat, belief::RackBelief, klv::Klv, movegen::Kwg, player::{View, shortlist, searched_settlement::Deals}, referee::Referee};
         use std::time::{Duration, Instant};
-        const MAIN_DIGEST: &str = "bca9fdf7a44871ca"; // the blocking path
+        const MAIN_DIGEST: &str = "6bb147fecda9bbc0";
         let mode: [RackBelief; 2] = serde_json::from_str(r#"[{"bayesian":3.0},"uniform"]"#).unwrap();
         assert!(!mode[0].weighted());
         let read = |key| std::fs::read(std::env::var(key).unwrap()).unwrap();

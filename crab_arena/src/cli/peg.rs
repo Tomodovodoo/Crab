@@ -208,6 +208,7 @@ fn solved(kwg: &crab_core::movegen::Kwg, klv: &crab_core::klv::Klv, view: &View,
         racks: Some(&racks),
         only: if s.only.is_empty() { Vec::new() } else { s.only.iter().chain(&s.also).map(|&(a, _)| a).collect() },
         draws: true,
+        news: None,
     };
     let r = pre_endgame::solve(kwg, klv, view, &settings, |r| progress(r.passes, &priced(r, bag, "time")));
     let ended = r.finished || s.passes.is_some_and(|n| r.passes >= n);

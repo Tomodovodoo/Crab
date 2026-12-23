@@ -281,7 +281,7 @@ pub fn read(
     // part is normalised by its mean importance weight over the draws. A
     // move no drawn leave could have played has none, and rules out them all.
     let posterior = |e: &Entry| e.log_prior + e.log_psi.expect("scored");
-    let share = snis::static_share(last.bag_after(), proposal != multiset::Choice::Uniform);
+    let share = snis::static_share(last.bag, proposal != multiset::Choice::Uniform);
     let log_static = if weighted && share < 1. {
         log_sum_exp(entries.iter().map(|e| f64::from(e.count).ln() + posterior(e) - e.log_q)) - (done.max(1) as f64).ln()
     } else {

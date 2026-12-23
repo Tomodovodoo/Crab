@@ -17,14 +17,14 @@ The full descriptions of the protocols and formats are in
 
 | Program | Can it use Crab as its engine? | What the two share |
 | --- | --- | --- |
-| **Macondo 1.0**, shell and desktop app | **Yes**, with [one setting](#macondo-10) | CGP, GCG, KWG/KLV2 |
+| **Macondo 1.0**, desktop app and shell | **Yes**, one command: [`crab setup macondo`](#macondo-10) | CGP, GCG, KWG/KLV2 |
 | **Your own Woogles (liwords) server** | **Yes**, through Macondo's [bot server](#a-bot-on-your-own-woogles-server) | Macondo's `GameHistory`, CGP |
-| **woogles.io** | No. Its bot accounts are internal, and its analysis board runs inside the browser | GCG, CGP |
-| **Any program that speaks SIU 0.3** | **Yes**: start `crab siu` | CGP |
+| **woogles.io** | No. Its bot accounts are internal, and its analysis board runs inside the browser | Direct URL review (`crab review https://woogles.io/game/ID`), GCG, CGP |
+| **Any program that speaks SIU 0.3** | **Yes**: start `crab siu` (or `crab` with no arguments) | CGP, standard SIU `option` controls |
 | **MAGPIE** | No. It cannot start other engines | CGP, GCG, KWG/KLV2 |
 | **wolges** | No. It is an engine too, and speaks SIU, so you can compare answers | CGP, GCG, KWG/KLV2 |
-| **Quackle 1.1** | No. Its engine is built in | GCG |
-| **cross-tables.com** | No. It is a web site | GCG |
+| **Quackle 1.1** | No. Its engine is built in (no external engine plugin) | GCG (`crab review game.gcg`) |
+| **cross-tables.com** | No. It is a web site | GCG (`crab review game.gcg`) |
 
 ## Macondo 1.0
 
@@ -37,67 +37,70 @@ the desktop app and the bot server all use Crab.
 
 1. Have Macondo 1.0 installed, from its
    [releases page](https://github.com/domino14/macondo/releases).
-2. Unzip Crab anywhere. Keep the name `crab` or `crab.exe`. Macondo starts its
-   engine without arguments, and under that name Crab knows by itself that it must
-   speak SIU.
-3. In Macondo's shell, on Windows:
+2. Unzip Crab anywhere and run:
 
-   ```text
-   setconfig zig-engine 'C:\path\to\crab.exe'
+   ```sh
+   crab setup macondo
    ```
 
-   On Linux and macOS:
+   (Or double-click `crab` and type `setup macondo` in the console.)
+3. Restart Macondo. Both the desktop app and the shell now use Crab, and the
+   engine panel of the desktop app shows `Crab` and its version.
 
-   ```text
-   setconfig zig-engine /path/to/crab
-   ```
+`crab setup macondo` writes only the `zig-engine` line in Macondo's
+`config.yaml`, leaving your other settings and API keys untouched. To check the
+current setting or switch back to Macondo's own engine:
 
-   Keep the single quotes on Windows. Without them Macondo's shell removes the
-   backslashes.
-
-   In place of this you can set the environment variable `MACONDO_ZIG_ENGINE`
-   to the same path, without quotes in it.
-4. Restart Macondo. The engine panel of the desktop app now shows `Crab` and its
-   version.
-
-To go back to Macondo's own engine, type `setconfig zig-engine ""`, and unset
-`MACONDO_ZIG_ENGINE` if you set it.
+```sh
+crab setup macondo --status
+crab setup macondo --undo
+```
 
 Macondo tells Crab where its own word lists are, and Crab reads those first.
 
+<details>
+<summary>Manual set-up (Macondo shell or environment variable)</summary>
+
+Keep the name `crab` or `crab.exe` (under that name Crab auto-detects SIU when
+started without arguments), then in Macondo's shell:
+
+```text
+# Windows — keep the single quotes so Macondo's shell keeps backslashes
+setconfig zig-engine 'C:\path\to\crab.exe'
+
+# Linux and macOS
+setconfig zig-engine /path/to/crab
+```
+
+Or set the environment variable `MACONDO_ZIG_ENGINE` to the same path (without
+quotes). To go back: `setconfig zig-engine ""` and unset `MACONDO_ZIG_ENGINE`.
+
+</details>
+
 ### Use the GPU engine in Macondo
 
-Macondo starts its engine without arguments, so it always gets Crab's CPU
-engine. To get the GPU engine, make a small file that starts Crab with the
-right option, and point Macondo at that file.
-
-On Windows, make `crab-gpu.cmd` beside `crab.exe`, with this line in it:
-
-```text
-@"%~dp0crab.exe" siu --engine hybrid
-```
-
-Then type in Macondo's shell:
-
-```text
-setconfig zig-engine 'C:\path\to\crab-gpu.cmd'
-```
-
-On Linux, make a file `crab-gpu` with these two lines, and run
-`chmod +x crab-gpu`:
+With the `-cuda` download and the [CUDA libraries](cli.md#cuda-runtime-libraries)
+(`crab setup gpu`), run:
 
 ```sh
-#!/bin/sh
-exec /path/to/crab siu --engine hybrid
+crab setup macondo --gpu
 ```
 
-You need the `-cuda` download and the
-[CUDA libraries](cli.md#cuda-runtime-libraries). If something is missing, Crab
-says so on stderr and plays its CPU engine.
+(Or `setup macondo gpu` in the console.) That creates a small launcher script in
+Crab's data folder running `crab siu --engine hybrid` and points Macondo's
+`zig-engine` at it. Restart Macondo to switch; `crab setup macondo --cpu`
+switches back to Crab's CPU engine, and `crab setup macondo --undo` returns to
+Macondo's own engine. If something is missing at run time, Crab says so on
+stderr and plays its CPU engine.
 
-A program that speaks SIU itself can also send
-`setoption name X-Crab-Engine value crab-deep-hybrid`. The other options are in
-[api/siu.md](api/siu.md#options).
+If you prefer to create the wrapper yourself, put `@"%~dp0crab.exe" siu --engine hybrid`
+in `crab-gpu.cmd` on Windows (or `#!/bin/sh` + `exec /path/to/crab siu --engine hybrid`
+with `chmod +x` on Linux) and point `zig-engine` at it.
+
+A program that speaks SIU itself can also switch engines inside one session via
+`setoption name X-Crab-Engine value crab-deep-hybrid` (or `hybrid` / `v2`),
+advertised in the SIU handshake as a standard `combo` option. The other options
+are in [api/siu.md](api/siu.md#options).
 
 ### What works in Macondo
 

@@ -1,5 +1,5 @@
-//! `crab setup gpu` and `crab doctor`: what Crab needs, what is missing, and
-//! the one command that repairs it.
+//! `crab setup gpu`, `crab setup macondo` and `crab doctor`: what Crab needs,
+//! what is missing, how to repair it, and one-command Macondo 1.0 integration.
 //!
 //! The GPU engine loads three NVIDIA libraries. `gpu_libs.json` names the files,
 //! the wheels on PyPI in which NVIDIA publishes them, where each file lies in its
@@ -23,7 +23,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const USAGE: &str = "usage crab setup gpu [--yes] [--from DIR]";
+const USAGE: &str = "usage crab setup <gpu|macondo> ...";
+const USAGE_GPU: &str = "usage crab setup gpu [--yes] [--from DIR]";
+const USAGE_MACONDO: &str = "usage crab setup macondo [--cpu | --gpu | --engine v2|hybrid] [--rack-model MODEL] [--undo | --status] [--config FILE]";
 const RELEASES: &str = "https://github.com/Tomodovodoo/Crab/releases/download";
 /// `<os>-<arch>` as the downloads are named, where a GPU build exists.
 const PLATFORM: Option<&str> = if cfg!(all(windows, target_arch = "x86_64")) {
@@ -41,7 +43,15 @@ pub const CPU_BUILD: &str = "this build has no CUDA support (`crab setup gpu` sa
 /// (name, one line, page) for the console's help.
 pub const HELP: &[(&str, &str, &str)] = &[
     ("doctor", "check this installation and say how to repair it", "doctor          one line for everything Crab needs, and a command for what is wrong"),
-    ("setup", "setup gpu: fetch the NVIDIA libraries of the GPU engine", "setup gpu       say what is fetched, from where and under which terms\nsetup gpu yes   accept the terms and fetch it"),
+    (
+        "setup",
+        "setup gpu or setup macondo: GPU libraries or Macondo 1.0 integration",
+        "setup gpu               say what is fetched, from where and under which terms\n\
+         setup gpu yes           accept the terms and fetch NVIDIA's libraries\n\
+         setup macondo [gpu]     configure Macondo 1.0 (desktop app & shell) to use Crab\n\
+         setup macondo undo      switch Macondo back to its own engine\n\
+         setup macondo status    show which engine Macondo is configured to use",
+    ),
 ];
 
 #[derive(Deserialize)]
@@ -206,21 +216,36 @@ pub fn console(_: &mut Engine, words: &[&str], out: &Sink) -> Option<Result<()>>
             Offer::Ready(text) => text,
         }))),
         ["setup", "gpu", "yes" | "--yes"] => Some(install(None).map(|text| emit(out, &text))),
-        ["setup", ..] => Some(Err(anyhow!("usage setup gpu [yes]"))),
+        ["setup", "macondo", rest @ ..] => {
+            let args: Vec<String> = rest.iter().map(|s| (*s).to_string()).collect();
+            Some(run_macondo(&args).map(|text| emit(out, &text)))
+        }
+        ["setup", ..] => Some(Err(anyhow!("usage setup gpu [yes] | setup macondo [cpu|gpu|undo|status]"))),
         _ => None,
     }
 }
 
-/// `crab setup gpu [--yes] [--from DIR]`.
+/// `crab setup gpu ...` or `crab setup macondo ...`.
 pub fn run(args: &[String]) -> Result<()> {
+    match args.first().map(String::as_str) {
+        Some("gpu") => run_gpu(&args[1..]),
+        Some("macondo") => {
+            println!("{}", run_macondo(&args[1..])?);
+            Ok(())
+        }
+        _ => bail!("{USAGE}"),
+    }
+}
+
+/// `crab setup gpu [--yes] [--from DIR]`.
+fn run_gpu(args: &[String]) -> Result<()> {
     let (mut yes, mut from) = (false, None);
     let mut it = args.iter().map(String::as_str);
-    ensure!(it.next() == Some("gpu"), USAGE);
     while let Some(a) = it.next() {
         match a {
             "--yes" | "-y" => yes = true,
-            "--from" => from = Some(PathBuf::from(it.next().context(USAGE)?)),
-            _ => bail!("{USAGE}, not {a}"),
+            "--from" => from = Some(PathBuf::from(it.next().context(USAGE_GPU)?)),
+            _ => bail!("{USAGE_GPU}, not {a}"),
         }
     }
     match offer(from.as_deref())? {
@@ -285,8 +310,12 @@ fn offer(from: Option<&Path>) -> Result<Offer> {
         None => "From       NVIDIA's own packages on PyPI (https://files.pythonhosted.org)\n".into(),
     };
     s += &format!("Into       {}\n", dir.display());
-    if !matches!(weights::Store::from_env().and_then(|w| w.find("crab-net")), Ok(Some(_))) {
+    let here = |net: &str| matches!(weights::Store::from_env().and_then(|w| w.find(net)), Ok(Some(_)));
+    if !here("crab-net") {
         s += "Also       CrabNet, Crab's own network for this engine (18 MB)\n";
+    }
+    if !here("crab-net-2") {
+        s += "           A second CrabNet, which long analyses use beside it (18 MB)\n";
     }
     s += "\nThey belong to NVIDIA. By fetching them you accept NVIDIA's terms:\n";
     let mut terms: Vec<(&str, &str, Vec<&str>)> = Vec::new();
@@ -322,6 +351,9 @@ fn ready(dir: &Path) -> String {
     // The engine's own network, so that it can start without one of the other kind.
     if let Err(e) = weights::resolve("crab-net") {
         there += &format!("\nCrabNet, the engine's network file, is still missing: {e:#}. `crab fetch crab-net` tries again.");
+    } else if let Some(why) = weights::Store::from_env().ok().and_then(|s| s.quietly("crab-net-2")) {
+        // Nothing depends on it: a long analysis asks for it again.
+        there += &format!("\n{}", why.trim_start_matches("crab: "));
     }
     match gpu_test() {
         Ok(t) => {
@@ -689,7 +721,13 @@ fn checks() -> Result<Vec<Check>> {
     let online = network.status == Status::Ok;
     checks.extend(word_lists(online));
     checks.push(networks(online)?);
+    if GPU_BUILD {
+        checks.push(second_network(online)?);
+    }
     checks.extend(gpu());
+    if let Some(m) = macondo_check() {
+        checks.push(m);
+    }
     checks.push(folders());
     checks.push(network);
     Ok(checks)
@@ -722,7 +760,7 @@ fn processor() -> Check {
     #[cfg(not(target_arch = "x86_64"))]
     let (name, has) = (std::env::consts::ARCH.to_string(), Vec::<&str>::new());
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let mut detail = format!("{name}, {threads} threads, of which Crab uses {}", super::default_threads().max(1));
+    let mut detail = format!("{name}, {threads} threads, of which Crab uses {}", super::cores::default_threads().max(1));
     if !has.is_empty() {
         detail += &format!(", with {}", has.join(", "));
     }
@@ -792,6 +830,20 @@ fn networks(online: bool) -> Result<Check> {
     } else {
         let urls = missing.iter().map(|m| m.2.as_str()).collect::<Vec<_>>().join(" and ");
         check("networks", Status::Fix, format!("{names} not here, and Crab cannot fetch them without a network"), Some(format!("put {urls} into {}", store.save.display())))
+    })
+}
+
+/// The network that long analyses on the GPU use beside CrabNet. Crab is
+/// complete without it, so nothing here needs repair.
+fn second_network(online: bool) -> Result<Check> {
+    let path = match variable("CRAB_SECOND_LEAF_MODEL") {
+        Some(path) => Some(path),
+        None => weights::Store::from_env()?.find("crab-net-2")?,
+    };
+    Ok(match path {
+        Some(path) => check("network 2", Status::Ok, format!("a second CrabNet for long analyses ({})", path.display()), None),
+        None if online => check("network 2", Status::Note, "optional: a second CrabNet makes long analyses better. Crab fetches it during the first one, or now", Some("crab fetch crab-net-2".into())),
+        None => check("network 2", Status::Note, "optional: a second CrabNet makes long analyses better. Crab fetches it when there is a network", None),
     })
 }
 
@@ -927,6 +979,547 @@ fn answers(url: &str) -> std::result::Result<(), String> {
     Err(NO_TOOL.into())
 }
 
+// ---------------------------------------------------------------------------
+// `crab setup macondo`: one-command integration with Macondo 1.0 (desktop app
+// and shell). Macondo reads `zig-engine` from `<UserConfigDir>/macondo/config.yaml`
+// (or `MACONDO_ZIG_ENGINE` in the environment).
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacondoEngine {
+    Cpu,
+    Gpu,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum MacondoAction {
+    Install { engine: MacondoEngine, rack_model: Option<String> },
+    Undo,
+    Status,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct MacondoArgs {
+    action: MacondoAction,
+    config: Option<PathBuf>,
+}
+
+fn parse_macondo_args(args: &[String]) -> Result<MacondoArgs> {
+    let mut engine: Option<MacondoEngine> = None;
+    let mut rack_model: Option<String> = None;
+    let mut undo = false;
+    let mut status = false;
+    let mut config: Option<PathBuf> = None;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(a) = it.next() {
+        match a {
+            "--cpu" | "cpu" => {
+                ensure!(engine.is_none() || engine == Some(MacondoEngine::Cpu), USAGE_MACONDO);
+                engine = Some(MacondoEngine::Cpu);
+            }
+            "--gpu" | "gpu" => {
+                ensure!(engine.is_none() || engine == Some(MacondoEngine::Gpu), USAGE_MACONDO);
+                engine = Some(MacondoEngine::Gpu);
+            }
+            "--engine" => {
+                let v = it.next().context(USAGE_MACONDO)?;
+                let parsed = match v.to_ascii_lowercase().as_str() {
+                    "v2" | "crab-deep-v2" | "cpu" => MacondoEngine::Cpu,
+                    "hybrid" | "crab-deep-hybrid" | "gpu" => MacondoEngine::Gpu,
+                    _ => bail!("usage crab setup macondo --engine expects v2 or hybrid, not {v}"),
+                };
+                ensure!(engine.is_none() || engine == Some(parsed), USAGE_MACONDO);
+                engine = Some(parsed);
+            }
+            "--rack-model" => {
+                let v = it.next().context(USAGE_MACONDO)?;
+                super::rack_model(v)?;
+                rack_model = Some(v.trim().to_ascii_lowercase());
+            }
+            "--undo" | "--reset" | "undo" | "reset" => undo = true,
+            "--status" | "status" => status = true,
+            "--config" => config = Some(PathBuf::from(it.next().context(USAGE_MACONDO)?)),
+            _ => bail!("{USAGE_MACONDO}, not {a}"),
+        }
+    }
+    ensure!(!(undo && status), USAGE_MACONDO);
+    ensure!(!(undo && (engine.is_some() || rack_model.is_some())), USAGE_MACONDO);
+    ensure!(!(status && (engine.is_some() || rack_model.is_some())), USAGE_MACONDO);
+    let action = if undo {
+        MacondoAction::Undo
+    } else if status {
+        MacondoAction::Status
+    } else {
+        MacondoAction::Install { engine: engine.unwrap_or(MacondoEngine::Cpu), rack_model }
+    };
+    Ok(MacondoArgs { action, config })
+}
+
+fn macondo_config_path() -> Result<PathBuf> {
+    let dir = lexica::config_dir()
+        .context("x-crab-macondo-setup this account has no configuration folder; pass --config FILE")?
+        .join("macondo");
+    let yaml = dir.join("config.yaml");
+    let yml = dir.join("config.yml");
+    if !yaml.exists() && yml.exists() { Ok(yml) } else { Ok(yaml) }
+}
+
+fn macondo_launcher_dir() -> Result<PathBuf> {
+    data_folder()
+        .map(|d| d.join("macondo"))
+        .context("x-crab-macondo-setup this account has no data folder")
+}
+
+fn macondo_launcher_path(dir: &Path) -> PathBuf {
+    dir.join(if cfg!(windows) { "crab-macondo.cmd" } else { "crab-macondo.sh" })
+}
+
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(s) = path.to_str()
+        && let Some(rest) = s.strip_prefix(r"\\?\")
+        && !rest.starts_with("UNC\\")
+    {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
+fn exe_stem_is_crab(exe: &Path) -> bool {
+    exe.file_stem()
+        .is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("crab"))
+}
+
+fn run_macondo(args: &[String]) -> Result<String> {
+    let parsed = parse_macondo_args(args)?;
+    let cfg = match parsed.config {
+        Some(p) => p,
+        None => macondo_config_path()?,
+    };
+    let launcher_dir = macondo_launcher_dir().ok();
+    let exe = strip_verbatim(
+        std::env::current_exe().context("x-crab-macondo-setup cannot determine crab's executable path")?,
+    );
+    let env_override = std::env::var_os("MACONDO_ZIG_ENGINE")
+        .filter(|v| !v.is_empty())
+        .map(|v| v.to_string_lossy().into_owned());
+    match parsed.action {
+        MacondoAction::Install { engine, rack_model } => {
+            let gpu_note = if engine == MacondoEngine::Gpu && GPU_BUILD {
+                gpu_ready().err()
+            } else {
+                None
+            };
+            macondo_install_with(
+                &cfg,
+                launcher_dir.as_deref(),
+                &exe,
+                engine,
+                rack_model.as_deref(),
+                GPU_BUILD,
+                gpu_note.as_deref(),
+                env_override.as_deref(),
+            )
+        }
+        MacondoAction::Undo => macondo_undo_with(&cfg, launcher_dir.as_deref(), env_override.as_deref()),
+        MacondoAction::Status => Ok(macondo_status_with(&cfg, launcher_dir.as_deref(), env_override.as_deref())),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn macondo_install_with(
+    cfg_path: &Path,
+    launcher_dir: Option<&Path>,
+    exe: &Path,
+    engine: MacondoEngine,
+    rack_model: Option<&str>,
+    gpu_build: bool,
+    gpu_note: Option<&str>,
+    env_override: Option<&str>,
+) -> Result<String> {
+    if engine == MacondoEngine::Gpu {
+        ensure!(
+            PLATFORM.is_some() || gpu_build,
+            "x-crab-gpu-setup the GPU engine needs Windows or Linux and an NVIDIA GPU. Run `crab setup macondo` for the CPU engine"
+        );
+        ensure!(
+            gpu_build,
+            "x-crab-gpu-setup this is the CPU version of Crab. The version with the GPU engine is {} (or run `crab setup macondo` for the CPU engine)",
+            cuda_download()
+        );
+    }
+    let needs_wrapper = engine == MacondoEngine::Gpu || rack_model.is_some() || !exe_stem_is_crab(exe);
+    let target = if needs_wrapper {
+        let dir = launcher_dir
+            .context("x-crab-macondo-setup cannot create launcher: this account has no data folder")?;
+        let launcher = macondo_launcher_path(dir);
+        write_macondo_launcher(&launcher, exe, engine, rack_model)?;
+        launcher
+    } else {
+        if let Some(dir) = launcher_dir {
+            let _ = fs::remove_file(macondo_launcher_path(dir));
+        }
+        exe.to_path_buf()
+    };
+    let target_str = target
+        .to_str()
+        .context("x-crab-macondo-setup crab's path is not valid UTF-8")?;
+    let existing = match fs::read_to_string(cfg_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(anyhow!("x-crab-macondo-setup cannot read {}: {e}", cfg_path.display())),
+    };
+    let updated = yaml_set(&existing, "zig-engine", target_str);
+    write_private(cfg_path, &updated)?;
+
+    let label = match engine {
+        MacondoEngine::Cpu => "CPU, crab-deep-v2",
+        MacondoEngine::Gpu => "GPU, crab-deep-hybrid",
+    };
+    let mut out = format!(
+        "Macondo is now configured to use Crab ({label}).\n  config: {}\n  engine: {}",
+        cfg_path.display(),
+        target.display()
+    );
+    if let Some(m) = rack_model {
+        out += &format!("\n  rack model: {m}");
+    }
+    out += "\nRestart Macondo (desktop app or shell) for it to take effect.\nTo switch back: crab setup macondo --undo";
+    if let Some(why) = gpu_note {
+        out += &format!("\nNote: GPU engine is not ready yet ({why}). Run `crab setup gpu` to fetch NVIDIA's libraries; until then Crab falls back to its CPU engine.");
+    }
+    if let Some(env) = env_override {
+        out += &format!("\nNote: MACONDO_ZIG_ENGINE is set in your environment ({env}) and overrides config.yaml; unset it for this setting to take effect.");
+    }
+    Ok(out)
+}
+
+fn macondo_undo_with(cfg_path: &Path, launcher_dir: Option<&Path>, env_override: Option<&str>) -> Result<String> {
+    if let Some(dir) = launcher_dir {
+        let _ = fs::remove_file(macondo_launcher_path(dir));
+    }
+    let mut out = if !cfg_path.exists() {
+        format!("Macondo is already using its built-in engine (no {}).", cfg_path.display())
+    } else {
+        let existing = fs::read_to_string(cfg_path)
+            .map_err(|e| anyhow!("x-crab-macondo-setup cannot read {}: {e}", cfg_path.display()))?;
+        let (updated, removed) = yaml_remove(&existing, "zig-engine");
+        if removed {
+            write_private(cfg_path, &updated)?;
+            format!(
+                "Macondo is back to its built-in engine (removed zig-engine from {}).\nRestart Macondo (desktop app or shell) for it to take effect.",
+                cfg_path.display()
+            )
+        } else {
+            format!("Macondo is already using its built-in engine ({}).", cfg_path.display())
+        }
+    };
+    if let Some(env) = env_override {
+        out += &format!("\nNote: MACONDO_ZIG_ENGINE is still set in your environment ({env}); unset it too so Macondo uses its built-in engine.");
+    }
+    Ok(out)
+}
+
+fn describe_configured_engine(value: &str, launcher_dir: Option<&Path>) -> Option<&'static str> {
+    let p = Path::new(value);
+    if let Some(dir) = launcher_dir
+        && p == macondo_launcher_path(dir)
+    {
+        if let Ok(body) = fs::read_to_string(p) {
+            if body.contains("--engine hybrid") {
+                return Some("Crab (GPU, crab-deep-hybrid)");
+            }
+            return Some("Crab (CPU, crab-deep-v2)");
+        }
+        return Some("Crab launcher");
+    }
+    if p.file_stem().is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("crab")) {
+        return Some("Crab (CPU, crab-deep-v2)");
+    }
+    if p.file_name().is_some_and(|n| {
+        let low = n.to_string_lossy().to_ascii_lowercase();
+        low.starts_with("crab-") && (low.ends_with(".cmd") || low.ends_with(".sh") || low.ends_with(".bat"))
+    }) {
+        if let Ok(body) = fs::read_to_string(p)
+            && body.contains("--engine hybrid")
+        {
+            return Some("Crab (GPU, crab-deep-hybrid)");
+        }
+        return Some("Crab");
+    }
+    None
+}
+
+fn macondo_status_with(cfg_path: &Path, launcher_dir: Option<&Path>, env_override: Option<&str>) -> String {
+    let configured = fs::read_to_string(cfg_path).ok().and_then(|s| yaml_get(&s, "zig-engine"));
+    let mut out = match &configured {
+        Some(v) => match describe_configured_engine(v, launcher_dir) {
+            Some(kind) => format!("Macondo is configured to use {kind}.\n  config: {}\n  engine: {v}", cfg_path.display()),
+            None => format!("Macondo is configured to use another engine.\n  config: {}\n  engine: {v}", cfg_path.display()),
+        },
+        None => format!("Macondo is using its built-in engine ({}).", cfg_path.display()),
+    };
+    if let Some(env) = env_override {
+        out += &format!("\nEnvironment override: MACONDO_ZIG_ENGINE={env}");
+    }
+    out
+}
+
+fn macondo_check() -> Option<Check> {
+    let cfg = macondo_config_path().ok()?;
+    let env_override = std::env::var_os("MACONDO_ZIG_ENGINE")
+        .filter(|v| !v.is_empty())
+        .map(|v| v.to_string_lossy().into_owned());
+    let installed = cfg.exists()
+        || lexica::macondo_data_dir().is_some_and(|d| d.exists())
+        || env_override.is_some();
+    if !installed {
+        return None;
+    }
+    let launcher_dir = macondo_launcher_dir().ok();
+    let active = env_override
+        .or_else(|| fs::read_to_string(&cfg).ok().and_then(|s| yaml_get(&s, "zig-engine")));
+    Some(match active {
+        Some(v) => match describe_configured_engine(&v, launcher_dir.as_deref()) {
+            Some(kind) => check("macondo", Status::Ok, format!("Macondo 1.0 uses {kind} ({v})"), None),
+            None => check(
+                "macondo",
+                Status::Note,
+                format!("Macondo 1.0 uses {v}; to switch to Crab"),
+                Some("crab setup macondo".into()),
+            ),
+        },
+        None => check(
+            "macondo",
+            Status::Note,
+            "Macondo 1.0 is installed (using its built-in engine); to use Crab",
+            Some("crab setup macondo".into()),
+        ),
+    })
+}
+
+fn launcher_contents(exe: &Path, engine: MacondoEngine, rack_model: Option<&str>, windows: bool) -> Result<String> {
+    let exe_str = exe
+        .to_str()
+        .context("x-crab-macondo-setup crab's path is not valid UTF-8")?;
+    ensure!(
+        !exe_str.contains(['\r', '\n', '\0']),
+        "x-crab-macondo-setup crab's path contains a line break"
+    );
+    let mut flags = vec!["siu"];
+    if engine == MacondoEngine::Gpu {
+        flags.push("--engine");
+        flags.push("hybrid");
+    }
+    if let Some(m) = rack_model {
+        flags.push("--rack-model");
+        flags.push(m);
+    }
+    let args = flags.join(" ");
+    if windows {
+        ensure!(
+            !exe_str.contains('"'),
+            "x-crab-macondo-setup crab's path cannot contain '\"' for a Windows launcher"
+        );
+        let escaped = exe_str.replace('%', "%%");
+        // cmd reads a script in the console's code page, so a letter such as
+        // the one in `Jörg` needs UTF-8 set first.
+        let utf8 = if exe_str.is_ascii() { "" } else { "chcp 65001 >nul\r\n" };
+        Ok(format!("@echo off\r\n{utf8}\"{escaped}\" {args}\r\n"))
+    } else {
+        let escaped = exe_str.replace('\'', "'\\''");
+        Ok(format!("#!/bin/sh\nexec '{escaped}' {args}\n"))
+    }
+}
+
+fn write_macondo_launcher(path: &Path, exe: &Path, engine: MacondoEngine, rack_model: Option<&str>) -> Result<()> {
+    let body = launcher_contents(exe, engine, rack_model, cfg!(windows))?;
+    let parent = path.parent().context("x-crab-macondo-setup launcher has no parent folder")?;
+    fs::create_dir_all(parent)
+        .map_err(|e| anyhow!("x-crab-macondo-setup cannot create {}: {e}", parent.display()))?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".crab-macondo-launcher")
+        .tempfile_in(parent)
+        .map_err(|e| anyhow!("x-crab-macondo-setup cannot write {}: {e}", path.display()))?;
+    tmp.write_all(body.as_bytes())?;
+    tmp.flush()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755))?;
+    }
+    tmp.persist(path)
+        .map_err(|e| anyhow!("x-crab-macondo-setup cannot write {}: {}", path.display(), e.error))?;
+    Ok(())
+}
+
+/// Write a Macondo config file atomically with user-only permissions on Unix
+/// (matching Macondo's own `private()` helper, since `config.yaml` may hold API keys).
+fn write_private(path: &Path, body: &str) -> Result<()> {
+    let parent = path.parent().context("x-crab-macondo-setup config path has no parent folder")?;
+    let existed = parent.exists();
+    fs::create_dir_all(parent)
+        .map_err(|e| anyhow!("x-crab-macondo-setup cannot create {}: {e}", parent.display()))?;
+    #[cfg(unix)]
+    if !existed {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = existed;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".crab-macondo-cfg")
+        .tempfile_in(parent)
+        .map_err(|e| anyhow!("x-crab-macondo-setup cannot write {}: {e}", path.display()))?;
+    tmp.write_all(body.as_bytes())?;
+    tmp.flush()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600));
+    }
+    tmp.persist(path)
+        .map_err(|e| anyhow!("x-crab-macondo-setup cannot write {}: {}", path.display(), e.error))?;
+    Ok(())
+}
+
+/// If `line` is a top-level YAML entry for `key`, return the slice after `:`.
+fn top_level_yaml_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    if line.is_empty() || line.starts_with([' ', '\t', '#']) {
+        return None;
+    }
+    let (lhs, rhs) = line.split_once(':')?;
+    let raw_key = lhs.trim_end();
+    let unquoted = raw_key
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| raw_key.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(raw_key);
+    if !unquoted.eq_ignore_ascii_case(key) {
+        return None;
+    }
+    if !rhs.is_empty() && !rhs.starts_with([' ', '\t']) {
+        return None;
+    }
+    Some(rhs)
+}
+
+fn is_yaml_multiline_head(rhs: &str) -> bool {
+    let t = rhs.trim();
+    t.is_empty() || t.starts_with('|') || t.starts_with('>')
+}
+
+/// Read a top-level scalar string key from YAML text.
+fn yaml_get(text: &str, key: &str) -> Option<String> {
+    let rhs = text.lines().find_map(|l| top_level_yaml_value(l, key))?.trim();
+    if rhs.is_empty() || rhs == "null" || rhs == "~" {
+        return None;
+    }
+    let val = if let Some(rest) = rhs.strip_prefix('"') {
+        let mut end = None;
+        let mut esc = false;
+        for (i, ch) in rest.char_indices() {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                end = Some(i);
+                break;
+            }
+        }
+        let slice = &rhs[..end.map_or(rhs.len(), |i| i + 2)];
+        serde_json::from_str::<String>(slice).ok()?
+    } else if let Some(rest) = rhs.strip_prefix('\'') {
+        let mut s = String::new();
+        let mut chars = rest.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    s.push('\'');
+                } else {
+                    break;
+                }
+            } else {
+                s.push(c);
+            }
+        }
+        s
+    } else {
+        // Unquoted scalar: a `#` starts a comment only after whitespace.
+        let mut cutoff = rhs.len();
+        let bytes = rhs.as_bytes();
+        for i in 0..bytes.len() {
+            if bytes[i] == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+                cutoff = i;
+                break;
+            }
+        }
+        rhs[..cutoff].trim().to_string()
+    };
+    (!val.is_empty()).then_some(val)
+}
+
+/// Set or replace a top-level scalar string key in YAML text while preserving
+/// every other line, comment, indentation block and newline style.
+fn yaml_set(text: &str, key: &str, value: &str) -> String {
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let formatted = format!("{key}: {}", serde_json::to_string(value).expect("string to json"));
+    let mut out = Vec::new();
+    let mut replaced = false;
+    let mut skip_indented = false;
+    for line in text.lines() {
+        if skip_indented {
+            if line.starts_with([' ', '\t']) || line.trim().is_empty() {
+                continue;
+            }
+            skip_indented = false;
+        }
+        if let Some(rhs) = top_level_yaml_value(line, key) {
+            if !replaced {
+                out.push(formatted.clone());
+                replaced = true;
+            }
+            skip_indented = is_yaml_multiline_head(rhs);
+            continue;
+        }
+        out.push(line.to_string());
+    }
+    if !replaced {
+        out.push(formatted);
+    }
+    if out.is_empty() {
+        String::new()
+    } else {
+        format!("{}{eol}", out.join(eol))
+    }
+}
+
+/// Remove a top-level key (and any indented block belonging to it) from YAML text.
+fn yaml_remove(text: &str, key: &str) -> (String, bool) {
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = Vec::new();
+    let mut removed = false;
+    let mut skip_indented = false;
+    for line in text.lines() {
+        if skip_indented {
+            if line.starts_with([' ', '\t']) || line.trim().is_empty() {
+                continue;
+            }
+            skip_indented = false;
+        }
+        if let Some(rhs) = top_level_yaml_value(line, key) {
+            removed = true;
+            skip_indented = is_yaml_multiline_head(rhs);
+            continue;
+        }
+        out.push(line.to_string());
+    }
+    let body = if out.is_empty() { String::new() } else { format!("{}{eol}", out.join(eol)) };
+    (body, removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -984,5 +1577,119 @@ mod tests {
                 assert!(p.files.iter().all(|f| f.sha256.len() == 64 && !f.name.contains(['/', '\\'])));
             }
         }
+    }
+
+    #[test]
+    fn yaml_round_trip_preserves_other_keys_and_handles_windows_paths() {
+        let initial = "# Macondo config\ndata-path: /home/user/macondo/data\nopenai-api-key: sk-secret\naliases:\n  zig-engine: nested-not-top-level\n";
+        let path = r"D:\Tools\Crab v0.2\crab.exe";
+        let updated = yaml_set(initial, "zig-engine", path);
+        assert_eq!(yaml_get(&updated, "zig-engine").as_deref(), Some(path));
+        assert!(updated.contains("openai-api-key: sk-secret"));
+        assert!(updated.contains("  zig-engine: nested-not-top-level"));
+
+        // Replacing an existing single-quoted value and removing it cleanly.
+        let single = "default-lexicon: CSW24\nzig-engine: 'C:\\old''s\\crab.exe'\n";
+        assert_eq!(yaml_get(single, "zig-engine").as_deref(), Some("C:\\old's\\crab.exe"));
+        let replaced = yaml_set(single, "zig-engine", "/usr/local/bin/crab");
+        assert_eq!(yaml_get(&replaced, "zig-engine").as_deref(), Some("/usr/local/bin/crab"));
+        assert_eq!(replaced.matches("zig-engine:").count(), 1);
+        let (undone, changed) = yaml_remove(&replaced, "zig-engine");
+        assert!(changed);
+        assert_eq!(yaml_get(&undone, "zig-engine"), None);
+        assert_eq!(undone, "default-lexicon: CSW24\n");
+        let (again, changed2) = yaml_remove(&undone, "zig-engine");
+        assert!(!changed2);
+        assert_eq!(again, undone);
+    }
+
+    #[test]
+    fn macondo_setup_install_gpu_status_and_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("macondo").join("config.yaml");
+        let launchers = dir.path().join("crab-data").join("macondo");
+        let exe_crab = dir.path().join(if cfg!(windows) { "crab.exe" } else { "crab" });
+        let exe_arena = dir.path().join(if cfg!(windows) { "crab-arena.exe" } else { "crab-arena" });
+
+        // 1. Direct CPU setup with canonical `crab` name writes config directly, no launcher.
+        let msg = macondo_install_with(&cfg, Some(&launchers), &exe_crab, MacondoEngine::Cpu, None, false, None, None).unwrap();
+        assert!(msg.contains("CPU, crab-deep-v2"), "{msg}");
+        assert!(!macondo_launcher_path(&launchers).exists());
+        assert_eq!(
+            yaml_get(&fs::read_to_string(&cfg).unwrap(), "zig-engine").as_deref(),
+            Some(exe_crab.to_str().unwrap())
+        );
+        let st = macondo_status_with(&cfg, Some(&launchers), None);
+        assert!(st.contains("Crab (CPU, crab-deep-v2)"), "{st}");
+
+        // 2. GPU setup refuses on CPU-only build with a clear download message.
+        let err = macondo_install_with(&cfg, Some(&launchers), &exe_crab, MacondoEngine::Gpu, None, false, None, None).unwrap_err();
+        assert!(format!("{err:#}").contains("x-crab-gpu-setup"), "{err:#}");
+
+        // 3. GPU setup on a CUDA build creates a launcher script and updates config.yaml.
+        let msg = macondo_install_with(
+            &cfg,
+            Some(&launchers),
+            &exe_crab,
+            MacondoEngine::Gpu,
+            Some("racknet"),
+            true,
+            Some("libraries missing"),
+            Some("/override/engine"),
+        )
+        .unwrap();
+        assert!(msg.contains("GPU, crab-deep-hybrid"), "{msg}");
+        assert!(msg.contains("crab setup gpu"), "{msg}");
+        assert!(msg.contains("MACONDO_ZIG_ENGINE"), "{msg}");
+        let launcher = macondo_launcher_path(&launchers);
+        assert!(launcher.exists());
+        let body = fs::read_to_string(&launcher).unwrap();
+        assert!(body.contains("siu --engine hybrid --rack-model racknet"), "{body}");
+        assert_eq!(
+            yaml_get(&fs::read_to_string(&cfg).unwrap(), "zig-engine").as_deref(),
+            Some(launcher.to_str().unwrap())
+        );
+        let st = macondo_status_with(&cfg, Some(&launchers), None);
+        assert!(st.contains("Crab (GPU, crab-deep-hybrid)"), "{st}");
+
+        // 4. Binary not named `crab` gets a launcher even for CPU so Macondo gets SIU.
+        macondo_install_with(&cfg, Some(&launchers), &exe_arena, MacondoEngine::Cpu, None, false, None, None).unwrap();
+        let body = fs::read_to_string(&launcher).unwrap();
+        assert!(body.contains("siu") && !body.contains("--engine hybrid"), "{body}");
+
+        // 5. Undo removes zig-engine and the launcher script.
+        let undone = macondo_undo_with(&cfg, Some(&launchers), None).unwrap();
+        assert!(undone.contains("built-in engine"), "{undone}");
+        assert!(!launcher.exists());
+        assert_eq!(yaml_get(&fs::read_to_string(&cfg).unwrap(), "zig-engine"), None);
+    }
+
+    #[test]
+    fn macondo_arg_parsing_and_launcher_quoting() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_macondo_args(&s(&[])).unwrap(),
+            MacondoArgs { action: MacondoAction::Install { engine: MacondoEngine::Cpu, rack_model: None }, config: None }
+        );
+        assert_eq!(
+            parse_macondo_args(&s(&["gpu", "--rack-model", "bayesian:4"])).unwrap(),
+            MacondoArgs { action: MacondoAction::Install { engine: MacondoEngine::Gpu, rack_model: Some("bayesian:4".into()) }, config: None }
+        );
+        assert_eq!(
+            parse_macondo_args(&s(&["--engine", "hybrid"])).unwrap().action,
+            MacondoAction::Install { engine: MacondoEngine::Gpu, rack_model: None }
+        );
+        assert_eq!(parse_macondo_args(&s(&["undo"])).unwrap().action, MacondoAction::Undo);
+        assert_eq!(parse_macondo_args(&s(&["--status"])).unwrap().action, MacondoAction::Status);
+        assert!(parse_macondo_args(&s(&["--gpu", "--undo"])).is_err());
+        assert!(parse_macondo_args(&s(&["--cpu", "--gpu"])).is_err());
+        assert!(parse_macondo_args(&s(&["--rack-model", "nope"])).is_err());
+
+        let win = launcher_contents(Path::new(r"C:\100% Crab\crab.exe"), MacondoEngine::Gpu, None, true).unwrap();
+        assert_eq!(win, "@echo off\r\n\"C:\\100%% Crab\\crab.exe\" siu --engine hybrid\r\n");
+        let win = launcher_contents(Path::new("D:\\Jörg\\crab.exe"), MacondoEngine::Gpu, None, true).unwrap();
+        assert_eq!(win, "@echo off\r\nchcp 65001 >nul\r\n\"D:\\Jörg\\crab.exe\" siu --engine hybrid\r\n");
+        let unix = launcher_contents(Path::new("/Users/o'neil/crab"), MacondoEngine::Gpu, Some("racknet"), false).unwrap();
+        assert_eq!(unix, "#!/bin/sh\nexec '/Users/o'\\''neil/crab' siu --engine hybrid --rack-model racknet\n");
     }
 }

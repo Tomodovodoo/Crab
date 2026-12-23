@@ -236,7 +236,20 @@ jobs:
           cargo build --release --locked --manifest-path crab_arena/Cargo.toml --target "${{ matrix.target }}" --bin crab-arena "${features[@]}"
       - name: Weights fetch and verification tests
         if: steps.gate.outputs.skip != 'true'
-        run: cargo test --release --locked --manifest-path crab_arena/Cargo.toml --target "${{ matrix.target }}" --lib "weights::"
+        run: |
+          tests=(cargo test --release --locked --manifest-path crab_arena/Cargo.toml --target "${{ matrix.target }}" --lib "weights::")
+          if [ "${{ matrix.cross }}" != "true" ]; then "${tests[@]}"; exit; fi
+          # Under qemu a child of a program with threads can hang before it
+          # becomes the downloader. Only such a hang is tried again; a test
+          # that fails fails the job.
+          "${tests[@]}" --no-run
+          for try in 1 2 3; do
+            code=0
+            timeout -k 10 120 "${tests[@]}" || code=$?
+            if [ "$code" != 124 ] && [ "$code" != 137 ]; then exit "$code"; fi
+            echo "::warning::try $try hung under qemu"
+          done
+          exit 1
       - name: Package
         if: steps.gate.outputs.skip != 'true'
         run: >

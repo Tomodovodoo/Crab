@@ -193,7 +193,7 @@ pub(super) fn search<T: Send, S: Scorer<T>>(
         return Err("a weighted rack belief needs successive halving".into());
     }
     let known = slots.known_opponent.unwrap_or([0; 27]);
-    let (bag, mut stream) = super::teacher::root_stream(view, known, seed, slots.root_belief.as_ref())?;
+    let (bag, mut stream) = super::teacher::root_stream(view, known, seed, slots.root_belief.as_deref())?;
     let depth = horizon.plies(bag);
     let branch_cost = settings.max_evaluations(depth, bag) as u64;
     if field.len() as u64 * branch_cost > rule.cap {

@@ -18,9 +18,8 @@ know Scrabble. A few words come back often:
 
 | Tiles in the bag | `crab-deep-v2` (CPU) | `crab-deep-hybrid` (GPU) |
 | --- | --- | --- |
-| 31 or more | Rollouts of six moves, judged by a win formula | Rollouts of four moves, judged by the network, with a first check on the CPU |
-| 15 to 30 | The same | The same as the CPU engine |
-| 8 to 14 | The same | Rollouts of six moves, judged by the network |
+| 15 or more | Rollouts of six moves, judged by a win formula. In a longer turn, better ones for the last few moves | The CPU engine's rollouts, and beside them rollouts of four moves, judged by the network |
+| 8 to 14 | Rollouts of six moves, judged by a win formula | Rollouts of six moves, judged by the network and the formula |
 | 5 to 7 | Rollouts, then a second stage with endgames | The same as the CPU engine |
 | 1 to 4 | Compares every move against every rack the opponent can have | The same as the CPU engine |
 | 0 | Solves the endgame | The same as the CPU engine |
@@ -42,6 +41,11 @@ Crab reads a word graph (`.kwg`) and a leave table (`.klv2`), the formats of
 - The part of equity that depends on the number of tiles played is a table, fitted to the
   moves that strong engines played (`crab-core/src/movegen/tiles_left.rs`). Exchanges and
   passes get no such value.
+- The leave in equity is the value in the leave table, a little higher or lower for each
+  letter kept. There is one set of these corrections for up to 11 tiles in the bag, one for
+  12 to 40 and one for more. They hold for the two NWL23 tables that MAGPIE and Macondo
+  publish, and any other is used as it is. The networks and the win formulas read the table's
+  own values.
 
 The numbers in equity and in the win formulas are in `crab-core/src/tuned.rs`. They are fitted
 to recorded games, and a new fit is kept only if it predicts other games better.
@@ -53,13 +57,24 @@ to recorded games, and a new fit is kept only if it predicts other games better.
 1. Crab takes the 64 legal moves with the highest equity.
 2. It plays each move ahead six moves in sampled worlds. All replies are the move with the
    highest equity. At the end of a rollout, a formula turns the score difference, the
-   leaves, the size of the bag and the turn into a chance of winning.
+   leaves, the size of the bag and the turn into a chance of winning. A rollout stops
+   sooner when the bag runs out. The player to move then makes its best static move, and
+   another formula judges the score difference and the tiles that both sides still hold
+   (`crab-core/src/player/match_expectation/first_empty.rs`). It is fitted to 350,000 such
+   endings that Crab's solver judged.
 3. All moves are compared in the same worlds, so luck hits them alike. Crab drops the
    weaker half in steps and spends the time it saves on the rest. It stops early when one
    move is clearly best, or when more time can no longer gain anything that matters.
 4. A move's equity counts as much as 40 worlds in every comparison. So a handful of worlds
    cannot overrule it, and thousands can. When time is too short to try every move in at
    least four worlds, Crab first drops the half with the lowest value so far.
+5. After some thousands of worlds, luck is a smaller problem than what the rollouts get
+   wrong: they stop after six moves, and both sides pick replies by equity alone. So when few
+   moves are still close and enough of the turn is left, Crab spends the rest on better worlds
+   for those moves only (`crab-core/src/player/finalists.rs`,
+   `crab-core/src/player/analysis/deeper.rs`). It plays the same line further, below 31 tiles
+   to its end, or searches one of its replies, and adds what that changes to what it knew. A
+   change counts for less as long as few worlds support it. A short turn never gets this far.
 
 The amount of work decides the result, not the number of threads: with a fixed number of
 worlds, Crab gives the same answer on any number of threads.
@@ -69,22 +84,43 @@ worlds, Crab gives the same answer on any number of threads.
 The network, CrabNet, looks at a position at the end of a rollout and estimates who wins. It
 does not suggest moves. All moves come from the move generator.
 
-At 31 or more tiles in the bag:
+This engine has two judges: the network, and the CPU engine's rollouts with their win
+formula. They are not wrong about the same moves, so Crab decides on a value made of both. The
+cuts, the move that is played and the leader shown on the way all use it
+(`crab-core/src/player/cutoff/judges.rs`).
+
+At 15 or more tiles in the bag:
 
 1. The CPU plays the 64 moves ahead in 192 worlds, as above, and keeps the best 32.
 2. The remaining moves get rollouts of four moves. At each reply, the network compares a few
    candidates (four at the first reply, two later), and the best one is played. The player to
-   reply sees only what a real player would see.
+   reply sees only what a real player would see. The two players draw from opposite ends of
+   the bag, so a move that takes more tiles does not change what the opponent draws. That
+   makes two moves easier to compare.
 3. The CPU plays the same moves ahead without the network, in eight times as many worlds.
    Crab uses the difference to cancel part of the luck in the network's results.
+4. Until the turn ends, the rollouts of step 1 go on for the moves that are left. They run
+   whenever the network's search waits for the graphics card. Once eight moves or fewer are
+   left and the CPU has seen them in 1,500 worlds, it plays them in better worlds, as the CPU
+   engine does at the end of a longer turn.
 
-At 8 to 14 tiles in the bag, the engine uses rollouts of six moves. The replies are the
-moves with the highest equity, and the network judges the end.
+How much each judge counts here depends on two things:
 
-At 15 to 30 tiles in the bag, the CPU engine's search plays. On 93 positions from the GPU
-engine's own games where the two chose differently, the CPU engine's move was worth more.
+- **The bag.** With up to 22 tiles each counts for half. With more tiles the network counts for
+  more, up to 70% at 38. The network is the better judge of a single position, but its
+  rollouts are two moves shorter. That matters most with a middling bag.
+- **How much it has seen.** A judge that has seen a move in only a few worlds counts for less.
+  300 of the network's worlds weigh as much as 1,500 of the CPU's. The better worlds can
+  make the CPU's judgement count for up to twice as much. As in the CPU engine, a
+  move's equity counts for as much as 40 worlds.
 
-The network needs some time before it helps: about 1 second at 31 or more tiles and 0.3
+At 8 to 14 tiles in the bag, the engine uses rollouts of six moves, and the replies are the
+moves with the highest equity. Those are the rollouts of the CPU engine. So both judges look
+at the end of every one of them, and no second set is needed. There the network counts for
+85%, 75% and 65% with 1, 4 and 8 or more tiles left. Many of these rollouts stop earlier, where
+the bag runs out. The CPU engine has a good formula for that point, so each counts for half.
+
+The network needs some time before it helps: about 1 second at 15 or more tiles and 0.3
 seconds at 8 to 14, on 12 threads and an RTX 3070 Ti. Crab measures this on its own turns.
 It gives a shorter turn to the CPU engine's search.
 
@@ -177,15 +213,16 @@ The tiles that the opponent drew after their move are always random.
 
 **The default.** For each rack that Crab draws, it asks how well the opponent's last move
 fits. If a much better move was possible with that rack, the rack becomes less likely.
-Crab assumes that a player's chance of choosing a move falls as the move loses equity
-(`bayesian:3` sets how fast, in points). Two extra threads do this while the search runs, so
+Crab assumes that a player's chance of choosing a move falls as the move loses equity. How
+fast is fitted for each size of the bag to what players of recorded games really kept
+(`crab-core/src/tuned.rs`): from 1.25 points in the first turns to 4.5 at 5 to 7 tiles.
+`bayesian:3` leaves that as it is, and `bayesian:6` trusts the move half as much. Two extra threads do this while the search runs, so
 the search starts at once. After a number of different racks Crab stops scoring new ones and
 draws from those it has: 256 on a turn of half a second or less, rising with the time to
 8,192 on a turn of 16 seconds.
 
-With 14 tiles in the bag or fewer, a move says less about the leave. There the weighing
-counts for a part only, and RackNet for the rest: 30% at 1 to 4 tiles, 40% at 5 to 7, 50% at 8
-to 10 and 65% at 11 to 14.
+The weighing counts for a part, and RackNet for the rest. The part is fitted too: 98% in the
+first turns, down to 30% at 1 to 4 tiles, where a move says less about the leave.
 
 After an exchange or a pass, there is no such weighing. Then the default is RackNet alone.
 
@@ -210,18 +247,29 @@ A game turn drops moves on the way, and more time after that cannot bring them b
 analysis (`crab analyze`, or `sim` and `infinite` in the console) works differently:
 
 - **No move is dropped.** Every candidate stays in. The best ones get the most worlds, and
-  each of the others gets at least 1/32 as many as the leader, so a move that was
-  underrated can climb back. In a long run the list grows from 64 moves to 256 and then
-  1,024.
-- **It looks further as time passes.** At 5 or more tiles in the bag it starts with six
-  moves ahead (at 5 to 7 tiles, to the end of the game). When more of that no longer tells
-  the best moves apart, those are played to the end of the game, with both players searching
-  their replies. There are three such levels, each more careful than the last. All worlds of
-  all levels count toward one value, so a longer run builds on a shorter one.
+  the others keep getting some, so a move that was underrated can climb back. In a long run
+  the list grows from 64 moves to every legal one, the most promising first. That takes
+  about a minute.
+- **It has many ways to judge a move.** With 15 or more tiles in the bag it starts with six
+  moves ahead, both players making their best static move. Then it measures what better play
+  would change: the game played to its end, the opponent's reply searched, our next move
+  searched and the one or two after it, the last tiles searched and solved. After that it
+  searches every reply again with twice the moves on twice the deals, and so on. It compares
+  the better and the plainer way to play on the same draws, so it needs few worlds to see a
+  difference. All of it counts toward one value, so a longer run builds on a shorter one.
+  The players draw from opposite ends of the bag here too.
+- **It always does what helps most.** More worlds, another way to judge the same move, a move
+  not looked at yet: each piece of work has a price, and each is expected to make the choice
+  better by so much. Crab does the one that helps most for its price, again and again
+  (`crab-core/src/player/next.rs`). There is no last step, so an analysis goes on getting
+  better until you stop it, and it uses no more memory after an hour than after a minute.
+- **At 5 to 14 tiles** it is the search a turn has at 5 to 7, without an end: every world is
+  played to the end of the game, and with time the replies are searched ever more carefully
+  and the endgames solved.
 - **At 1 to 4 tiles** it is the solver described above, and it can end by itself.
 - **At an empty bag** every legal move is solved, with limits that grow each round.
-- **The errors it prints are honest.** They include the levels that it has not played yet and
-  what it does not know about the opponent's rack.
+- **The errors it prints are honest.** They include what the ways to judge that it has not
+  tried yet may still change.
 - **It says what is proved.** `exact` marks a move whose value is proved. The best
   move is proved only when every legal move has an exact value.
 - **It stops at once.** `stop` ends the search and prints the latest full result.
@@ -230,8 +278,35 @@ analysis (`crab analyze`, or `sim` and `infinite` in the console) works differen
 With `--engine hybrid` and at least eight tiles in the bag, the CPU analysis opens and
 answers while the network loads. Then the network takes over with one search that goes on
 until its time, a limit or `stop` ends it. It drops no moves either, and reports the chance of
-winning and the expected score. It keeps the depth of the GPU engine's game search however long
-it runs: more time gives more worlds.
+winning and the expected score.
+
+More worlds only remove noise, and after some seconds little noise is left. So when an analysis
+on the GPU may take 20 seconds or more, it goes on differently once the best moves' values are
+steady, or after 20 seconds. From then on it asks one question again and again: which piece of
+work is most likely to show that another move is better, for the time it takes? The pieces are:
+
+- **More worlds** for the best move and those close behind it.
+- **Another way to judge them.** The network also sees the board with rows and columns
+  exchanged, and a second network judges it if you have one (see
+  [cli.md](cli.md#network-files)). The game is played two moves further, and two more after
+  that. More replies are compared, twice as many each time. Replies are tried on a number of
+  deals first, twice as many each time. The game is played until the bag is empty and the
+  ending is solved. Each way is compared with the one before it on the same draws, so it needs
+  few worlds to see a difference.
+- **A move that nobody has looked at yet**, until every legal move is in the list.
+
+Crab notices during the analysis how much each way changes the values in this position, and
+spends its time accordingly. A small part always goes to the moves that look worse and to ways
+it has not tried. There is no last step: the graphics card works until you stop the analysis.
+
+The whole CPU analysis above runs beside the network as a second judge. Each move's value is the
+word of both, and each counts by its noise and by how far it may be from the truth. That distance
+is in the error that Crab prints from the start. It gets smaller as more ways have been tried, but
+never reaches zero.
+
+In the output, `x-crab-level` 2 and higher mark this phase: it counts the ways in which the best
+move has been judged. An analysis with a number of iterations does not enter it, because it
+always gives the same result.
 
 ## Known limits
 
@@ -245,10 +320,12 @@ it runs: more time gives more worlds.
 - **The guess about the opponent's tiles is worst late in the game.** With few tiles left,
   good players choose moves for other reasons than equity.
 - **The win formulas are fitted to NWL23 games.** With other lexica, treat the chance of
-  winning as approximate. CrabNet's searches keep an older formula with three steps, because
-  the network was trained with it.
+  winning as approximate. CrabNet itself gets an older formula with three steps as input,
+  because it was trained with it.
 - **CrabNet and RackNet know only NWL23.**
 - **Crab does not think during the opponent's turn.**
+- **A very short endgame analysis can miss its search.** With a limit of less than a second on a
+  busy computer it can show a move that it has not searched.
 
 ## The source code
 

@@ -306,8 +306,8 @@ fn set_option(s: &mut Session, args: &str) -> Result<()> {
         }
         "x-crab-engine" => {
             s.opts.player = match value.to_ascii_lowercase().as_str() {
-                "crab-deep-v2" => super::CHAMPION.into(),
-                "crab-deep-hybrid" => "crab-deep-hybrid".into(),
+                "crab-deep-v2" | "v2" | "cpu" => super::CHAMPION.into(),
+                "crab-deep-hybrid" | "hybrid" | "gpu" => "crab-deep-hybrid".into(),
                 _ => bail!("bad-option x-crab-engine {value}"),
             };
             s.engine.player = s.opts.player.clone();

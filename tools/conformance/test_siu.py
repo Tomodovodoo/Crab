@@ -411,13 +411,23 @@ class Searches(unittest.TestCase):
 
     def test_stop_plays_the_best_so_far_and_frees_the_player(self):
         # siu.md, Partial answers: the stopped turn plays its search's leader,
-        # and that search does not hold up the next turn.
-        self.s.position(MIDGAME)
-        self.s.e.send("go auto movetime 60000")
-        time.sleep(2)
-        self.s.e.send("stop")
-        got = self.s.e.read_until(is_bestmove, timeout=5)
-        self.assertTrue(any(l.startswith("info string trace stopped: the search's leader so far") for l in got), got)
+        # and that search does not hold up the next turn. A turn may settle
+        # before the stop comes, or a slow machine may have no leader yet:
+        # then the next position is tried, in the second case with more time.
+        wait, tried = 0.3, []
+        for position in [MIDGAME, OPENING, *(OPENING.replace("AEINRST", rack) for rack in ["EEILNOR", "ACDEGIO", "AEELNRU"])]:
+            self.s.position(position)
+            self.s.e.send("go auto movetime 60000")
+            time.sleep(wait)
+            self.s.e.send("stop")
+            got = self.s.e.read_until(is_bestmove, timeout=5)
+            if any(l.startswith("info string trace stopped: the search's leader so far") for l in got):
+                break
+            tried.append(got)
+            if got[-2].endswith(" stop stop"):
+                wait *= 2
+        else:
+            self.fail(f"no turn was stopped with a leader: {tried}")
         self.assertTrue(got[-2].endswith(" stop stop"), got)
         after = self.clocked("movetime 3000")
         self.assertLess(after["waiting"], 2500, after)

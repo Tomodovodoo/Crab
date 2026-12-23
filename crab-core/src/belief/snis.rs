@@ -17,11 +17,11 @@
 //! uniform from U' - L under both target and proposal and cancels.
 //! Exchanges and passes take W = 1.
 //!
-//! Up to bag 14 the target mixes that posterior with the proposal
+//! The target mixes that posterior with the proposal
 //! ([`static_share`]): with a the static read's share, a world weighs
 //! a W / mean(W) + 1 - a. The mean is taken over the worlds so far at each
 //! wave boundary. The proposal's part, its uniform share included, is what
-//! an opponent the static read misjudges keeps. From bag 15 up a = 1.
+//! an opponent the static read misjudges keeps. a is fitted by bag.
 //!
 //! Psi is scored on a background pool while the wave's rollouts run and is
 //! read only at the wave boundary, so fixed-work results do not depend on
@@ -33,7 +33,7 @@
 //! deliberate bias toward the proposal, traded for variance; the book counts
 //! how often it binds.
 use super::{LastMove, LeaveModel, Policy, Predictor, Scored, Seen, count, single::{binomial, minus, plus}, ways};
-use crate::{Rack, klv::Klv, movegen::Kwg, player::Rng};
+use crate::{Rack, klv::Klv, movegen::Kwg, player::Rng, tuned::OPPONENT_READ};
 use std::{collections::HashMap, sync::Mutex};
 
 /// Share of the uniform physical prior in the proposal mixture.
@@ -42,26 +42,25 @@ pub const EPSILON: f64 = super::UNIFORM_SHARE;
 pub const ESS_FLOOR: f64 = 0.25;
 const BISECTIONS: usize = 40;
 
-/// The static read's share of the target after a placement, by the bag the
-/// observer sees; the rest is the proposal, RackNet with its uniform share.
-/// The static softmax reads a move made for the endgame badly: below uniform
-/// at bag 1, and worse than RackNet up to bag 14.
+/// How a placement made with `bag` tiles in the bag is read: points of static
+/// equity a unit of log odds takes, the share of moves that ignore equity,
+/// and the static read's share of the target beside RackNet and beside a
+/// plain draw.
 ///
-/// Fitted on the 21,645-row RackNet holdout (5,907 placements at these bags;
-/// 22 December 2026) in bits per kept leave over the static read alone,
-/// self-play / outside engines: +0.69 / +0.31 at bag 1, +0.52 / +0.36 at
-/// bags 2 to 7, +0.29 / +0.09 at 8 to 14. Each loss is flat within 0.02 bits
-/// over 0.1 of its share. From 15 up the best share gains at most 0.06 bits
-/// and the static read stands alone. Where no RackNet knows the lexicon the proposal
-/// is the physical prior, which deserves less (the second column).
+/// Strong engines follow static equity closely in the first turns and
+/// loosely near the end of the bag, where they play for the endgame.
+/// `tools/tune.py` fits the four together to what players of recorded games
+/// really kept (`tools/fixtures/tune/README.md`).
+fn fitted(bag: usize) -> (f32, f32, f64, f64) {
+    let row = OPPONENT_READ.iter().find(|r| bag <= r.0).unwrap_or(&OPPONENT_READ[OPPONENT_READ.len() - 1]);
+    (row.1, row.2, row.3, row.4)
+}
+
+/// The static read's share of the target after a placement, by the bag before
+/// it; the rest is the proposal: RackNet with its uniform share where it has
+/// `learned` the lexicon, else the physical prior.
 pub fn static_share(bag: usize, learned: bool) -> f64 {
-    let (net, prior) = match bag {
-        0..=4 => (0.3, 0.5),
-        5..=7 => (0.4, 0.7),
-        8..=10 => (0.5, 0.8),
-        11..=14 => (0.65, 0.9),
-        _ => (1., 1.),
-    };
+    let (_, _, net, prior) = fitted(bag);
     if learned { net } else { prior }
 }
 /// Fewest unique leaves scored per root before the posterior is frozen into
@@ -73,6 +72,9 @@ pub fn static_share(bag: usize, learned: bool) -> f64 {
 pub const SCORE_CAP: usize = 256;
 /// Most unique leaves scored, for turns and analyses of 16 seconds and more.
 pub const MOST_SCORED: usize = 8192;
+/// Scores a root remembers. An analysis goes on drawing new leaves after the
+/// freeze, and works out again what is past this.
+const REMEMBERED: usize = 1 << 17;
 
 /// Unique leaves a root with `budget` left scores before it freezes. After
 /// the freeze no gap's standard error falls below its spread over the root
@@ -203,8 +205,13 @@ enum Source<'a> {
 }
 
 impl<'a> Likelihood<'a> {
+    /// The default temperature reads the move as fitted at its bag; another
+    /// one scales that, so twice the default trusts the move half as much.
     pub fn new(kwg: &'a Kwg, klv: &'a Klv, last: &'a LastMove, policy: Policy, unit: bool) -> Self {
-        let source = Source::Static { predictor: Predictor::new(kwg, klv, last), policy, placed: last.placed() };
+        let (points, ignored, ..) = fitted(last.bag);
+        let usual = super::Settings::default().policy.temperature;
+        let policy = Policy { temperature: points * policy.temperature / usual, floor: ignored };
+        let source = Source::Static { predictor: Predictor::new(kwg, klv, last).with_placed(), policy, placed: last.placed() };
         Self { source, share: 1., cap: SCORE_CAP, cache: Default::default(), unit, possible: Default::default(), closed: Default::default() }
     }
 
@@ -223,6 +230,9 @@ impl<'a> Likelihood<'a> {
     }
 
     pub fn unit(&self) -> bool { self.unit }
+
+    /// Unique leaves scored before the root freezes.
+    pub fn most(&self) -> usize { self.cap }
 
     /// Every leave scored so far has Psi zero: no rack among them could have
     /// played the last move (a phony that stood, a move off the lexicon).
@@ -252,6 +262,18 @@ impl<'a> Likelihood<'a> {
         self.log_psi_timed(leave).0
     }
 
+    /// Take over what another likelihood of the same move has scored.
+    pub fn learn(&self, scores: &[(Rack, f64)]) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.closed.load(Relaxed) {
+            return;
+        }
+        if scores.iter().any(|s| s.1 > f64::NEG_INFINITY) {
+            self.possible.store(true, Relaxed);
+        }
+        self.cache.lock().expect("likelihood cache").extend(scores.iter().copied());
+    }
+
     /// `log_psi`, with the time spent scoring when the leave was not cached.
     fn log_psi_timed(&self, leave: &Rack) -> (f64, Option<std::time::Duration>) {
         if let Some(&v) = self.cache.lock().expect("likelihood cache").get(leave) { return (v, None) }
@@ -264,7 +286,10 @@ impl<'a> Likelihood<'a> {
         if v > f64::NEG_INFINITY {
             self.possible.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        self.cache.lock().expect("likelihood cache").insert(*leave, v);
+        let mut cache = self.cache.lock().expect("likelihood cache");
+        if cache.len() < REMEMBERED {
+            cache.insert(*leave, v);
+        }
         (v, Some(spent))
     }
 
@@ -606,6 +631,17 @@ impl<'a> Weigher<'a> {
         assert!(self.frozen.set(particles).is_ok(), "the root's posterior froze twice");
     }
 
+    /// Freeze the posterior as it stands, however few leaves are scored, for
+    /// another search to go on from this read. Not where the last move is
+    /// impossible or no world weighs anything but one: there is no posterior.
+    pub fn freeze_now(&self, book: &mut WorldBook) {
+        if self.likelihood.unit || book.frozen() || book.unit() || self.likelihood.impossible() {
+            return;
+        }
+        let particles = Particles { scored: self.likelihood.cached(), ..book.freeze() };
+        assert!(self.frozen.set(particles).is_ok(), "the root's posterior froze twice");
+    }
+
     /// A new world book for this root. Once the root's posterior is frozen,
     /// every later book (a deeper analysis level, another search of the
     /// same root) starts frozen too: the same particles, the same freeze
@@ -757,14 +793,33 @@ impl WorldBook {
     /// Weight of world i under the current exponent and mixture. Exactly 1.0
     /// for every world while all are unit worlds, and at gamma 0.
     pub fn weight(&self, i: u32) -> f64 {
-        let w = self.tilted(i);
-        if self.share == 1. || self.unit || self.gamma == 0. { w } else { self.share * w / self.mean + (1. - self.share) }
+        let w = self.tilted(self.log_w[i as usize]);
+        if self.unit { w } else { self.mixed(w) }
     }
 
-    /// W^gamma of world i, before any mixture.
-    fn tilted(&self, i: u32) -> f64 {
-        let x = self.log_w[i as usize];
-        if x == 0. || self.gamma == 0. { 1. } else { (self.gamma * x).exp() }
+    /// The same for a world this book does not hold, by its log W. Once the
+    /// book is frozen that is the weight of any world drawn after it.
+    pub fn weigh(&self, log_w: f64) -> f64 {
+        self.mixed(self.tilted(log_w))
+    }
+
+    /// W^gamma, before any mixture.
+    fn tilted(&self, log_w: f64) -> f64 {
+        if log_w == 0. || self.gamma == 0. { 1. } else { (self.gamma * log_w).exp() }
+    }
+
+    fn mixed(&self, tilted: f64) -> f64 {
+        if self.share == 1. || self.gamma == 0. { tilted } else { self.share * tilted / self.mean + (1. - self.share) }
+    }
+
+    /// Drops the tempering where the exact weights count for `least` worlds
+    /// or more. Tempering serves a few worlds; a long run has no use for its
+    /// lean towards the proposal.
+    pub fn trust(&mut self, least: f64) {
+        if !self.frozen && !self.unit && self.gamma < 1. && self.ess_ratio(1.) * self.log_w.len() as f64 >= least {
+            self.gamma = 1.;
+            self.mean = if self.share == 1. { 1. } else { self.log_w.iter().map(|x| x.exp()).sum::<f64>() / self.log_w.len() as f64 };
+        }
     }
 
     /// ESS/N of the mixture at this exponent. With r the ratio of W^gamma
@@ -922,7 +977,7 @@ impl Weighted {
     }
     fn fold_parts(&mut self, book: &WorldBook, world: u32, x: f64, n: usize) {
         self.gamma = book.gamma;
-        let w = book.tilted(world);
+        let w = book.tilted(book.log_w[world as usize]);
         if w > 0. {
             self.tilted.0 += w;
             self.tilted.1 += w * (x - self.tilted.1) / self.tilted.0;
@@ -1128,7 +1183,7 @@ impl Pinned {
             policy.temperature = t;
         }
         let placement = matches!(last.seen, Seen::Place(..));
-        let share = static_share(last.bag_after(), super::racknet_choice(lex, klv) != super::multiset::Choice::Uniform);
+        let share = static_share(last.bag, super::racknet_choice(lex, klv) != super::multiset::Choice::Uniform);
         let target = (share, score_cap(deadline.saturating_duration_since(std::time::Instant::now())));
         Self::from_deal(deal, Some(last), policy, mode == super::RackBelief::SnisUnit, placement).map(|p| Self { target, ..p })
     }

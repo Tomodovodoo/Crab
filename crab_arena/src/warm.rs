@@ -190,7 +190,7 @@ fn search_record(
         let mut record = json!({"row":row,"action":action,"score":c.score,"samples":c.samples});
         match objective {
             FixedObjective::Spread => record["mean_spread"] = json!(c.mean),
-            FixedObjective::MatchExpectation | FixedObjective::StateExpectation | FixedObjective::WinCurve => {
+            FixedObjective::MatchExpectation | FixedObjective::StateExpectation | FixedObjective::WinCurve { .. } => {
                 ensure!(
                     seed_split(seed) == 1 && (0.0..=1.0).contains(&c.mean),
                     "invalid validation match value"

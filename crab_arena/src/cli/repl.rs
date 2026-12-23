@@ -1508,6 +1508,7 @@ mod tests {
 
     /// What the console writes for `lines`, with the free word list.
     fn typed(lines: &[&str]) -> String {
+        let _serial = super::super::tests::serial();
         let paper = Paper::default();
         let opts = Options {
             data: Some(concat!(env!("CARGO_MANIFEST_DIR"), "/../data").into()), lexicon: "ENABLE".into(), threads: 1,

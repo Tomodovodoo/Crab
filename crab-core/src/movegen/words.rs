@@ -8,82 +8,76 @@
 //! map whether any word is spelled by exactly those tiles plus the tiles in
 //! the window. Words that exist are checked against the board and scored.
 //!
-//! `WordMap` keys every word by the product of one prime per letter, which is
-//! unique and fits in 128 bits for fifteen letters.
+//! `WordMap` keys every word by a sum of one random number per letter. The
+//! sum is the same for every anagram, and the key of a hand and the tiles
+//! already on the board is the sum of their keys. Two letter sets could share
+//! a key, so a word only counts once its tiles match the hand's.
 use super::{
-    ACCEPT, ARC, Action, Cell, END, Kwg, Prepared, VALUE,
+    ACCEPT, ARC, Action, END, Kwg, Prepared,
     best::{Best, Subsets},
-    premium, tiles_left, value,
+    tiles_left,
 };
-use crate::Rack;
+use crate::{Rack, lanes::LaneSet};
 use std::sync::{Arc, Weak};
 
-const PRIME: [u128; 27] = [
-    1, 5, 53, 31, 29, 2, 61, 37, 43, 7, 97, 79, 19, 47, 13, 11, 41, 101, 17, 3, 23, 59, 73, 67, 89,
-    71, 83,
-];
-
-mod bounds;
+mod book;
+mod hands;
+mod lane;
 mod positions;
-mod runs;
+mod replies;
+mod search;
 mod stems;
-use bounds::HandBlock;
+mod vector;
+pub(crate) use book::{Book, Text};
+use hands::RackHands;
 use positions::Positions;
-use runs::Runs;
+pub(crate) use replies::{CommonReplies, Replies};
 use stems::Stems;
 
 pub struct WordMap {
-    runs: Arc<Runs>,
-    positions: Positions,
+    positions: Arc<Positions>,
     stems: Stems,
-    keys: Vec<u128>,
-    /// Reject absent anagram classes without touching the full keys table.
+    /// Key of each machine letter.
+    codes: [u64; 32],
+    /// One bit per hash of a word's key. It rejects most other keys without
+    /// touching the larger tables.
     present: Vec<u64>,
-    /// Offset into `letters` and word count for the key in the same slot.
-    spans: Vec<(u32, u32)>,
+    /// Open addressing: 36 key bits, 22 bits of offset into `letters`, and
+    /// the number of words with this key in the low 6. Zero is free.
+    slots: Vec<u64>,
+    shift: u32,
     /// Words grouped by key, each as machine letters 1..=26.
     letters: Vec<u8>,
-    shift: u32,
     /// For a key missing one letter of some word, the letters that complete
     /// it. Slots are shared, so a mask can also name letters that do not.
     blank: Vec<u32>,
+    words: usize,
 }
 
-const BLANK_BITS: u32 = 22;
-
-fn slot(key: u128, shift: u32) -> usize {
-    (((key as u64) ^ ((key >> 64) as u64).rotate_left(29)).wrapping_mul(0x9e3779b97f4a7c15)
-        >> shift) as usize
-}
+const PRESENT_BITS: u32 = 20;
+const PRESENT: usize = 1 << (PRESENT_BITS - 6);
+const BLANK_BITS: u32 = 20;
+const TAIL: u32 = 28;
 
 impl WordMap {
     /// Every word in the lexicon: the GADDAG paths that spell a whole word
     /// backwards, as `Kwg::contains_word` reads them.
     pub fn new(kwg: &Kwg) -> Self {
-        let mut found: Vec<(u128, u32, u8)> = Vec::new();
+        let mut spans: Vec<(u32, u8)> = Vec::new();
         let mut text: Vec<u8> = Vec::new();
-        let mut word = Vec::new();
-        fn visit(
-            kwg: &Kwg,
-            mut i: usize,
-            word: &mut Vec<u8>,
-            key: u128,
-            found: &mut Vec<(u128, u32, u8)>,
-            text: &mut Vec<u8>,
-        ) {
+        fn visit(kwg: &Kwg, mut i: usize, word: &mut Vec<u8>, spans: &mut Vec<(u32, u8)>, text: &mut Vec<u8>) {
             loop {
                 let n = kwg.nodes[i];
                 let letter = (n >> 24) as u8;
                 // Separator arcs lead to partial words; skip them.
                 if letter != 0 {
                     word.push(letter);
-                    let key = key * PRIME[usize::from(letter)];
                     if n & ACCEPT != 0 {
-                        found.push((key, text.len() as u32, word.len() as u8));
+                        spans.push((text.len() as u32, word.len() as u8));
                         text.extend(word.iter().rev());
                     }
                     if word.len() < 15 && n & ARC != 0 {
-                        visit(kwg, (n & ARC) as usize, word, key, found, text);
+                        visit(kwg, (n & ARC) as usize, word, spans, text);
                     }
                     word.pop();
                 }
@@ -95,54 +89,101 @@ impl WordMap {
         }
         let root = (kwg.nodes[1] & ARC) as usize;
         if root != 0 {
-            visit(kwg, root, &mut word, 1, &mut found, &mut text);
+            visit(kwg, root, &mut Vec::new(), &mut spans, &mut text);
         }
+        assert!(text.len() < 1 << 22, "lexicon exceeds the word map's offsets");
+        // Redraw the letters' numbers until the stored part of every key names
+        // one letter set.
+        let mut draws = crate::player::Rng::new(0x6a09e667f3bcc908);
+        for _ in 0..64 {
+            let mut codes = [0; 32];
+            for code in &mut codes[1..=26] {
+                *code = draws.below(usize::MAX) as u64;
+            }
+            if let Some(map) = Self::keyed(codes, &spans, &text) {
+                return map;
+            }
+        }
+        panic!("no distinct word keys");
+    }
+
+    fn keyed(codes: [u64; 32], spans: &[(u32, u8)], text: &[u8]) -> Option<Self> {
+        let word = |start: u32, len: u8| &text[start as usize..start as usize + usize::from(len)];
+        let key = |word: &[u8]| word.iter().fold(0u64, |key, &c| key.wrapping_add(codes[usize::from(c)]));
+        let mut found: Vec<(u64, u32, u8)> =
+            spans.iter().map(|&(start, len)| (key(word(start, len)), start, len)).collect();
         found.sort_unstable();
-        let classes = found.chunk_by(|a, b| a.0 == b.0).count();
-        let bits = (classes * 2).next_power_of_two().trailing_zeros().max(4);
-        let size = 1usize << bits;
-        let mut map = Self {
-            stems: Stems::new(&found, &text),
-            runs: Arc::new(Runs::new(&found, &text)),
-            positions: Positions::new(&found, &text),
-            keys: vec![0; size],
-            present: vec![0; size.min(1 << 14)],
-            spans: vec![(0, 0); size],
-            letters: Vec::with_capacity(text.len()),
-            shift: 64 - bits,
-            blank: vec![0; 1 << BLANK_BITS],
+        let sorted = |&(_, start, len): &(u64, u32, u8)| {
+            let mut letters = word(start, len).to_vec();
+            letters.sort_unstable();
+            letters
         };
-        for class in found.chunk_by(|a, b| a.0 == b.0) {
-            let bit = slot(class[0].0, map.shift - 6);
-            let bucket = (bit >> 6) & (map.present.len() - 1);
-            map.present[bucket] |= 1 << (bit & 63);
-            let mut at = slot(class[0].0, map.shift);
-            while map.keys[at] != 0 {
-                at = (at + 1) & (size - 1);
+        let classes: Vec<_> = found.chunk_by(|a, b| a.0 == b.0).collect();
+        if classes.iter().any(|class| class[1..].iter().any(|w| sorted(w) != sorted(&class[0]))) {
+            return None;
+        }
+        let mut tags: Vec<u64> = classes.iter().map(|class| class[0].0 << TAIL).collect();
+        tags.sort_unstable();
+        if tags.windows(2).any(|pair| pair[0] == pair[1]) {
+            return None;
+        }
+        let bits = (classes.len() * 5 / 4).next_power_of_two().trailing_zeros().max(4);
+        let mut map = Self {
+            stems: Stems::new(&found, text),
+            positions: Arc::new(Positions::new(&found, text)),
+            codes,
+            present: vec![0; PRESENT],
+            slots: vec![0; 1 << bits],
+            shift: 64 - bits,
+            letters: Vec::with_capacity(text.len()),
+            blank: vec![0; 1 << BLANK_BITS],
+            words: found.len(),
+        };
+        for class in classes {
+            let (key, start, len) = class[0];
+            let bit = key >> (64 - PRESENT_BITS);
+            map.present[(bit >> 6) as usize] |= 1 << (bit & 63);
+            let mut at = (key >> map.shift) as usize;
+            while map.slots[at] != 0 {
+                at = (at + 1) & (map.slots.len() - 1);
             }
-            map.keys[at] = class[0].0;
-            let (_, start, len) = class[0];
-            for &letter in &text[start as usize..start as usize + usize::from(len)] {
-                let short = class[0].0 / PRIME[usize::from(letter)];
-                map.blank[slot(short, 64 - BLANK_BITS)] |= 1 << letter;
+            assert!(class.len() < 64);
+            map.slots[at] = key << TAIL | (map.letters.len() as u64) << 6 | class.len() as u64;
+            for &letter in word(start, len) {
+                let short = key.wrapping_sub(codes[usize::from(letter)]);
+                map.blank[(short >> (64 - BLANK_BITS)) as usize] |= 1 << letter;
             }
-            map.spans[at] = (map.letters.len() as u32, class.len() as u32);
             for &(_, start, len) in class {
-                map.letters
-                    .extend_from_slice(&text[start as usize..start as usize + usize::from(len)]);
+                map.letters.extend_from_slice(word(start, len));
             }
         }
-        map
+        Some(map)
+    }
+
+    /// Puts this dictionary's masks beside `klv`'s leaves, once.
+    #[inline]
+    fn join(&self, klv: &crate::klv::Klv) {
+        klv.join(|| self.positions.clone(), self.id(), |place| self.stems.at(place));
+    }
+
+    /// Names this map while it lives.
+    fn id(&self) -> usize {
+        Arc::as_ptr(&self.positions) as usize
     }
 
     pub fn words(&self) -> usize {
-        self.spans.iter().map(|s| s.1 as usize).sum()
+        self.words
+    }
+
+    #[inline(always)]
+    fn code(&self, letter: u8) -> u64 {
+        self.codes[usize::from(letter & 31)]
     }
 
     /// A superset of the letters that turn `key` into the key of a word.
-    #[inline]
-    fn completions(&self, key: u128) -> u32 {
-        self.blank[slot(key, 64 - BLANK_BITS)]
+    #[inline(always)]
+    fn completions(&self, key: u64) -> u32 {
+        self.blank[(key >> (64 - BLANK_BITS)) as usize]
     }
 
     /// Number of seven-letter NWL words an entire rack can spell before board
@@ -151,115 +192,91 @@ impl WordMap {
         if rack.iter().map(|&v| usize::from(v)).sum::<usize>() != 7 {
             return 0;
         }
-        let key = (0..26).fold(1u128, |k, i| k * PRIME[i + 1].pow(u32::from(rack[i])));
-        let word_count = |product| self.lookup(product, 7).len() / 7;
+        let count = |wild: &[usize]| {
+            let mut counts = *rack;
+            counts[26] = 0;
+            wild.iter().for_each(|&letter| counts[letter] += 1);
+            let key = counts.iter().zip(&self.codes[1..])
+                .fold(0u64, |key, (&n, code)| key.wrapping_add(code.wrapping_mul(u64::from(n))));
+            let (start, words) = self.find(key).unwrap_or((0, 0));
+            self.words_at(start, words, 7).chunks_exact(7).filter(|word| {
+                let mut left = counts;
+                word.iter().all(|&c| {
+                    let n = &mut left[usize::from(c) - 1];
+                    *n = n.wrapping_sub(1);
+                    *n != u8::MAX
+                })
+            }).count()
+        };
         match rack[26] {
-            0 => word_count(key),
-            1 => PRIME[1..].iter().map(|p| word_count(key * p)).sum(),
-            2 => (1..=26)
-                .flat_map(|i| PRIME[i..].iter().map(move |p| key * PRIME[i] * p))
-                .map(word_count)
-                .sum(),
+            0 => count(&[]),
+            1 => (0..26).map(|a| count(&[a])).sum(),
+            2 => (0..26).flat_map(|a| (a..26).map(move |b| [a, b])).map(|pair| count(&pair)).sum(),
             _ => 0,
         }
     }
 
-    /// The natural tiles include any letters already on the board.
-    fn may_spell(&self, key: u128, blanks: u8, len: usize) -> bool {
-        match blanks {
-            0 => !self.lookup(key, len).is_empty(),
-            1 => self.completions(key) != 0,
-            _ => PRIME[1..]
-                .iter()
-                .any(|p| self.completions(key * p) != 0),
-        }
+    /// Whether a word may have this key. Few other keys pass.
+    #[inline(always)]
+    fn may_hold(&self, key: u64) -> bool {
+        let bit = key >> (64 - PRESENT_BITS);
+        self.present[(bit >> 6) as usize & (PRESENT - 1)] >> (bit & 63) & 1 != 0
     }
 
-    /// The words of `len` letters whose letters multiply to `key`, end to end.
-    #[inline]
-    fn lookup(&self, key: u128, len: usize) -> &[u8] {
-        let bit = slot(key, self.shift - 6);
-        let mut at = bit >> 6;
-        if self.present[at & (self.present.len() - 1)] & (1 << (bit & 63)) == 0 {
-            return &[];
-        }
+    /// Offset and number of the words with this key. A foreign key can find
+    /// another set's words, so callers check the letters.
+    #[inline(always)]
+    fn find(&self, key: u64) -> Option<(u32, u32)> {
+        let mask = self.slots.len() - 1;
+        let mut at = (key >> self.shift) as usize;
         loop {
-            let found = self.keys[at];
-            if found == key {
-                let (start, count) = self.spans[at];
-                return &self.letters[start as usize..start as usize + count as usize * len];
+            let slot = self.slots[at & mask];
+            if slot == 0 {
+                return None;
             }
-            if found == 0 {
-                return &[];
+            if (slot ^ key << TAIL) >> TAIL == 0 {
+                return Some(((slot >> 6) as u32 & ((1 << 22) - 1), (slot & 63) as u32));
             }
-            at = (at + 1) & (self.keys.len() - 1);
+            at += 1;
         }
+    }
+
+    /// `count` words of `len` letters from `start` on, end to end.
+    #[inline(always)]
+    fn words_at(&self, start: u32, count: u32, len: usize) -> &[u8] {
+        self.letters.get(start as usize..start as usize + count as usize * len).unwrap_or(&[])
+    }
+
+    /// Asks for the memory `may_hold`, `find` and `words_at` will read.
+    #[inline(always)]
+    fn fetch_bit(&self, key: u64) {
+        fetch(&self.present, (key >> (64 - PRESENT_BITS + 6)) as usize);
+    }
+    #[inline(always)]
+    fn fetch_slot(&self, key: u64) {
+        fetch(&self.slots, (key >> self.shift) as usize);
+    }
+    #[inline(always)]
+    fn fetch_words(&self, start: u32) {
+        fetch(&self.letters, start as usize);
     }
 }
 
-/// One way to fill consecutive empty squares of a lane.
-#[derive(Clone, Copy)]
-struct Window {
-    /// Possible additive fingerprints of the tiles to place.
-    hand_mask: u64,
-    /// Empty spans use bit zero. A single through letter uses its letter bit.
-    /// Longer spans use the general dictionary lookup.
-    through_bit: u32,
-    v: bool,
-    lane: u8,
-    /// First and one past the last square of the main word, along the lane.
-    from: u8,
-    to: u8,
-    tiles: u8,
-    /// Product of the primes of the tiles already in the main word.
-    through: u128,
-    /// Points of those tiles.
-    existing: i32,
-    word: i32,
-    /// Cross-word points that do not depend on the tiles placed.
-    fixed: i32,
-    /// Points per tile point at each placed square, highest first.
-    weights: [i16; 8],
-    /// Cross-check masks of the placed squares that have a cross word.
-    checks: [u32; 7],
-    checked: u8,
-}
-
-// Zero-padded to eight lanes so the exact rearrangement bound can use
-// the packed 16-bit multiply/add instruction on x86.
-#[inline]
-fn weighted_points(weights: &[i16; 8], points: &[i16; 8]) -> i32 {
-    weights.iter().zip(points)
-        .map(|(&weight, &points)| i32::from(weight) * i32::from(points))
-        .sum()
+/// Asks the processor to load an entry that is read soon.
+#[inline(always)]
+fn fetch<T>(table: &[T], at: usize) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a prefetch reads nothing, whatever its address.
+    unsafe {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        _mm_prefetch::<_MM_HINT_T0>(table.as_ptr().wrapping_add(at).cast());
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (table, at);
 }
 
 fn square(v: bool, lane: usize, i: usize) -> usize {
     if v { i * 15 + lane } else { lane * 15 + i }
-}
-
-/// A sub-multiset of the rack to play, one per distinct multiset.
-#[derive(Clone, Copy)]
-struct Hand {
-    /// One bit for a natural hand. A blank admits every fingerprint.
-    fingerprint: u64,
-    /// Dense rank of the natural tiles among multisets of this size.
-    rank: usize,
-    /// Which single through letters (or no through letter) can form a word.
-    allowed: u32,
-    /// Slots still on the rack, in the KLV subset table's numbering.
-    kept: u8,
-    /// First available slot in decreasing face-value order.
-    next: u8,
-    /// Product of the primes of its natural tiles.
-    key: u128,
-    blanks: u8,
-    /// Bits 1..=26 for its natural letters.
-    letters: u32,
-    /// Tile points, highest first.
-    values: [i16; 8],
-    /// The caller's term for the tiles kept.
-    leave: f32,
 }
 
 trait Winners {
@@ -315,165 +332,6 @@ impl Winners for Ranked {
     }
 }
 
-struct Search<'a, 'k, W> {
-    prepared: &'a Prepared<'k>,
-    map: &'a WordMap,
-    hands: &'a [Hand],
-    blocks: &'a [HandBlock],
-    /// Blocks for t placed tiles occupy offsets[t]..offsets[t + 1].
-    offsets: [usize; 9],
-    /// Points for placing t tiles, on top of score plus leave.
-    placed: [f32; 8],
-    best: W,
-}
-
-impl<W: Winners> Search<'_, '_, W> {
-    /// Tries one word in a window for one sub-multiset whose blanks stand for
-    /// the letters in `wild`.
-    fn place(&mut self, w: &Window, word: &[u8], leave: f32, wild: [u8; 2]) {
-        let cells = &self.prepared.cells[w.v as usize];
-        let lane = usize::from(w.lane);
-        // Placed squares holding each wild letter: any of them may be the blank.
-        let mut spots = [[0u8; 7]; 2];
-        let mut counts = [0usize; 2];
-        for (i, &letter) in word.iter().enumerate() {
-            let c = &cells[square(w.v, lane, usize::from(w.from) + i)];
-            if c.tile != 0 {
-                if c.tile & 127 != letter {
-                    return;
-                }
-                continue;
-            }
-            if c.mask & (1 << letter) == 0 {
-                return;
-            }
-            for k in 0..2 {
-                if letter == wild[k] && (k == 0 || wild[1] != wild[0]) {
-                    spots[k][counts[k]] = i as u8;
-                    counts[k] += 1;
-                }
-            }
-        }
-        let mut score_with = |blank: [u8; 2]| {
-            let (mut sum, mut cross) = (w.existing, 0);
-            let mut slots = [0u16; 7];
-            let mut n = 0;
-            for (i, &letter) in word.iter().enumerate() {
-                let q = square(w.v, lane, usize::from(w.from) + i);
-                let c = &cells[q];
-                if c.tile != 0 {
-                    continue;
-                }
-                let is_blank = blank.contains(&(i as u8));
-                let (lm, wm) = premium(q);
-                let points = if is_blank {
-                    0
-                } else {
-                    VALUE[usize::from(letter)] * lm
-                };
-                sum += points;
-                if c.cross {
-                    cross += (i32::from(c.cross_score) + points) * wm;
-                }
-                slots[n] = ((q as u16 + 1) << 6) | ((is_blank as u16) << 5) | u16::from(letter - 1);
-                n += 1;
-            }
-            let score = sum * w.word + cross + if n == 7 { 50 } else { 0 };
-            self.best
-                .offer(Action::Place(slots), score, score as f32 + self.placed[n] + leave);
-        };
-        const NONE: u8 = u8::MAX;
-        match (wild[0] != 0, wild[1] != 0) {
-            (false, _) => score_with([NONE; 2]),
-            (true, false) => {
-                for &a in &spots[0][..counts[0]] {
-                    score_with([a, NONE]);
-                }
-            }
-            (true, true) if wild[0] == wild[1] => {
-                for (i, &a) in spots[0][..counts[0]].iter().enumerate() {
-                    for &b in &spots[0][i + 1..counts[0]] {
-                        score_with([a, b]);
-                    }
-                }
-            }
-            (true, true) => {
-                for &a in &spots[0][..counts[0]] {
-                    for &b in &spots[1][..counts[1]] {
-                        score_with([a, b]);
-                    }
-                }
-            }
-        }
-    }
-
-    fn spell(&mut self, w: &Window, key: u128, blanks: u8, leave: f32) {
-        let len = usize::from(w.to - w.from);
-        match blanks {
-            0 => {
-                for word in self.map.lookup(key, len).chunks_exact(len) {
-                    self.place(w, word, leave, [0, 0]);
-                }
-            }
-            1 => {
-                let mut letters = self.map.completions(key);
-                while letters != 0 {
-                    let a = letters.trailing_zeros() as u8;
-                    letters &= letters - 1;
-                    let key = key * PRIME[usize::from(a)];
-                    for word in self.map.lookup(key, len).chunks_exact(len) {
-                        self.place(w, word, leave, [a, 0]);
-                    }
-                }
-            }
-            _ => {
-                for a in 1..=26u8 {
-                    let key = key * PRIME[usize::from(a)];
-                    // Unordered pairs: the second letter is not below the first.
-                    let mut letters = self.map.completions(key) >> a << a;
-                    while letters != 0 {
-                        let b = letters.trailing_zeros() as u8;
-                        letters &= letters - 1;
-                        let key = key * PRIME[usize::from(b)];
-                        for word in self.map.lookup(key, len).chunks_exact(len) {
-                            self.place(w, word, leave, [a, b]);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn window(&mut self, w: &Window) {
-        let t = usize::from(w.tiles);
-        let base = (w.existing * w.word + w.fixed + if t == 7 { 50 } else { 0 }) as f32 + self.placed[t];
-        for idx in self.offsets[t]..self.offsets[t + 1] {
-            let block = &self.blocks[idx];
-            let mut bits = block.mask(w, base, self.best.threshold());
-            while bits != 0 {
-                let h = block.start + bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let hand = self.hands[h];
-                if hand.fingerprint & w.hand_mask == 0 {
-                    continue;
-                }
-                if w.through_bit != 0 && hand.allowed & w.through_bit == 0 {
-                    continue;
-                }
-                // Without a blank, every cross-checked square needs one of its letters.
-                if hand.blanks == 0
-                    && w.checks[..usize::from(w.checked)]
-                        .iter()
-                        .any(|mask| mask & hand.letters == 0)
-                {
-                    continue;
-                }
-                self.spell(w, w.through * hand.key, hand.blanks, hand.leave);
-            }
-        }
-    }
-}
-
 /// The best action by static equity, with the value of the tiles it plays and
 /// leaves in the bag. Equal to `best::exhaustive` on every input.
 pub fn best(
@@ -488,9 +346,10 @@ pub fn best(
     search(prepared, map, &subsets, tiles_left::by_played(bag), winner)
 }
 
-/// `best` with KLV leaves, sharing sorted leave prefixes between subsets.
+/// `best` with the leaves static equity counts at this bag.
 pub fn best_klv(prepared: &Prepared<'_>, rack: &Rack, bag: usize, klv: &crate::klv::Klv) -> Best {
-    let subsets = Subsets::with_table(rack, |tiles| klv.subset_values(tiles));
+    prepared.kwg.word_map().join(klv);
+    let subsets = Subsets::klv(rack, klv.statics(bag));
     search(
         prepared,
         prepared.kwg.word_map(),
@@ -500,6 +359,69 @@ pub fn best_klv(prepared: &Prepared<'_>, rack: &Rack, bag: usize, klv: &crate::k
     )
 }
 
+/// The best pass or exchange by KLV leaves.
+pub(crate) fn nonplacement(klv: &crate::klv::Klv, rack: &Rack, bag: usize) -> Best {
+    Subsets::klv(rack, klv.statics(bag)).nonplacement(bag)
+}
+
+/// `best` with an empty bag, where the other rack holds `theirs` points. The
+/// term is that of `player::leave_term` with the other rack known.
+pub fn best_last(prepared: &Prepared<'_>, rack: &Rack, theirs: i32) -> Best {
+    let subsets = Subsets::last(rack, theirs);
+    search(prepared, prepared.kwg.word_map(), &subsets, [0.; 8], subsets.pass())
+}
+
+/// A rack ready to be searched on any board, and on some of its lanes only.
+/// Getting one ready costs some ten thousand cycles, most of them waits for
+/// memory. It takes 10 KB, so keep it where it is and put the next rack there.
+pub(crate) struct Held {
+    subsets: Subsets,
+    hands: RackHands,
+}
+
+impl Default for Held {
+    fn default() -> Self {
+        Self { subsets: Subsets::plain(&[0; 27]), hands: RackHands::default() }
+    }
+}
+
+impl Held {
+    fn hold(&mut self, kwg: &Kwg, subsets: Subsets) {
+        self.subsets = subsets;
+        fill(&mut self.hands, kwg.word_map(), &self.subsets, 1..=self.subsets.n);
+    }
+
+    /// Holds `rack` for a board with this many tiles in the bag, or as many
+    /// as share its leaves.
+    pub(crate) fn klv(&mut self, kwg: &Kwg, klv: &crate::klv::Klv, rack: &Rack, bag: usize) {
+        kwg.word_map().join(klv);
+        self.hold(kwg, Subsets::klv(rack, klv.statics(bag)));
+    }
+
+    /// Holds `rack` for an empty bag, as `best_last` counts, but that going
+    /// out is worth nothing: `best_in` takes that among the values of
+    /// placing, so that one rack serves against every other.
+    pub(crate) fn last(&mut self, kwg: &Kwg, rack: &Rack) {
+        self.hold(kwg, Subsets::last(rack, 0));
+    }
+
+    /// The better of `start` and any placement on the lanes in `mask`, by
+    /// equity and then the smallest action, where placing t tiles is worth
+    /// `placed[t]`. `start` need not be a move of this rack: a play known to
+    /// be legal, or a bar to beat, saves most of the work. Of each lane only
+    /// placements on one of its squares in `only` are looked at (bit i is the
+    /// lane's square i, `u32::MAX` all placements).
+    pub(crate) fn best_in(&self, prepared: &Prepared<'_>, placed: &[f32; 8], start: Best, mask: u32, only: &[u32; 30]) -> Best {
+        let map = prepared.kwg.word_map();
+        debug_assert_eq!(self.hands.lexicon, map.id());
+        SCRATCH.with_borrow_mut(|scratch| {
+            scratch.select_map(map);
+            let Scratch { lanes, queue, pending, .. } = scratch;
+            scan(&prepared.cells, map, &self.hands, placed, lanes, queue, pending, start, mask, &NO_ROOF, Some(only))
+        })
+    }
+}
+
 /// Exact highest equity under a nonnegative placement penalty, with the same
 /// constant penalty for all nonplacements. Unpenalized bounds still
 /// upper-bound every placement that has yet to reach the readout.
@@ -507,7 +429,8 @@ pub fn best_penalized_klv(
     prepared: &Prepared<'_>, rack: &Rack, bag: usize, klv: &crate::klv::Klv,
     nonplacement_penalty: f32, placement_penalty: impl Fn(Action) -> f32,
 ) -> Best {
-    let subsets = Subsets::with_table(rack, |tiles| klv.subset_values(tiles));
+    prepared.kwg.word_map().join(klv);
+    let subsets = Subsets::klv(rack, klv.statics(bag));
     penalized(prepared, &subsets, bag, subsets.nonplacement(bag), nonplacement_penalty, placement_penalty)
 }
 
@@ -580,145 +503,21 @@ impl ReplyMap {
     }
 }
 
-/// First replies to alternative root moves share a rack and its leave table.
-pub(crate) struct CommonReplies {
-    subsets: Subsets,
-    /// Built on the first search and kept for the rack's later replies.
-    hands: Option<RackHands>,
-    exchange_or_pass: Best,
-    // The exact winner, lanes needed by that winner, lanes changed from root,
-    // and the class of the bag it was found at.
-    previous: Vec<(Best, u32, u32, usize)>,
-}
-
-impl CommonReplies {
-    /// Adjusted winners need not be reusable across score bands. The rack's
-    /// leave table is independent of the plane and survives that change.
-    pub(crate) fn best_mapped(&self, prepared: &Prepared<'_>, bag: usize, plane: &SquareCredits) -> Best {
-        let winner = if bag >= 7 { self.exchange_or_pass } else { self.subsets.pass() };
-        penalized(prepared, &self.subsets, bag, winner, plane.penalty(Action::Pass), |a| plane.penalty(a))
-    }
-
-    pub(crate) fn new(rack: &Rack, klv: &crate::klv::Klv) -> Self {
-        let subsets = Subsets::with_table(rack, |tiles| klv.subset_values(tiles));
-        Self {
-            exchange_or_pass: subsets.nonplacement(7),
-            subsets,
-            hands: None,
-            previous: Vec::new(),
-        }
-    }
-
-    pub(crate) fn best(&mut self, prepared: &Prepared<'_>, bag: usize, dirty: u32) -> Best {
-        crate::profile_scope!(Movegen);
-        let mut winner = if bag >= 7 {
-            self.exchange_or_pass
-        } else {
-            self.subsets.pass()
-        };
-        let mut lanes = crate::lanes::LaneSet::ALL.0;
-        let class = tiles_left::class(bag);
-        for &(old, required, changed, at) in &self.previous {
-            let different = changed | dirty;
-            // A bag of another class values the same placements differently.
-            if at != class || required & different != 0 {
-                continue;
-            }
-            // The old winner remains legal with the same score. Every placement
-            // on a lane unchanged between the two boards already lost to it,
-            // including under the canonical action tie break.
-            winner.offer(old.action, old.score, old.equity);
-            lanes &= different;
-        }
-        if lanes != 0 {
-            let map = prepared.kwg.word_map();
-            let hands = self.hands.get_or_insert_with(Default::default);
-            if hands.runs != Arc::as_ptr(&map.runs) as usize {
-                hands.fill(map, &self.subsets);
-            }
-            winner = search_lanes_with(prepared, map, &self.subsets, hands, tiles_left::by_played(bag), winner, lanes);
-        }
-        let required = match winner.action {
-            Action::Place(slots) => {
-                let first = usize::from(slots[0] >> 6) - 1;
-                let row = 1 << (first / 15);
-                let column = 1 << (15 + first % 15);
-                if slots[1] == 0 {
-                    row | column
-                } else if (usize::from(slots[1] >> 6) - 1) / 15 == first / 15 {
-                    row
-                } else {
-                    column
-                }
-            }
-            _ => 0,
-        };
-        self.previous.push((winner, required, dirty, class));
-        winner
-    }
-}
-
 /// Highest-scoring legal placement using the complete rack. Only windows
 /// with the required number of empty squares can play out.
 pub fn best_out(prepared: &Prepared<'_>, map: &WordMap, rack: &Rack) -> Option<(Action, i32)> {
-    let n: usize = rack.iter().map(|&t| usize::from(t)).sum();
-    if n == 0 {
+    let subsets = Subsets::plain(rack);
+    if subsets.n == 0 {
         return None;
     }
-    let mut key = 1u128;
-    let mut letters = 0u32;
-    let mut sum = 0;
-    for (t, &copies) in rack[..26].iter().enumerate() {
-        if copies > 0 {
-            letters |= 2 << t;
-            key *= PRIME[t + 1].pow(copies.into());
-            sum += positions::residue(t as u8 + 1) * u32::from(copies);
-        }
-    }
-    let blanks = rack[26];
-    assert!(n <= 7 && blanks <= 2);
-    let fingerprint = if blanks == 0 {
-        1u64.rotate_left(sum)
-    } else {
-        u64::MAX
-    };
-    let mut search = Search {
-        prepared,
-        map,
-        hands: &[],
-        blocks: &[],
-        offsets: [0; 9],
-        placed: [0.; 8],
-        best: Best {
-            action: Action::Pass,
-            score: 0,
-            equity: f32::NEG_INFINITY,
-        },
-    };
-    SCRATCH.with_borrow_mut(|scratch| {
+    let nothing = Best { action: Action::Pass, score: 0, equity: f32::NEG_INFINITY };
+    let best = SCRATCH.with_borrow_mut(|scratch| {
         scratch.select_map(map);
-        for (index, cache) in scratch.lanes.iter_mut().enumerate() {
-            let v = index >= 15;
-            let lane = index % 15;
-            let cells = std::array::from_fn(|i| prepared.cells[v as usize][square(v, lane, i)]);
-            for w in &cache.select(cells, v, lane, map).windows {
-                if usize::from(w.tiles) != n || w.hand_mask & fingerprint == 0 {
-                    continue;
-                }
-                if w.checks[..w.checked as usize]
-                    .iter()
-                    .filter(|&&mask| mask & letters == 0)
-                    .count()
-                    > blanks as usize
-                {
-                    continue;
-                }
-                search.spell(w, w.through * key, blanks, 0.);
-            }
-        }
+        let Scratch { lanes, rack, queue, pending, .. } = scratch;
+        fill(rack, map, &subsets, subsets.n..=subsets.n);
+        scan(&prepared.cells, map, rack, &[0.; 8], lanes, queue, pending, nothing, LaneSet::ALL.0, &NO_ROOF, None)
     });
-    matches!(search.best.action, Action::Place(_))
-        .then_some((search.best.action, search.best.score))
+    matches!(best.action, Action::Place(_)).then_some((best.action, best.score))
 }
 
 /// Up to k unique canonical moves ordered by descending static equity then ascending action.
@@ -731,325 +530,120 @@ pub fn top_k(
     k: usize,
 ) -> Vec<Best> {
     crate::profile_scope!(Movegen);
+    ranked(prepared, map, &Subsets::new(rack, term), bag, k)
+}
+
+/// `top_k` with the leaves static equity counts at this bag.
+pub fn top_k_klv(prepared: &Prepared<'_>, rack: &Rack, bag: usize, klv: &crate::klv::Klv, k: usize) -> Vec<Best> {
+    crate::profile_scope!(Movegen);
+    prepared.kwg.word_map().join(klv);
+    ranked(prepared, prepared.kwg.word_map(), &Subsets::klv(rack, klv.statics(bag)), bag, k)
+}
+
+fn ranked(prepared: &Prepared<'_>, map: &WordMap, subsets: &Subsets, bag: usize, k: usize) -> Vec<Best> {
     if k == 0 {
         return Vec::new();
     }
-    let subsets = Subsets::new(rack, term);
     let mut ranked = Ranked {
         k,
         rows: vec![subsets.pass()],
     };
     subsets.exchanges(bag, |action, equity| ranked.offer(action, 0, equity));
-    search(prepared, map, &subsets, tiles_left::by_played(bag), ranked).rows
+    search(prepared, map, subsets, tiles_left::by_played(bag), ranked).rows
 }
 
 fn search<W: Winners>(prepared: &Prepared<'_>, map: &WordMap, subsets: &Subsets, placed: [f32; 8], best: W) -> W {
-    search_lanes(prepared, map, subsets, placed, best, crate::lanes::LaneSet::ALL.0)
-}
-
-/// The rack's distinct sub-multisets with their leaves, dictionary masks and
-/// bounds. It depends only on the rack, its leave table and the dictionary,
-/// so first replies to every root move of a world share one.
-#[derive(Default)]
-pub(crate) struct RackHands {
-    hands: Vec<Hand>,
-    blocks: Vec<HandBlock>,
-    /// Blocks for t placed tiles occupy offsets[t]..offsets[t + 1].
-    offsets: [usize; 9],
-    /// Hands with t tiles occupy sized[t]..sized[t + 1].
-    sized: [usize; 9],
-    fingerprints: [u64; 8],
-    values: [i16; 8],
-    letters: u32,
-    blanks: usize,
-    /// The dictionary the masks were read from.
-    runs: usize,
-}
-
-impl RackHands {
-    fn fill(&mut self, map: &WordMap, subsets: &Subsets) {
-        let n = subsets.n;
-        // Extend each distinct multiset once, by slots in decreasing face
-        // value. Its bound then needs no per-hand sort or rack rescan.
-        let hands = &mut self.hands;
-        hands.clear();
-        let mut slots = [(0, 0u8, 0usize); 7];
-        for (i, &tile) in subsets.tiles[..n].iter().enumerate() {
-            let points = if tile == 26 {
-                0
-            } else {
-                VALUE[usize::from(tile) + 1]
-            };
-            slots[i] = (points, tile, i);
-        }
-        slots[..n].sort_unstable_by_key(|&(points, tile, i)| (-points, tile, i));
-        let mut values = [0i16; 8];
-        for (value, slot) in values.iter_mut().zip(slots) {
-            *value = slot.0 as i16;
-        }
-        let mut letters = 0;
-        let mut blanks = 0;
-        for &(_, tile, _) in &slots[..n] {
-            if tile == 26 {
-                blanks += 1;
-            } else {
-                letters |= 2 << tile;
-            }
-        }
-
-        hands.push(Hand {
-            fingerprint: 1,
-            rank: 0,
-            allowed: 0,
-            kept: subsets.full,
-            next: 0,
-            key: 1,
-            blanks: 0,
-            letters: 0,
-            values: [0; 8],
-            leave: subsets.table[usize::from(subsets.full)],
-        });
-        let mut fingerprints = [0u64; 8];
-        let mut sized = [0; 9];
-        sized[1] = 1;
-        for t in 1..=n {
-            for parent in sized[t - 1]..sized[t] {
-                let prefix = hands[parent];
-                let start = usize::from(prefix.next);
-                for j in start..n {
-                    let (points, tile, bit) = slots[j];
-                    // Extending past an unused identical tile would duplicate this hand.
-                    if j > start && slots[j - 1].1 == tile {
-                        continue;
-                    }
-                    let mut h = prefix;
-                    h.kept &= !(1 << bit);
-                    h.next = (j + 1) as u8;
-                    h.values[t - 1] = points as i16;
-                    h.leave = subsets.table[usize::from(h.kept)];
-                    if tile == 26 {
-                        h.blanks += 1;
-                        h.fingerprint = u64::MAX;
-                    } else {
-                        h.rank += stems::extension(t - 1, tile);
-                        h.fingerprint = h.fingerprint.rotate_left(positions::residue(tile + 1));
-                        h.key *= PRIME[usize::from(tile) + 1];
-                        h.letters |= 2 << tile;
-                    }
-                    h.allowed = map.stems.mask(t, h.blanks, h.rank);
-                    fingerprints[t] |= h.fingerprint;
-                    hands.push(h);
-                }
-            }
-            sized[t + 1] = hands.len();
-        }
-        let blocks = &mut self.blocks;
-        blocks.clear();
-        let mut offsets = [0; 9];
-        for t in 1..=n {
-            for i in (sized[t]..sized[t + 1]).step_by(8) {
-                blocks.push(HandBlock::new(i, &hands[i..(i + 8).min(sized[t + 1])]));
-            }
-            offsets[t + 1] = blocks.len();
-        }
-        self.offsets = offsets;
-        self.sized = sized;
-        self.fingerprints = fingerprints;
-        self.values = values;
-        self.letters = letters;
-        self.blanks = blanks;
-        self.runs = Arc::as_ptr(&map.runs) as usize;
-    }
-}
-
-fn search_lanes<W: Winners>(
-    prepared: &Prepared<'_>,
-    map: &WordMap,
-    subsets: &Subsets,
-    placed: [f32; 8],
-    best: W,
-    lane_mask: u32,
-) -> W {
     if subsets.n == 0 {
         return best;
     }
     SCRATCH.with_borrow_mut(|scratch| {
         scratch.select_map(map);
-        let Scratch { lanes, rack, order, .. } = scratch;
-        rack.fill(map, subsets);
-        scan(prepared, map, subsets, rack, lanes, order, placed, best, lane_mask)
+        let Scratch { lanes, rack, queue, pending, .. } = scratch;
+        fill(rack, map, subsets, 1..=subsets.n);
+        scan(&prepared.cells, map, rack, &placed, lanes, queue, pending, best, LaneSet::ALL.0, &NO_ROOF, None)
     })
 }
 
-/// `search_lanes` with the rack's hands already built for this dictionary.
-fn search_lanes_with<W: Winners>(
-    prepared: &Prepared<'_>,
-    map: &WordMap,
-    subsets: &Subsets,
-    rack: &RackHands,
-    placed: [f32; 8],
-    best: W,
-    lane_mask: u32,
-) -> W {
-    if subsets.n == 0 {
-        return best;
+/// Whether this machine runs the build for AVX2 and BMI2. `CRAB_PORTABLE=1`
+/// turns it off, to compare the two: they run the same code.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn wide() -> bool {
+    static WIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WIDE.get_or_init(|| {
+        std::env::var_os("CRAB_PORTABLE").is_none()
+            && is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("bmi1")
+            && is_x86_feature_detected!("bmi2")
+            && is_x86_feature_detected!("lzcnt")
+            && is_x86_feature_detected!("popcnt")
+    })
+}
+
+/// The rack's hands of `sizes` tiles.
+fn fill(rack: &mut RackHands, map: &WordMap, subsets: &Subsets, sizes: std::ops::RangeInclusive<usize>) {
+    #[cfg(target_arch = "x86_64")]
+    if wide() {
+        #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+        fn fast(rack: &mut RackHands, map: &WordMap, subsets: &Subsets, sizes: std::ops::RangeInclusive<usize>) {
+            rack.fill::<vector::Avx2>(map, subsets, sizes);
+        }
+        // SAFETY: `wide` found every feature.
+        return unsafe { fast(rack, map, subsets, sizes) };
     }
-    debug_assert_eq!(rack.runs, Arc::as_ptr(&map.runs) as usize);
-    SCRATCH.with_borrow_mut(|scratch| {
-        scratch.select_map(map);
-        let Scratch { lanes, order, .. } = scratch;
-        scan(prepared, map, subsets, rack, lanes, order, placed, best, lane_mask)
-    })
+    rack.fill::<vector::Base>(map, subsets, sizes);
 }
 
+const NO_ROOF: [i16; 30] = [i16::MAX; 30];
+
+/// The best action of the lanes in `mask`, starting from `best`. Placing t
+/// tiles is worth `placed[t]` on top of score plus leave. The caller knows
+/// that no placement on a lane is worth more than its roof, in eighths.
 #[allow(clippy::too_many_arguments)]
 fn scan<W: Winners>(
-    prepared: &Prepared<'_>,
+    cells: &[[super::Cell; 225]; 2],
     map: &WordMap,
-    subsets: &Subsets,
     rack: &RackHands,
-    lanes: &mut [LaneCache; 30],
-    order: &mut Vec<(f32, u16, u16)>,
-    placed: [f32; 8],
+    placed: &[f32; 8],
+    lanes: &mut lane::Lanes,
+    queue: &mut search::Queue,
+    pending: &mut search::Pending,
     best: W,
-    lane_mask: u32,
+    mask: u32,
+    roofs: &[i16; 30],
+    only: Option<&[u32; 30]>,
 ) -> W {
-    let n = subsets.n;
-    order.clear();
-    let RackHands { hands, blocks, offsets, sized, fingerprints, values, letters, blanks, .. } = rack;
-    let (sized, fingerprints, values, letters, blanks) = (*sized, *fingerprints, *values, *letters, *blanks);
-    let mut search = Search {
-        prepared,
-        map,
-        hands,
-        blocks,
-        offsets: *offsets,
-        placed,
-        best,
-    };
-    // Cache the dictionary screen by board letter product and tile count.
-    // One existing letter has a prime <= 101. A product of two or more
-    // primes can share this range but always spells the same multiset.
-    let mut feasible_leave = [[None; 3]; 102];
-    for (index, lane_windows) in lanes.iter_mut().enumerate() {
-        if lane_mask & (1 << index) == 0 {
-            continue;
+    #[cfg(target_arch = "x86_64")]
+    if wide() {
+        #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+        #[allow(clippy::too_many_arguments)]
+        fn fast<W: Winners>(
+            cells: &[[super::Cell; 225]; 2],
+            map: &WordMap,
+            rack: &RackHands,
+            placed: &[f32; 8],
+            lanes: &mut lane::Lanes,
+            queue: &mut search::Queue,
+            pending: &mut search::Pending,
+            best: W,
+            mask: u32,
+            roofs: &[i16; 30],
+            only: Option<&[u32; 30]>,
+        ) -> W {
+            search::scan::<vector::Avx2, W>(cells, map, rack, placed, lanes, queue, pending, best, mask, roofs, only)
         }
-        let v = index >= 15;
-        let lane = index % 15;
-        let cells = std::array::from_fn(|i| prepared.cells[v as usize][square(v, lane, i)]);
-        let geometry = lane_windows.select(cells, v, lane, map);
-        for (i, w) in geometry.windows.iter().enumerate() {
-            let t = usize::from(w.tiles);
-            if t > n || w.hand_mask & fingerprints[t] == 0 {
-                continue;
-            }
-            // Each unavailable cross-word letter must consume a distinct blank.
-            let checks = &w.checks[..usize::from(w.checked)];
-            if checks.iter().filter(|&&mask| mask & letters == 0).count() > blanks {
-                continue;
-            }
-            let tiles = weighted_points(&w.weights, &values);
-            let score = w.existing * w.word + w.fixed + tiles + if t == 7 { 50 } else { 0 };
-            // Share the dictionary screen across all windows with the
-            // same through letters. An impossible bingo adds no bonus.
-            let leave = if t >= 5 && w.through <= 101 {
-                *feasible_leave[w.through as usize][t - 5].get_or_insert_with(|| {
-                    search.hands[sized[t]..sized[t + 1]]
-                        .iter()
-                        .filter(|h| {
-                            if w.through_bit != 0 {
-                                h.allowed & w.through_bit != 0
-                            } else {
-                                map.may_spell(
-                                    h.key * w.through,
-                                    h.blanks,
-                                    usize::from(w.to - w.from),
-                                )
-                            }
-                        })
-                        .map(|h| h.leave)
-                        .fold(f32::NEG_INFINITY, f32::max)
-                })
-            } else {
-                subsets.kept_best[t]
-            };
-            let bound = score as f32 + placed[t] + leave;
-            if bound < search.best.threshold() {
-                continue;
-            }
-            order.push((bound, index as u16, i as u16));
-        }
+        // SAFETY: `wide` found every feature.
+        return unsafe { fast(cells, map, rack, placed, lanes, queue, pending, best, mask, roofs, only) };
     }
-    // Search the highest bounds first. Usually only a small prefix can
-    // still beat the incumbent after these windows have been scored.
-    if order.len() > 8 {
-        order.select_nth_unstable_by(8, |a, b| b.0.total_cmp(&a.0));
-        for &(bound, lane, i) in &order[..8] {
-            if bound >= search.best.threshold() {
-                search.window(&lanes[usize::from(lane)].current().windows[usize::from(i)]);
-            }
-        }
-        order.drain(..8);
-        order.retain(|&(bound, _, _)| bound >= search.best.threshold());
-    }
-    order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-    for &(bound, lane, i) in order.iter() {
-        if bound < search.best.threshold() {
-            break;
-        }
-        search.window(&lanes[usize::from(lane)].current().windows[usize::from(i)]);
-    }
-    search.best
-}
-
-#[derive(Default)]
-struct LaneWindows {
-    cells: [Cell; 15],
-    windows: Vec<Window>,
-}
-
-// Repeated common-world branches revisit a root lane after one or more
-// intervening reply edits. Keep the last few versions in a worker-local cache.
-#[derive(Default)]
-struct LaneCache {
-    entries: [LaneWindows; 4],
-    selected: usize,
-    replace: usize,
-}
-
-impl LaneCache {
-    fn current(&self) -> &LaneWindows {
-        &self.entries[self.selected]
-    }
-
-    fn select(
-        &mut self,
-        cells: [Cell; 15],
-        vertical: bool,
-        lane: usize,
-        map: &WordMap,
-    ) -> &LaneWindows {
-        if self.current().cells != cells {
-            self.selected = self.entries.iter().position(|entry| entry.cells == cells)
-                .unwrap_or_else(|| {
-                    let slot = self.replace;
-                    self.replace = (slot + 1) % self.entries.len();
-                    self.entries[slot].cells = cells;
-                    self.entries[slot].rebuild(vertical, lane, map);
-                    slot
-                });
-        }
-        self.current()
-    }
+    search::scan::<vector::Base, W>(cells, map, rack, placed, lanes, queue, pending, best, mask, roofs, only)
 }
 
 #[derive(Default)]
 struct Scratch {
-    runs: Weak<Runs>,
-    lanes: [LaneCache; 30],
+    lexicon: Weak<Positions>,
+    lanes: lane::Lanes,
     rack: RackHands,
-    order: Vec<(f32, u16, u16)>,
+    queue: search::Queue,
+    pending: search::Pending,
 }
 
 impl Scratch {
@@ -1057,125 +651,13 @@ impl Scratch {
         // Lane cells alone cannot identify windows after the dictionary
         // screen. A weak reference prevents address reuse without retaining
         // a discarded dictionary's table.
-        if self.runs.as_ptr() != Arc::as_ptr(&map.runs) {
+        if self.lexicon.as_ptr() != Arc::as_ptr(&map.positions) {
             self.lanes = Default::default();
-            self.runs = Arc::downgrade(&map.runs);
+            self.lexicon = Arc::downgrade(&map.positions);
         }
     }
 }
 
 thread_local! {
     static SCRATCH: std::cell::RefCell<Scratch> = Default::default();
-}
-
-impl LaneWindows {
-    fn rebuild(&mut self, v: bool, lane: usize, map: &WordMap) {
-        let windows = &mut self.windows;
-        windows.clear();
-        if !self.cells.iter().any(|c| c.anchor) {
-            return;
-        }
-        let cell = |i: usize| &self.cells[i];
-        for start in 0..15 {
-            if cell(start).tile != 0 {
-                continue;
-            }
-            let (mut through, mut existing) = (1u128, 0);
-            let mut occupied = 0u16;
-            let mut board_sum = 0;
-            let mut from = start;
-            while from > 0 && cell(from - 1).tile != 0 {
-                from -= 1;
-                through *= PRIME[usize::from(cell(from).tile & 127)];
-                occupied |= 1 << from;
-                board_sum += positions::residue(cell(from).tile);
-                existing += value(cell(from).tile);
-            }
-            // Every longer window keeps each previous run at the same
-            // offset. Intersect their possible word lengths as we extend.
-            let mut lengths = if start - from >= 2 {
-                map.runs.lengths(&self.cells[from..start], 0)
-            } else {
-                u16::MAX
-            };
-            let (mut word, mut fixed, mut anchored) = (1, 0, false);
-            let mut placed = [(0, 0, 0); 7];
-            let mut checks = [0; 7];
-            let mut checked = 0;
-            let mut to = start;
-            for t in 1..=7 {
-                if to == 15 {
-                    break;
-                }
-                let c = cell(to);
-                if c.mask == 0 {
-                    // Every longer window from this start must fill the same square.
-                    break;
-                }
-                let (lm, wm) = premium(square(v, lane, to));
-                placed[t - 1] = (lm, wm, i32::from(c.cross));
-                word *= wm;
-                if c.cross {
-                    fixed += i32::from(c.cross_score) * wm;
-                    checks[checked] = c.mask;
-                    checked += 1;
-                }
-                anchored |= c.anchor;
-                // A lone tile with a word across it belongs to the row lane.
-                let lone_across = v && t == 1 && c.cross;
-                to += 1;
-                let run = to;
-                while to < 15 && cell(to).tile != 0 {
-                    through *= PRIME[usize::from(cell(to).tile & 127)];
-                    occupied |= 1 << to;
-                    board_sum += positions::residue(cell(to).tile);
-                    existing += value(cell(to).tile);
-                    to += 1;
-                }
-                if to - run >= 2 {
-                    lengths &= map.runs.lengths(&self.cells[run..to], run - from);
-                }
-                let len = to - from;
-                let remaining = lengths >> len;
-                if remaining == 0 {
-                    break;
-                }
-                if remaining & 1 == 0 || !anchored || len < 2 || lone_across {
-                    continue;
-                }
-                let hand_mask = map
-                    .positions
-                    .hand_mask(&self.cells, from, to, occupied, board_sum);
-                if hand_mask == 0 {
-                    continue;
-                }
-                let mut weights = [0; 8];
-                for (weight, &(lm, wm, cross)) in weights.iter_mut().zip(&placed[..t]) {
-                    *weight = (lm * (word + cross * wm)) as i16;
-                }
-                weights[..t].sort_unstable_by(|x, y| y.cmp(x));
-                let through_bit = match to - from - t {
-                    0 => 1,
-                    1 => 1 << (from..to).map(|i| cell(i).tile & 127).max().unwrap(),
-                    _ => 0,
-                };
-                windows.push(Window {
-                    hand_mask,
-                    through_bit,
-                    v,
-                    lane: lane as u8,
-                    from: from as u8,
-                    to: to as u8,
-                    tiles: t as u8,
-                    through,
-                    existing,
-                    word,
-                    fixed,
-                    weights,
-                    checks,
-                    checked: checked as u8,
-                });
-            }
-        }
-    }
 }

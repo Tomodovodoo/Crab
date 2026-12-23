@@ -28,6 +28,8 @@ mod gpu_samples;
 
 pub struct Actor<S = LeafSlots> {
     slots: Slots<S>,
+    /// The second net of long analyses, once one has asked for it.
+    second: Option<Slots<S>>,
     pub rack_model: crab_core::belief::RackBelief,
     /// Whether the last `turn` read its root with the rack model: the
     /// belief was prepared and reached the search.
@@ -60,17 +62,11 @@ struct Turn {
     fallback: bool,
 }
 
-/// Bags at which the hybrid's game turns are crab-deep-v2's at every clock. On
-/// the hybrid's own turns there v2's move priced better by 1.80 (0.73) match
-/// points a hundred games with v2 finishing the game, and by 0.56 (0.88) with
-/// the hybrid finishing it.
-pub const V2_BAGS: std::ops::RangeInclusive<usize> = 15..=30;
-
 /// What the hybrid's search costs on this machine, in seconds, measured on
 /// its own turns. A turn it cannot do justice to is crab-deep-v2's.
 #[derive(Clone, Copy, Debug)]
 struct Pace {
-    /// The whole D6 screen, and one wave of net rollouts, at bags 31 and up.
+    /// The whole D6 screen, and one wave of net rollouts, at bags 15 and up.
     screen: f64,
     wave: f64,
     /// One net-valued rollout at bags 8 to 14.
@@ -105,9 +101,6 @@ impl Pace {
     }
 
     fn hands_over(&mut self, bag: usize, time: Option<Duration>) -> Option<&'static str> {
-        if V2_BAGS.contains(&bag) {
-            return Some("band");
-        }
         if time.is_none_or(|t| t.as_secs_f64() >= self.least(bag)) {
             return None;
         }
@@ -305,6 +298,7 @@ impl Actor {
         ensure!(clock_price.is_none_or(|p| p.is_finite() && p > 0.));
         Ok(Self {
             slots,
+            second: None,
             reply: ReplySearch::default(),
             score_empty_leaves,
             clock_price,
@@ -325,6 +319,60 @@ impl Actor {
 
 }
 
+/// The second net of long analyses (`crab-net-2` in weights.json), if its file
+/// is here: the one CRAB_SECOND_LEAF_MODEL names, else the verified one in the
+/// weights store. If it is not there, it is fetched in the background, and
+/// this analysis goes on with one net: the next one has both.
+fn second_net(batch: usize) -> Option<Slots<LeafSlots>> {
+    let load = || -> Result<Option<Slots<LeafSlots>>> {
+        let named = std::env::var_os("CRAB_SECOND_LEAF_MODEL").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+        let path = match named {
+            Some(path) => Some(path),
+            None => crab_arena::weights::Store::from_env()?.find("crab-net-2")?,
+        };
+        let Some(path) = path else {
+            crab_arena::weights::fetch_quietly("crab-net-2");
+            return Ok(None);
+        };
+        let model = crab_arena::weights::load_model(&path, "the second net", |p| LeafCritic::load(p, Precision::F16).map_err(anyhow::Error::msg))?;
+        ensure!(model.is_v2(), "{} is not a leaf-v2 checkpoint", path.display());
+        let mut scorer = LeafSlots::new(model, batch).map_err(anyhow::Error::msg)?;
+        scorer.explain_resets = false;
+        scorer.prime_workspace().map_err(anyhow::Error::msg)?;
+        Ok(Some(Slots::with_slots(scorer, 2, true).map_err(anyhow::Error::msg)?))
+    };
+    load().unwrap_or_else(|e| {
+        eprintln!("crab: this analysis goes on with one net: {}", format!("{e:#}").replace('\n', "; "));
+        None
+    })
+}
+
+impl Actor {
+    /// Analyse with the hybrid's replies and depth for this bag, one
+    /// accumulating search (`greedy::anytime`) that `limits` end. `ask` is the
+    /// rows shown, the seed and when the request came; `beside` the CPU's side
+    /// of a run without an end, if this may become one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn analyze(&mut self, lex: &Kwg, klv: &Klv, v: &View, public: &Public, opening: &crab_core::player::analysis::Report,
+        ask: (usize, u64, Instant), beside: Option<greedy::anytime::Beside>, deals: &greedy::anytime::Deals,
+        limits: &crab_core::player::analysis::Limits, workers: &rayon::ThreadPool,
+        report: &mut dyn FnMut(&crab_core::player::analysis::Report))
+        -> Result<crab_core::player::analysis::Report> {
+        let (depth, reply) = hybrid_policy(root_bag(v));
+        self.slots.root_exchanges = exchanges(public);
+        self.slots.scorer_mut().begin_turn_timing();
+        let batch = self.batch;
+        let settings = greedy::anytime::Settings {
+            opening, multipv: ask.0, seed: ask.1, start: ask.2, depth, reply, batch,
+            valuation: if self.score_empty_leaves { greedy::Valuation::ModelWithEmptyLeaves } else { greedy::Valuation::Model { empty_nodes: 0 } },
+        };
+        let (mirror, load) = (|leaf: greedy::Leaf<'_, '_>| LeafCriticInput::mirrored(lex, leaf), || second_net(batch));
+        let long = beside.map(|beside| greedy::anytime::Long { beside, mirror: &mirror, second: &mut self.second, load: &load });
+        greedy::anytime::analyze(lex, klv, v, &settings, deals, limits, workers, &mut self.slots, encode, long, report)
+            .map_err(anyhow::Error::msg)
+    }
+}
+
 /// A search leaf as the net's input row.
 fn encode(row: greedy::Leaf<'_, '_>) -> LeafCriticInput {
     LeafCriticInput::from_leaf(row)
@@ -342,7 +390,7 @@ impl<S: greedy::Scorer<LeafCriticInput>> Actor<S> {
         let mut slots = Slots::with_slots(scorer, 2, true).map_err(anyhow::Error::msg)?;
         slots.paired_stopping = true;
         Ok(Self {
-            slots, reply: ReplySearch::default(), batch, supports_empty, playing_depths: false, hybrid_sha256: None, finalists: None, pace: Pace::default(), depth: 2, top_two: true,
+            slots, second: None, reply: ReplySearch::default(), batch, supports_empty, playing_depths: false, hybrid_sha256: None, finalists: None, pace: Pace::default(), depth: 2, top_two: true,
             rack_model: Default::default(), belief_used: false,
             score_empty_leaves: false, clock_price: None, field_size: 64,
         })
@@ -357,25 +405,6 @@ impl<S: greedy::Scorer<LeafCriticInput>> Actor<S> {
         self.score_empty_leaves = options.score_empty;
         self.reply = ReplySearch::default();
         self.turn(lex, klv, v, public, seed, deadline, u64::MAX, workers)
-    }
-
-    /// Analyse with the hybrid's replies and depth for this bag, one
-    /// accumulating search (`greedy::anytime`) that `limits` end. `ask` is the
-    /// rows shown, the seed and when the request came.
-    #[allow(clippy::too_many_arguments)]
-    pub fn analyze(&mut self, lex: &Kwg, klv: &Klv, v: &View, public: &Public, opening: &crab_core::player::analysis::Report,
-        ask: (usize, u64, Instant), deals: &greedy::anytime::Deals, limits: &crab_core::player::analysis::Limits,
-        workers: &rayon::ThreadPool, report: &mut dyn FnMut(&crab_core::player::analysis::Report))
-        -> Result<crab_core::player::analysis::Report> {
-        let (depth, reply) = hybrid_policy(root_bag(v));
-        self.slots.root_exchanges = exchanges(public);
-        self.slots.scorer_mut().begin_turn_timing();
-        let settings = greedy::anytime::Settings {
-            opening, multipv: ask.0, seed: ask.1, start: ask.2, depth, reply, batch: self.batch,
-            valuation: if self.score_empty_leaves { greedy::Valuation::ModelWithEmptyLeaves } else { greedy::Valuation::Model { empty_nodes: 0 } },
-        };
-        greedy::anytime::analyze(lex, klv, v, &settings, deals, limits, workers, &mut self.slots, encode, report)
-            .map_err(anyhow::Error::msg)
     }
 
     pub fn is_hybrid(&self) -> bool { self.hybrid_sha256.is_some() }
@@ -564,7 +593,10 @@ impl<S: greedy::Scorer<LeafCriticInput>> Actor<S> {
             6 => Horizon::Six,
             _ => unreachable!(),
         };
-        let valuation = if self.score_empty_leaves { greedy::Valuation::ModelWithEmptyLeaves }
+        // At bags 8 to 14 the net's lines are crab-deep-v2's own, so both
+        // engines judge every one of them.
+        let valuation = if self.is_hybrid() && bag < 15 { greedy::Valuation::BothJudges }
+                        else if self.score_empty_leaves { greedy::Valuation::ModelWithEmptyLeaves }
                         else { greedy::Valuation::Model { empty_nodes: 0 } };
         let encode = |row: greedy::Leaf<'_, '_>| {
             crab_core::profile_scope!(Encode);
@@ -702,7 +734,7 @@ impl<S: greedy::Scorer<LeafCriticInput>> Actor<S> {
             "--rack-model {} needs the hybrid's successive halving", self.rack_model);
         self.slots.root_belief = crab_core::belief::RootBelief::prepare(
             lex, klv, v, self.rack_model, seed, deadline,
-        );
+        ).map(std::sync::Arc::new);
         let searched = Instant::now();
         let result = self.search_with_clock(lex, klv, v, exchanges(public), seed, deadline, worlds, workers, clock, cap, native_grant);
         let inferred = self.slots.root_belief.take().is_some();
@@ -747,10 +779,12 @@ impl<S: greedy::Scorer<LeafCriticInput>> Actor<S> {
         if let Some(sha) = &self.hybrid_sha256 {
             let c = &self.slots.control;
             if c.width > 0 {
-                trace.push_str(&format!(" cv-beta={} cv-ratio={} cv-screen={} cv-us={} cv-width={} cv-native={} cv-protected={}",
+                trace.push_str(&format!(" cv-beta={} cv-ratio={} cv-screen={} cv-us={} cv-width={} cv-native={} cpu-worlds={} cpu-rollouts={} deeper-worlds={} net-part={:.3} net-value={:.5} cpu-value={:.5}",
                     greedy::ControlStats::BETA, greedy::ControlStats::MULTIPLE, c.screen, c.screen_us,
-                    c.width, c.native_branches, c.protected));
+                    c.width, c.native_branches, c.cpu_worlds, c.cpu_rollouts, c.deeper_worlds, c.net_part, c.net_value, c.cpu_value));
             }
+            let gap_se = if c.width > 0 { c.gap_se } else { f64::from_bits(t.timing.gap_se.load(Relaxed)) };
+            trace.push_str(&crate::crab::verdict(&t.choice, gap_se));
             trace.push_str(&format!(" model-sha256={sha}"));
             let (device_us, timed_batches) = self.slots.scorer_mut().turn_device_timing();
             trace.push_str(&format!(" device-us={device_us} timed-batches={timed_batches} scorer-route=direct broker-wait-us=0 generation-us={} sender-wait-us={} producer-wait-us={} return-wait-us={} submit-us={}",
@@ -783,13 +817,13 @@ mod tests {
     use crab_core::{Seat, referee};
 
     /// The net takes a turn only when this machine's measured pace buys two
-    /// waves a cut, and never one at bags 15 to 30.
+    /// waves a cut.
     #[test]
     fn the_net_takes_the_turns_its_measured_pace_can_fill() {
         let ms = |n| Some(Duration::from_millis(n));
         let mut pace = Pace::default();
         for (bag, time, want) in [(40, ms(1500), None), (31, ms(500), Some("short")), (8, ms(1500), None), (14, ms(100), Some("short")),
-            (15, ms(60_000), Some("band")), (30, None, Some("band")), (31, None, None), (14, None, None)] {
+            (15, ms(1500), None), (30, ms(500), Some("short")), (31, None, None), (14, None, None)] {
             assert_eq!(pace.hands_over(bag, time), want, "bag {bag} {time:?}");
         }
         // A device five times slower moves the crossover, at its own bags.

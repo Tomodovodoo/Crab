@@ -7,15 +7,23 @@
 pub mod cutoff;
 #[cfg(feature = "joint-leaf")]
 pub mod boundary;
+mod blocks;
 mod deep;
 pub mod clock;
+mod crew;
 pub mod depletion;
 pub mod depletion_tree;
 pub mod finite;
 pub mod endgame;
+#[cfg(feature = "joint-leaf")]
+pub mod finalists;
 pub mod last_draw;
+pub mod late_mid;
 pub mod match_expectation;
+pub mod next;
 pub mod analysis;
+#[doc(hidden)]
+pub mod bench;
 pub mod plystats;
 pub mod published;
 pub mod one_tile;
@@ -29,7 +37,7 @@ pub mod training_endgame;
 use crate::{
     Rack,
     belief::{self, LastMove},
-    klv::Klv,
+    klv::{Klv, Statics},
     movegen::{Action, Kwg, Prepared, nonplacements},
     referee::{Draw, Public, VALUES, scalar_board},
 };
@@ -192,43 +200,76 @@ impl Rng {
 #[derive(Clone, Copy)]
 struct DrawBag {
     tiles: [u8; 100],
-    len: u8,
+    /// The tiles still in the bag are `tiles[start..end]`.
+    start: u8,
+    end: u8,
+    own_ends: bool,
 }
 
 impl DrawBag {
     fn new(draws: &[u8]) -> Self {
         let mut tiles = [0; 100];
         tiles[..draws.len()].copy_from_slice(draws);
-        Self { tiles, len: draws.len() as u8 }
+        Self { tiles, start: 0, end: draws.len() as u8, own_ends: false }
+    }
+
+    /// The same order, but the second seat draws from its front. Any order is
+    /// as likely as any other, so no player's draws change in law. What changes
+    /// is how root moves compare in one world: one that takes more tiles no
+    /// longer shifts what the other player draws next, and on 2,746 recorded
+    /// positions the gap between two moves varied 17% less (SEAT-DRAWS.md).
+    fn own_ends(self) -> Self {
+        Self { own_ends: true, ..self }
     }
 
     fn pop(&mut self) -> Option<u8> {
-        self.len = self.len.checked_sub(1)?;
-        Some(self.tiles[self.len as usize])
+        if self.start == self.end {
+            return None;
+        }
+        self.end -= 1;
+        Some(self.tiles[self.end as usize])
     }
 
+    /// The next tile for this seat.
+    fn draw(&mut self, seat: usize) -> Option<u8> {
+        if !self.own_ends || seat == 0 {
+            return self.pop();
+        }
+        let tile = *self.first()?;
+        self.start += 1;
+        Some(tile)
+    }
+
+    /// Puts a tile back at depth `at`. A player returns tiles only after
+    /// drawing as many.
     fn insert(&mut self, at: usize, tile: u8) {
-        let end = self.len as usize;
+        if self.end as usize == self.tiles.len() {
+            self.tiles.copy_within(self.start as usize.., self.start as usize - 1);
+            self.start -= 1;
+            self.end -= 1;
+        }
+        let (at, end) = (self.start as usize + at, self.end as usize);
         self.tiles.copy_within(at..end, at + 1);
         self.tiles[at] = tile;
-        self.len += 1;
+        self.end += 1;
     }
 }
 
 impl std::ops::Deref for DrawBag {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        &self.tiles[..self.len as usize]
+        &self.tiles[self.start as usize..self.end as usize]
     }
 }
 
 impl std::ops::DerefMut for DrawBag {
     fn deref_mut(&mut self) -> &mut [u8] {
-        &mut self.tiles[..self.len as usize]
+        &mut self.tiles[self.start as usize..self.end as usize]
     }
 }
 
-/// A fully specified game state. Tiles are drawn from the end of the bag.
+/// A fully specified game state. Tiles are drawn from the end of the bag, by
+/// the second seat from its front where the bag says so.
 /// `prepared` always equals `Prepared::new` on `board`; placements update it
 /// in place instead of rebuilding all 450 cells.
 #[derive(Clone)]
@@ -274,6 +315,13 @@ impl State<'_> {
         self.advance(action, score, used, rng)
     }
 
+    /// The last ply of a rollout. Its board is read only where the bag is
+    /// empty after it.
+    fn play_last(&mut self, action: Action, score: i32, rng: &mut Rng) -> Rack {
+        let used = action.consumed();
+        if count(&used) >= self.bag.len() { self.play(action, score, rng) } else { self.advance(action, score, used, rng) }
+    }
+
     fn place(
         kwg: &Kwg,
         board: &mut [u8; 225],
@@ -297,7 +345,7 @@ impl State<'_> {
         }
         let leave = self.racks[me];
         for _ in 0..drawn {
-            let Some(tile) = self.bag.pop() else { break };
+            let Some(tile) = self.bag.draw(me) else { break };
             self.racks[me][usize::from(tile)] += 1;
         }
         if matches!(action, Action::Exchange(_)) {
@@ -336,8 +384,9 @@ impl State<'_> {
         mut reply: Option<(Action, i32)>,
         objective: FixedObjective,
     ) -> Option<f64> {
+        let ends_empty = objective == FixedObjective::WinCurve { ends_empty: true };
         for ply in 0..plies {
-            if self.terminal {
+            if self.terminal || ends_empty && self.bag.is_empty() {
                 break;
             }
             if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -348,12 +397,15 @@ impl State<'_> {
             // Spread and match expectation read only scores, racks and bag.
             // No subsequent generator reads the final position's cross checks.
             leaves[actor] = if ply + 1 == plies && objective != FixedObjective::StateExpectation {
-                self.advance(action, score, action.consumed(), rng)
+                self.play_last(action, score, rng)
             } else {
                 self.play(action, score, rng)
             };
         }
-        if objective == FixedObjective::WinCurve {
+        if ends_empty && self.bag.is_empty() && !self.terminal {
+            return Some(self.first_empty(klv, None));
+        }
+        if let FixedObjective::WinCurve { .. } = objective {
             return Some(self.match_points(klv, &leaves));
         }
         let margin = self.value(klv, 0, &leaves);
@@ -370,14 +422,29 @@ impl State<'_> {
         })
     }
 
+    /// The root seat's match points where the bag has just run out, from the
+    /// mover's best static move and, if known, the root seat's chance by
+    /// static play to the end.
+    fn first_empty(&self, klv: &Klv, played: Option<f64>) -> f64 {
+        let (me, them) = (self.turn, 1 - self.turn);
+        let seen = |p: f64| if me == 0 { p } else { 1. - p };
+        let (action, score) = best(self.kwg, klv, self);
+        let used = action.consumed();
+        let left = std::array::from_fn(|t| self.racks[me][t] - used[t]);
+        let lead = self.scores[me] - self.scores[them] + score;
+        seen(match_expectation::first_empty(lead, &left, &self.racks[them], played.map(seen)))
+    }
+
     /// The root seat's match points where a static rollout stops.
     fn match_points(&self, klv: &Klv, leaves: &[Rack; 2]) -> f64 {
         if self.terminal || self.bag.is_empty() {
             return match_expectation::value(self.value(klv, 0, leaves), 0, self.turn, self.terminal);
         }
+        let blanks = self.bag.iter().filter(|&&t| t == 26).count() as u8
+            + (0..2).map(|seat| self.racks[seat][26].saturating_sub(leaves[seat][26])).sum::<u8>();
         match_expectation::rollout_end(
             self.scores[0] - self.scores[1], self.bag.len(), self.turn, leaves,
-            [klv.leave_value(&leaves[0]), klv.leave_value(&leaves[1])],
+            [klv.leave_value(&leaves[0]), klv.leave_value(&leaves[1])], blanks,
         )
     }
 
@@ -401,10 +468,15 @@ impl State<'_> {
 /// going out collects its points twice over, and staying in costs the kept
 /// points twice plus ten.
 pub fn leave_term<'a>(klv: &'a Klv, opponent: Option<&'a Rack>) -> impl Fn(&Rack) -> f32 + 'a {
+    static_term(klv.into(), opponent)
+}
+
+/// The same with the leaves static equity counts, `Klv::statics`.
+pub fn static_term<'a>(leaves: Statics<'a>, opponent: Option<&'a Rack>) -> impl Fn(&Rack) -> f32 + 'a {
     move |leave| match opponent {
         Some(theirs) if count(leave) == 0 => (2 * points(theirs)) as f32,
         Some(_) => (-2 * points(leave) - 10) as f32,
-        None => klv.leave_value(leave),
+        None => leaves.leave_value(leave),
     }
 }
 
@@ -418,7 +490,7 @@ fn evaluate(
     opponent: Option<&Rack>,
     mut visit: impl FnMut(Action, i32, f32),
 ) {
-    let term = leave_term(klv, opponent);
+    let term = static_term(klv.statics(bag), opponent);
     let placed = crate::movegen::tiles_left::by_played(bag);
     let prepared = Prepared::new(kwg, board);
     for lane in 0..30 {
@@ -444,10 +516,7 @@ fn best(kwg: &Kwg, klv: &Klv, state: &State) -> (Action, i32) {
     let me = state.turn;
     debug_assert!(std::ptr::eq(kwg, state.kwg));
     let top = if state.bag.is_empty() {
-        crate::movegen::best::best(
-            &state.prepared, &state.racks[me], 0,
-            leave_term(klv, Some(&state.racks[1 - me])),
-        )
+        crate::movegen::words::best_last(&state.prepared, &state.racks[me], points(&state.racks[1 - me]))
     } else {
         crate::movegen::words::best_klv(&state.prepared, &state.racks[me], state.bag.len(), klv)
     };
@@ -456,19 +525,19 @@ fn best(kwg: &Kwg, klv: &Klv, state: &State) -> (Action, i32) {
 
 /// The highest static-equity candidates under a public view, with canonical
 /// ties. Static equity is score plus leave plus what a placement is worth for
-/// the tiles it plays and leaves in the bag (`movegen::tiles_left`).
+/// the tiles it plays and leaves in the bag (`movegen::tiles_left`), with the
+/// leaves of `Klv::statics`.
 pub fn shortlist(kwg: &Kwg, klv: &Klv, view: &View, n: usize) -> Vec<Candidate> {
     let bag = count(&view.unseen) - view.opponent_rack_size;
     let opponent = (bag == 0).then_some(&view.unseen);
-    crate::movegen::words::top_k(
-        &Prepared::new(kwg, &view.board),
-        kwg.word_map(),
-        &view.rack,
-        bag,
-        leave_term(klv, opponent),
-        n.max(1),
-    )
-    .into_iter()
+    let prepared = Prepared::new(kwg, &view.board);
+    let rows = if let Some(theirs) = opponent {
+        let term = leave_term(klv, Some(theirs));
+        crate::movegen::words::top_k(&prepared, kwg.word_map(), &view.rack, bag, term, n.max(1))
+    } else {
+        crate::movegen::words::top_k_klv(&prepared, &view.rack, bag, klv, n.max(1))
+    };
+    rows.into_iter()
     .map(|row| Candidate {
         action: row.action,
         score: row.score,
@@ -661,9 +730,9 @@ fn draw_bag(unseen: &Rack, rack: &Rack, rng: &mut Rng) -> DrawBag {
         let remaining = total
             .checked_sub(held)
             .expect("posterior rack exceeds unseen inventory");
-        let start = usize::from(bag.len);
-        bag.len += remaining;
-        bag.tiles[start..usize::from(bag.len)].fill(tile as u8);
+        let start = usize::from(bag.end);
+        bag.end += remaining;
+        bag.tiles[start..usize::from(bag.end)].fill(tile as u8);
     }
     rng.shuffle(&mut bag);
     bag
@@ -799,8 +868,10 @@ pub enum FixedObjective {
     Spread,
     MatchExpectation,
     StateExpectation,
-    /// crab-deep-v2's own, `match_expectation::rollout_end`.
-    WinCurve,
+    /// crab-deep-v2's own, `match_expectation::rollout_end`. From eight tiles
+    /// up its lines stop as the bag runs out, and
+    /// `match_expectation::first_empty` values them.
+    WinCurve { ends_empty: bool },
 }
 
 pub fn search_fixed_scored(
@@ -1541,6 +1612,38 @@ mod rollout_tests {
         let ordinary = law(false);
         assert_eq!(ordinary.values().sum::<usize>(), 72);
         assert_eq!(law(true), ordinary);
+        // The same game on a bag that knows which end belongs to whom.
+        let mut own = BTreeMap::<Vec<u8>, usize>::new();
+        for order in 0..256usize {
+            let tiles = [0, 1, 2, 3].map(|i| (order >> (2 * i) & 3) as u8);
+            if (0..4).any(|t| !tiles.contains(&t)) { continue; }
+            for depth in 0..=2 {
+                let mut bag = DrawBag::new(&tiles).own_ends();
+                let first = bag.draw(0).unwrap();
+                let exchanged = bag.draw(1).unwrap();
+                bag.insert(depth, 4);
+                let second = bag.draw(1).unwrap();
+                let third = bag.draw(0).unwrap();
+                *own.entry(vec![first, exchanged, second, third, bag.draw(0).unwrap()]).or_default() += 1;
+                assert!(bag.is_empty() && bag.draw(0).is_none() && bag.draw(1).is_none());
+            }
+        }
+        assert_eq!(own, ordinary);
+        // However many tiles one seat takes, the other draws the same ones,
+        // and a full bag has room for what an exchange returns.
+        let tiles: Vec<u8> = (0..100).collect();
+        let after = |taken: usize| {
+            let mut bag = DrawBag::new(&tiles).own_ends();
+            let mine: Vec<_> = (0..taken).map(|_| bag.draw(0).unwrap()).collect();
+            let theirs: Vec<_> = (0..7).map(|_| bag.draw(1).unwrap()).collect();
+            for &t in &theirs { bag.insert(bag.len(), t); }
+            assert_eq!(bag.len(), 100 - taken);
+            let mut all = [mine, bag.to_vec()].concat();
+            all.sort_unstable();
+            assert_eq!(all, tiles);
+            theirs
+        };
+        assert!((0..=7).all(|n| after(n) == after(0)));
 
         // Merged case: inferred_rack_leaves_an_exchangeable_bag
         {
@@ -1572,7 +1675,7 @@ mod rollout_tests {
     #[test]
     #[ignore = "requires CRAB_KWG and CRAB_KLV"]
     fn the_static_policy_counts_the_tiles_left_exactly() {
-        use crate::movegen::{best, tiles_left, words};
+        use crate::{movegen::{best, tiles_left, words}, tuned::static_equity::LETTERS};
         const BAGS: [usize; 20] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 21, 33, 34, 50, 70, 84];
         let resource = |key| std::fs::read(std::env::var(key).unwrap()).unwrap();
         let bytes = resource("CRAB_KWG");
@@ -1585,25 +1688,36 @@ mod rollout_tests {
             Action::Place(slots) => tiles_left::by_played(bag)[slots.iter().filter(|&&s| s != 0).count()],
             _ => 0.,
         };
-        let term = leave_term(&klv, None);
-        // Every legal move with its leave value, exchanges included.
+        let mut s = [0; 27];
+        s[18] = 1;
+        assert_ne!(klv.statics(86).leave_value(&s), klv.leave_value(&s), "the letter corrections do not know this leave table");
+        // Every legal move with its leave, exchanges included.
         let list = |prepared: &Prepared<'_>, rack: &Rack| {
             let mut moves = Vec::new();
             for lane in 0..30 {
-                prepared.walk_lane(lane, *rack, |action, score, leave: Rack| moves.push((action, score, term(&leave))));
+                prepared.walk_lane(lane, *rack, |action, score, leave: Rack| moves.push((action, score, leave)));
             }
             nonplacements(*rack, 7, |action| {
                 let used = action.consumed();
                 let used = if action == Action::Pass { [0; 27] } else { used };
-                moves.push((action, 0, term(&std::array::from_fn(|t| rack[t] - used[t]))));
+                moves.push((action, 0, std::array::from_fn(|t| rack[t] - used[t])));
             });
             moves
         };
-        let rank = |moves: &[(Action, i32, f32)], bag: usize, policy: bool| {
+        let rank = |moves: &[(Action, i32, Rack)], bag: usize, policy: bool| {
+            let letters = LETTERS.iter().find(|l| bag <= l.0).unwrap().1;
             let mut all: Vec<_> = moves
                 .iter()
                 .filter(|m| bag >= 7 || !matches!(m.0, Action::Exchange(_)))
-                .map(|&(a, score, leave)| (a, score, score as f32 + if policy { worth(bag, a) } else { 0. } + leave))
+                .map(|&(a, score, leave)| {
+                    let mut kept = klv.leave_value(&leave);
+                    // Letter by letter, not from the folded table. A pass
+                    // keeps all seven tiles, which no table values.
+                    if policy && a != Action::Pass {
+                        kept += leave.iter().zip(letters).map(|(&n, w)| f32::from(n) * w).sum::<f32>();
+                    }
+                    (a, score, score as f32 + if policy { worth(bag, a) } else { 0. } + kept)
+                })
                 .collect();
             all.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
             all.dedup_by_key(|m| m.0);
@@ -1643,6 +1757,7 @@ mod rollout_tests {
                     for (b, bag) in BAGS.into_iter().enumerate() {
                         let want = rank(&moves, bag, true);
                         let raw = rank(&moves, bag, false);
+                        let term = static_term(klv.statics(bag), None);
                         let first = (want[0].0, want[0].1, want[0].2.to_bits());
                         assert_eq!(bits(&words::best_klv(&state.prepared, &rack, bag, &klv)), first, "seed {seed} bag {bag}");
                         assert_eq!(bits(&best::best(&state.prepared, &rack, bag, &term)), first);
@@ -1767,7 +1882,7 @@ mod rollout_tests {
                     &fresh,
                     &state.racks[me],
                     state.bag.len(),
-                    leave_term(&klv, opponent),
+                    static_term(klv.statics(state.bag.len()), opponent),
                 );
                 assert_eq!(
                     (top.action, top.score),
@@ -1799,7 +1914,7 @@ mod rollout_tests {
                             &child.prepared,
                             rack,
                             bag,
-                            leave_term(&klv, None),
+                            static_term(klv.statics(bag), None),
                         );
                         assert_eq!(
                             (got.action, got.score, got.equity.to_bits()),

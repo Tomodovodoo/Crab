@@ -17,5 +17,16 @@
       "format": "CRABRN02",
       "description": "RackNet V2 autoregressive opponent kept-tile model (NWL23, KLV2-bound), read by --rack-model racknet"
     }
+  },
+  "optional": {
+    "crab-net-2": {
+      "release": "weights-gen0-v1",
+      "base_url": "https://github.com/Tomodovodoo/Crab/releases/download/weights-gen0-v1",
+      "file": "crab-net-2-v1.bin",
+      "bytes": 17834696,
+      "sha256": "60b3a2d5ff07476d75a8b0b32d1c52e111a0d0c9fd202d6d46737862a3667548",
+      "format": "CRABSP01",
+      "description": "A second value network, averaged with CrabNet in long analyses"
+    }
   }
 }

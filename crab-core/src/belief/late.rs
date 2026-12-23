@@ -1,7 +1,7 @@
-//! What the opponent's last move says about their whole rack at bags 1 to 7,
+//! What the opponent's last move says about their whole rack at bags 1 to 14,
 //! as one weight per rack.
 //!
-//! The solvers of these bags enumerate the hidden tiles instead of sampling
+//! The searches of these bags go through the hidden racks instead of sampling
 //! them, so they need the belief as a table: [`RackWeights::weight`] is a
 //! rack's count of physical subsets of the unseen pool times
 //! [`RackWeights::ratio`], how much likelier the belief makes that rack than
@@ -16,8 +16,10 @@
 //! ```
 //!
 //! because ways(U, L) ways(U - L, R - L) = ways(U, R) ways(R, L). At most
-//! 3,432 racks and 3,432 leaves exist at these bags, so the sums are exact.
-//! P(L) is the target the search's own worlds follow at this bag
+//! 3,432 racks and leaves exist up to bag 7, and 116,280 draws at bag 14, many
+//! of them alike, so the sums run over all of them. Only the static read
+//! stops at [`snis::MOST_SCORED`] leaves, RackNet's likeliest first; the rest
+//! get the average of those. P(L) is the target the search's own worlds follow at this bag
 //! (`snis::static_share`): the static read of a placement mixed with
 //! RackNet, whose uniform share keeps every rack possible. Exchanges and
 //! passes are read by RackNet alone, as in the search.
@@ -48,7 +50,7 @@ use std::{
 };
 
 /// The largest bag whose opponent racks are enumerated.
-pub const MOST_BAG: usize = 7;
+pub const MOST_BAG: usize = 14;
 /// Ratios are whole multiples of one over this.
 const UNITS: f64 = 65536.;
 
@@ -62,7 +64,7 @@ pub enum Basis {
     Belief,
     /// RackNet alone, for a placement the static read could not be used on:
     /// no rack could have played it (a phony that stood), or the clock
-    /// ended before every leave was scored.
+    /// ended before any leave was scored.
     Proposal,
 }
 
@@ -101,11 +103,12 @@ impl RackWeights {
     /// is, when there is no move to read, and past [`MOST_BAG`]. `pins` must
     /// have passed `pins::check`; a rack without them weighs zero.
     ///
-    /// Costs up to 3,432 static rackings (about 0.1 ms each) spread over
-    /// `threads`, and 30 ms besides, at bag 7; under 5 ms at bags 1 to 3.
-    /// Past `until` it returns what it has: RackNet's read without the
-    /// static one, or uniform. With a deadline it does not meet, the result
-    /// is the same for every thread count.
+    /// Costs up to 8,192 static rackings (some 0.05 ms each), and at bag 14
+    /// as much again for RackNet and the table, all of it spread over
+    /// `threads`; under 5 ms at bags 1 to 3. Past `until` it goes on with
+    /// what it has: the leaves scored, RackNet's read without the static one,
+    /// or uniform. With a deadline it does not meet, the result is the same
+    /// for every thread count.
     pub fn of(
         lex: &Kwg, klv: &Klv, v: &View, mode: RackBelief, pins: Option<&Pins>, until: Instant, threads: usize,
     ) -> Self {
@@ -126,21 +129,21 @@ impl RackWeights {
             multiset::Choice::Uniform => (Box::new(snis::Uniform { pool: v.unseen, k: 7 - last.draws() }), false),
         };
         let kept = leaves(&v.unseen, law.kept_size());
-        let Some(log_p) = in_parallel(kept.len().div_ceil(CHUNK), threads, until, |i| {
-            law.log_p_many(&kept[i * CHUNK..kept.len().min((i + 1) * CHUNK)])
-        }) else {
+        let chunks = kept.len().div_ceil(CHUNK);
+        let log_p = in_parallel(chunks, threads, Some(until), |i| law.log_p_many(&kept[i * CHUNK..kept.len().min((i + 1) * CHUNK)]));
+        if log_p.len() < chunks {
             return physical;
-        };
+        }
         let uniform: Vec<f64> = kept.iter().map(|l| snis::log_uniform(&v.unseen, l)).collect();
         let proposal: Vec<f64> = log_p.concat().iter().zip(&uniform).map(|(q, u)| (snis::log_mix(*q, *u) - u).exp()).collect();
         let (mut ratio, mut basis) = (proposal, Basis::Belief);
         let share = match mode {
-            RackBelief::BayesianSnis(_) | RackBelief::Bayesian(_) if matches!(last.seen, Seen::Place(..)) => snis::static_share(last.bag_after(), learned),
+            RackBelief::BayesianSnis(_) | RackBelief::Bayesian(_) if matches!(last.seen, Seen::Place(..)) => snis::static_share(last.bag, learned),
             _ => 0.,
         };
         if share > 0. {
             let prior: Vec<f64> = uniform.iter().map(|u| u.exp()).collect();
-            match static_ratios(lex, klv, last, mode, &kept, &prior, until, threads) {
+            match static_ratios(lex, klv, last, mode, &kept, &prior, &ratio, until, threads) {
                 Some(read) => ratio.iter_mut().zip(read).for_each(|(p, s)| *p = share * s + (1. - share) * *p),
                 None => basis = Basis::Proposal,
             }
@@ -149,23 +152,26 @@ impl RackWeights {
             return physical;
         }
         let ratio: HashMap<Rack, f64> = kept.into_iter().zip(ratio).collect();
-        Self::from_leaves(v, pins, law.kept_size(), basis, |l| ratio[l])
+        Self::from_leaves(v, pins, law.kept_size(), basis, threads, |l| ratio[l])
     }
 
     /// The weights of `r(L)`, the relative likelihood of each kept leave
     /// against a uniform draw, on any scale.
-    fn from_leaves(v: &View, pins: &Pins, k: usize, basis: Basis, r: impl Fn(&Rack) -> f64) -> Self {
+    fn from_leaves(v: &View, pins: &Pins, k: usize, basis: Basis, threads: usize, r: impl Fn(&Rack) -> f64 + Sync) -> Self {
         let mut w = Self::physical_with(v, &pins.total());
         let free = minus(&v.unseen, &w.pinned).expect("pins are unseen");
         // The other kept tiles come from the rack without its kept and drawn
         // pins; a tile pinned as only known may be either.
         let either = k - count(&pins.kept);
-        let mut racks: Vec<(Rack, f64, f64)> = leaves(&free, w.size - count(&w.pinned)).iter().map(|rest| {
-            let rack = plus(rest, &w.pinned);
-            let open = plus(rest, &pins.known);
-            let sum: f64 = subsets(&open, either).iter().map(|(l, n)| n * r(&plus(l, &pins.kept))).sum();
-            (rack, ways(&free, rest), sum)
-        }).collect();
+        let rests = leaves(&free, w.size - count(&w.pinned));
+        let mut racks: Vec<(Rack, f64, f64)> = in_parallel(rests.len().div_ceil(CHUNK), threads, None, |i| {
+            rests[i * CHUNK..rests.len().min((i + 1) * CHUNK)].iter().map(|rest| {
+                let rack = plus(rest, &w.pinned);
+                let open = plus(rest, &pins.known);
+                let sum: f64 = subsets(&open, either).iter().map(|(l, n)| n * r(&plus(l, &pins.kept))).sum();
+                (rack, ways(&free, rest), sum)
+            }).collect::<Vec<_>>()
+        }).concat();
         let mass: f64 = racks.iter().map(|(_, n, s)| n * s).sum();
         if !(mass > 0. && mass.is_finite()) {
             return w;
@@ -184,8 +190,8 @@ impl RackWeights {
     /// Weights proportional to physical count times `r(rack)`, for tests of
     /// the solvers that take them.
     #[cfg(test)]
-    pub(crate) fn given(v: &View, r: impl Fn(&Rack) -> f64) -> Self {
-        Self::from_leaves(v, &Pins::default(), v.opponent_rack_size, Basis::Belief, r)
+    pub(crate) fn given(v: &View, r: impl Fn(&Rack) -> f64 + Sync) -> Self {
+        Self::from_leaves(v, &Pins::default(), v.opponent_rack_size, Basis::Belief, 1, r)
     }
 
     /// How much likelier the belief makes this rack than a uniform draw:
@@ -291,33 +297,49 @@ fn subsets(rack: &Rack, size: usize) -> Vec<(Rack, f64)> {
     out.into_iter().filter(|x| x.1 == size).map(|(l, _, n)| (l, n)).collect()
 }
 
-/// Leaves valued per claim.
+/// Leaves or racks valued per claim.
 const CHUNK: usize = 128;
 
-/// The static read's P(L) / P_unif(L) for each leave. None once `until`
-/// passes, or when no leave could have played the move.
+/// The static read's P(L) / P_unif(L) for each leave: one for the leaves it
+/// did not get to by `until` or left out as the least likely by `learned`,
+/// RackNet's ratios. None when no leave looked at could have played the move.
 #[allow(clippy::too_many_arguments)]
 fn static_ratios(
-    lex: &Kwg, klv: &Klv, last: &LastMove, mode: RackBelief, kept: &[Rack], prior: &[f64], until: Instant, threads: usize,
+    lex: &Kwg, klv: &Klv, last: &LastMove, mode: RackBelief, kept: &[Rack], prior: &[f64], learned: &[f64], until: Instant, threads: usize,
 ) -> Option<Vec<f64>> {
     let mut policy = Settings::default().policy;
     if let RackBelief::BayesianSnis(t) | RackBelief::Bayesian(t) = mode {
         policy.temperature = t;
     }
     let likelihood = snis::Likelihood::new(lex, klv, last, policy, false);
-    let psi = in_parallel(kept.len(), threads, until, |i| likelihood.log_psi(&kept[i]).exp())?;
-    let mean: f64 = psi.iter().zip(prior).map(|(s, p)| s * p).sum();
-    (mean > 0.).then(|| psi.iter().map(|s| s / mean).collect())
+    let mut order: Vec<usize> = (0..kept.len()).collect();
+    order.sort_by(|&i, &j| (learned[j] * prior[j]).total_cmp(&(learned[i] * prior[i])).then(i.cmp(&j)));
+    order.truncate(snis::MOST_SCORED);
+    let scored = in_parallel(order.len(), threads, Some(until), |at| likelihood.log_psi(&kept[order[at]]).exp());
+    let all = scored.len() == kept.len();
+    let mut psi = vec![None; kept.len()];
+    order.iter().zip(scored).for_each(|(&i, s)| psi[i] = Some(s));
+    let (mut mean, mut looked) = (0., 0.);
+    for (s, p) in psi.iter().zip(prior) {
+        if let Some(s) = s {
+            mean += s * p;
+            looked += p;
+        }
+    }
+    if !all {
+        mean /= looked;
+    }
+    (mean > 0.).then(|| psi.iter().map(|s| s.map_or(1., |s| s / mean)).collect())
 }
 
-/// `f` of 0..n in order, on up to `threads` threads. None if `until` passed
-/// before the last one started.
-fn in_parallel<T: Send>(n: usize, threads: usize, until: Instant, f: impl Fn(usize) -> T + Sync) -> Option<Vec<T>> {
+/// `f` of 0..n in order, on up to `threads` threads. The first few of them
+/// if `until` passed before the last one started.
+fn in_parallel<T: Send>(n: usize, threads: usize, until: Option<Instant>, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let (next, late) = (AtomicUsize::new(0), AtomicBool::new(false));
     let run = || {
         let mut out = Vec::new();
         loop {
-            if late.load(Relaxed) || Instant::now() >= until {
+            if late.load(Relaxed) || until.is_some_and(|u| Instant::now() >= u) {
                 late.store(true, Relaxed);
                 return out;
             }
@@ -339,11 +361,9 @@ fn in_parallel<T: Send>(n: usize, threads: usize, until: Instant, f: impl Fn(usi
         }
         out
     });
-    if parts.len() < n {
-        return None;
-    }
+    // One claimed is finished, and they are claimed in order.
     parts.sort_unstable_by_key(|p| p.0);
-    Some(parts.into_iter().map(|p| p.1).collect())
+    parts.into_iter().map(|p| p.1).collect()
 }
 
 #[cfg(test)]
@@ -383,7 +403,7 @@ mod tests {
     #[test]
     fn a_uniform_belief_is_the_physical_count_exactly() {
         let v = view(stock());
-        for w in [RackWeights::uniform(&v), RackWeights::from_leaves(&v, &Pins::default(), 4, Basis::Belief, |_| 0.37)] {
+        for w in [RackWeights::uniform(&v), RackWeights::from_leaves(&v, &Pins::default(), 4, Basis::Belief, 1, |_| 0.37)] {
             let racks = w.racks();
             let mut total = 0.;
             for (r, x) in &racks {
@@ -435,7 +455,7 @@ mod tests {
                     }
                 }
             }
-            let w = RackWeights::from_leaves(&v, &pins, k, Basis::Belief, skew);
+            let w = RackWeights::from_leaves(&v, &pins, k, Basis::Belief, 3, skew);
             let mass: f64 = want.values().sum();
             assert_eq!(w.racks().len(), want.len(), "k {k} {pins:?}");
             let sum: f64 = w.racks().iter().map(|r| r.1).sum();
@@ -455,7 +475,7 @@ mod tests {
         }
     }
 
-    /// On real positions at bags 1 to 7: the weights are the sum over every
+    /// On real positions at bags 1 to 14: the weights are the sum over every
     /// kept leave of the search's own target, on any thread count; and with
     /// nothing to read, a phony, an exchange, a pass or no time they fall
     /// back as documented.
@@ -472,9 +492,9 @@ mod tests {
         let mode = RackBelief::searched_default();
         lex.word_map();
         let mut bags = std::collections::BTreeSet::new();
-        let mut phonies = 0;
+        let (mut phonies, mut exact_at) = (0, Vec::new());
         for seed in 1..60u64 {
-            if bags.len() >= 6 { break }
+            if bags.len() >= 11 { break }
             let mut game = Referee::new(seed);
             for ply in 0.. {
                 let obs = game.observation(if ply % 2 == 0 { Seat::First } else { Seat::Second });
@@ -496,14 +516,19 @@ mod tests {
                         _ => Box::new(racknet::Law::predict(&lex, &klv, last, spread)),
                     };
                     let likelihood = snis::Likelihood::new(&lex, &klv, last, Settings::default().policy, false);
-                    let a = snis::static_share(obs.bag_size, true);
-                    let all = leaves(&v.unseen, law.kept_size());
+                    let a = snis::static_share(last.bag, true);
+                    let mut all = leaves(&v.unseen, law.kept_size());
+                    // More are not all scored, and take a while here.
+                    if all.len() > 2500 {
+                        all.clear();
+                    }
                     let prior = |l: &Rack| snis::log_uniform(&v.unseen, l).exp();
                     let z: f64 = all.iter().map(|l| prior(l) * likelihood.log_psi(l).exp()).sum();
                     let target: Vec<f64> = all.iter().map(|l| a * prior(l) * likelihood.log_psi(l).exp() / z
                         + (1. - a) * (0.95 * law.log_p(l).exp() + 0.05 * prior(l))).collect();
-                    assert!((target.iter().sum::<f64>() - 1.).abs() < 1e-6);
-                    for (r, x) in w.racks().iter().step_by(17) {
+                    assert!(all.is_empty() || (target.iter().sum::<f64>() - 1.).abs() < 1e-6);
+                    exact_at.extend((!all.is_empty()).then_some(obs.bag_size));
+                    for (r, x) in w.racks().iter().step_by(17.max(w.racks().len() / 100)).filter(|_| !all.is_empty()) {
                         let exact: f64 = all.iter().zip(&target).filter_map(|(l, p)| {
                             let left = minus(&v.unseen, l)?;
                             Some(p * ways(&left, &minus(r, l)?) / binomial(count(&left), 7 - law.kept_size()))
@@ -533,9 +558,9 @@ mod tests {
                     passed.last = Some(LastMove::new(v.board, v.unseen, obs.bag_size, Seen::Pass).unwrap());
                     let w = RackWeights::of(&lex, &klv, &passed, mode, None, far(), 4);
                     assert!(w.basis() == Basis::Belief && !w.is_uniform());
-                    // An exchange is legal, and read, only at bag seven.
-                    if obs.bag_size == 7 {
-                        passed.last = Some(LastMove::new(v.board, v.unseen, 7, Seen::Exchange(3)).unwrap());
+                    // An exchange is legal, and read, from bag seven on.
+                    if obs.bag_size >= 7 {
+                        passed.last = Some(LastMove::new(v.board, v.unseen, obs.bag_size, Seen::Exchange(3)).unwrap());
                         assert!(!RackWeights::of(&lex, &klv, &passed, mode, None, far(), 4).is_uniform());
                     }
                 }
@@ -543,6 +568,7 @@ mod tests {
                 game.play(action, |w| lex.contains_word(w)).unwrap();
             }
         }
-        assert!(bags.len() >= 6 && phonies >= 3, "{bags:?} {phonies}");
+        assert!(bags.len() >= 11 && phonies >= 3, "{bags:?} {phonies}");
+        assert!(exact_at.iter().any(|&b| b > 7) && exact_at.iter().any(|&b| b <= 7), "{exact_at:?}");
     }
 }

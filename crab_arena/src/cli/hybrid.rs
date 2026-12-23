@@ -14,6 +14,9 @@
 //! the searcher is doing. The searcher ends within a wave (about 0.1 s), and
 //! is joined later if it had not ended yet.
 //!
+//! In a long run the CPU's whole analysis goes on beside the net's, as its
+//! second judge ([`Beside`]; the search says when).
+//!
 //! It falls back on the classical analysis, for the time that is left, when
 //! the player turns out to have no GPU or weights, or the GPU fails; a table
 //! the net built stays the answer until the classical one has the worlds to
@@ -45,6 +48,17 @@ const LONGEST_OPENING: Duration = Duration::from_secs(1);
 const TAKES_OVER_AT: u64 = 512;
 
 type Who = (String, String);
+
+/// The CPU's whole analysis beside the net's, for a long run's second judge.
+#[derive(Default)]
+struct Beside {
+    /// Its last table, and that table's number.
+    latest: Mutex<(u64, Option<Arc<Report>>)>,
+    stop: AtomicBool,
+    /// Set once the GPU has failed: its tables are the answer from then on,
+    /// under this name.
+    heir: Mutex<Option<Who>>,
+}
 
 /// A line no world has valued: the static fallback (a spread gain of its
 /// static equity, an even chance), `worlds` 0.
@@ -137,6 +151,9 @@ impl Search {
             Ok(built) => (Some(Ok(built)), None),
             Err(building) => (None, Some(building)),
         };
+        // What the CPU goes on with beside the net in a long run: the user's
+        // moves, or its own growing field, but no mirrored openings.
+        let listed = if self.moves.is_empty() && view.board == [0; 225] { field.clone() } else { self.moves.clone() };
         // A fixed number of worlds is a fixed result: no clock in it, however
         // slow the machine.
         let fixed = req.worlds.is_some() && until.is_none();
@@ -201,21 +218,75 @@ impl Search {
             refill: deals.belief.is_some(),
         };
         let limits = Limits { stop: &self.stop, until, leader_worlds: req.worlds, threshold_z: req.threshold_z };
+        let beside = Beside::default();
+        std::thread::scope(|scope| {
+            // Started by the net's search when its long phase begins.
+            let thread = std::cell::OnceCell::new();
+            let cpu = |have: u64| {
+                thread.get_or_init(|| scope.spawn(|| self.beside(listed.clone(), &beside)));
+                let (number, table) = &*beside.latest.lock().unwrap_or_else(|p| p.into_inner());
+                table.clone().filter(|_| *number > have).map(|t| (*number, t))
+            };
+            // Every legal move comes in, unless the request names or counts them.
+            let every_move = self.moves.is_empty() && req.width.is_none();
+            let long = req.worlds.is_none().then_some(anytime::Beside { cpu: &cpu, every_move });
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                net_search(&gpu, data, &self.pos, &view, &opening, req, long, &worlds, &limits, &mut |r| self.post(&mark(r), &actual))
+            }))
+            .unwrap_or_else(|p| Err(anyhow::anyhow!("x-crab-internal {}", super::panic_text(&*p))));
+            drop(gpu);
+            let reason = match ran {
+                Ok(r) => {
+                    let reason = r.stop.unwrap_or("done");
+                    self.post(&mark(&r), &actual);
+                    Ok(reason)
+                }
+                Err(err) => {
+                    crate::crab::retire_gpu(&err);
+                    let who = super::runs_as(actual);
+                    match thread.get() {
+                        None => self.classically(who),
+                        // It has been running for a while: it only has to go on.
+                        Some(running) => {
+                            *beside.heir.lock().unwrap_or_else(|p| p.into_inner()) = Some(who);
+                            self.inherit(&beside);
+                            super::wait_coarse(until, Some(&self.stop), || running.is_finished().then_some(()));
+                            Ok(self.ended().unwrap_or("done"))
+                        }
+                    }
+                }
+            };
+            beside.stop.store(true, Ordering::Relaxed);
+            reason
+        })
+    }
+
+    /// The CPU's analysis of a long run, on a thread of its own until
+    /// `b.stop`: what the classical engine would do with the time.
+    fn beside(&self, moves: Vec<(Action, i32)>, b: &Beside) {
+        let req = Request { worlds: None, threshold_z: None, summaries: false, interval_ms: 250, ..self.req.clone() };
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            net_search(&gpu, data, &self.pos, &view, &opening, req, &worlds, &limits, &mut |r| self.post(&mark(r), &actual))
-        }))
-        .unwrap_or_else(|p| Err(anyhow::anyhow!("x-crab-internal {}", super::panic_text(&*p))));
-        drop(gpu);
-        match ran {
-            Ok(r) => {
-                let reason = r.stop.unwrap_or("done");
-                self.post(&mark(&r), &actual);
-                Ok(reason)
-            }
-            Err(err) => {
-                crate::crab::retire_gpu(&err);
-                self.classically(super::runs_as(actual))
-            }
+            super::classical(&self.data, &self.pos, &req, moves, req.width.unwrap_or(64), self.model, self.threads, &b.stop, req.start, None, true, &mut |r| {
+                let mut latest = b.latest.lock().unwrap_or_else(|p| p.into_inner());
+                *latest = (latest.0 + 1, Some(Arc::new(r.clone())));
+                drop(latest);
+                self.inherit(b);
+            })
+        }));
+        if let Err(err) = ran.unwrap_or_else(|p| Err(anyhow::anyhow!("x-crab-internal {}", super::panic_text(&*p)))) {
+            eprintln!("crab: this analysis goes on without the CPU's: {}", format!("{err:#}").replace('\n', "; "));
+        }
+    }
+
+    /// After a GPU failure, answer with the CPU's table once its leader has
+    /// [`TAKES_OVER_AT`] worlds.
+    fn inherit(&self, b: &Beside) {
+        let heir = b.heir.lock().unwrap_or_else(|p| p.into_inner());
+        let table = b.latest.lock().unwrap_or_else(|p| p.into_inner()).1.clone();
+        if let (Some(who), Some(r)) = (&*heir, table)
+            && r.lines[0].worlds >= TAKES_OVER_AT
+        {
+            self.post(&r, who);
         }
     }
 
@@ -232,7 +303,7 @@ impl Search {
             _ => TAKES_OVER_AT,
         }.min(self.req.worlds.unwrap_or(u64::MAX));
         let r = super::classical(&self.data, &self.pos, &self.req, self.moves.clone(), self.req.width.unwrap_or(64), self.model, self.threads,
-            &self.stop, self.req.start, None, &mut |r| if r.lines[0].worlds >= enough { self.post(r, &who) })?;
+            &self.stop, self.req.start, None, false, &mut |r| if r.lines[0].worlds >= enough { self.post(r, &who) })?;
         Ok(r.stop.unwrap_or("done"))
     }
 }
@@ -241,17 +312,17 @@ impl Search {
 #[allow(clippy::too_many_arguments)]
 fn net_search(
     player: &crate::crab::Crab, data: &Data, pos: &Position, view: &View, opening: &Report, req: &Request,
-    deals: &anytime::Deals, limits: &Limits, report: &mut dyn FnMut(&Report),
+    beside: Option<anytime::Beside>, deals: &anytime::Deals, limits: &Limits, report: &mut dyn FnMut(&Report),
 ) -> Result<Report> {
     #[cfg(test)]
-    if let Some(ran) = super::tests::hybrid_analysis::mocked(data, view, opening, req, deals, limits, report) {
+    if let Some(ran) = super::tests::hybrid_analysis::mocked(data, view, opening, req, beside, deals, limits, report) {
         return ran;
     }
     #[cfg(feature = "spatial")]
-    { player.spatial_analysis(&data.kwg, view, &pos.public(), opening, (req.multipv, req.seed, req.start), deals, limits, report) }
+    { player.spatial_analysis(&data.kwg, view, &pos.public(), opening, (req.multipv, req.seed, req.start), beside, deals, limits, report) }
     #[cfg(not(feature = "spatial"))]
     {
-        let _ = (player, data, pos, view, opening, req, deals, limits, report);
+        let _ = (player, data, pos, view, opening, req, beside, deals, limits, report);
         anyhow::bail!("x-crab-weights-unavailable no neural player in this build")
     }
 }

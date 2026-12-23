@@ -1,5 +1,8 @@
 use crate::{Rack, tuned};
 
+mod first_empty;
+pub use first_empty::first_empty;
+
 const BAGS: usize = 87;
 
 /// One fitted curve's weights by tiles in the bag, linear between its knots.
@@ -45,10 +48,13 @@ fn bend(lead: f64) -> f64 {
 /// bag, fitted to who won recorded games (`tools/tune.py`). `spread` is
 /// the root's lead on the scoreboard. `kept` holds what each seat kept from
 /// its last move, before the refill, and `leaves` what that is worth.
+/// `blanks` counts those neither kept nor on the board: they went to a refill
+/// or are still in the bag, and a lead is worth less for each.
 ///
 /// `value` below is older and rougher. CrabNet was trained on top of it, so
-/// nothing that meets the net's numbers may use this.
-pub fn rollout_end(spread: i32, bag: usize, next_seat: usize, kept: &[Rack; 2], leaves: [f32; 2]) -> f64 {
+/// its inputs and its control variate use that one. Where the two engines'
+/// judgements are mixed (`cutoff::judges`), this is the CPU's.
+pub fn rollout_end(spread: i32, bag: usize, next_seat: usize, kept: &[Rack; 2], leaves: [f32; 2], blanks: u8) -> f64 {
     debug_assert!(bag > 0);
     let (me, last) = (next_seat, 1 - next_seat);
     let lead = f64::from(if me == 0 { spread } else { -spread }) / 50.;
@@ -68,6 +74,8 @@ pub fn rollout_end(spread: i32, bag: usize, next_seat: usize, kept: &[Rack; 2], 
         tiles(me) / 7.,
         -tiles(last) / 7.,
         bend(lead),
+        lead * f64::from(blanks) / 2.,
+        f64::from(blanks) * (tiles(last) - tiles(me)) / 7.,
     ];
     seat_zero(&features, &ROLLOUT_END[bag.min(BAGS - 1)], me)
 }
@@ -221,11 +229,11 @@ mod tests {
         (held[0][26], held[0][18], held[1][0], held[1][16]) = (1, 1, 2, 1);
         let swapped = [held[1], held[0]];
         for bag in 1..BAGS + 3 {
-            for next in 0..2 {
+            for (next, blanks) in (0..2).flat_map(|next| [(next, 0), (next, 1), (next, 2)]) {
                 let (mut before, mut plain) = (0., 0.);
                 for spread in (-300..=300).step_by(5) {
-                    let mp = rollout_end(spread, bag, next, &held, [12., -3.]);
-                    let mirror = rollout_end(-spread, bag, 1 - next, &swapped, [-3., 12.]);
+                    let mp = rollout_end(spread, bag, next, &held, [12., -3.], blanks);
+                    let mirror = rollout_end(-spread, bag, 1 - next, &swapped, [-3., 12.], blanks);
                     assert!((mp + mirror - 1.).abs() < 1e-12);
                     assert!(mp > before && mp < 1.);
                     before = mp;
@@ -233,16 +241,16 @@ mod tests {
                     assert!((known + win(f64::from(-spread), bag, 1 - next, false) - 1.).abs() < 1e-12);
                     assert!(known > plain && known < 1.);
                     plain = known;
-                    assert!(rollout_end(spread, bag, next, &held, [13., -3.]) > mp);
-                    assert!(rollout_end(spread, bag, next, &held, [12., -2.]) < mp);
+                    assert!(rollout_end(spread, bag, next, &held, [13., -3.], blanks) > mp);
+                    assert!(rollout_end(spread, bag, next, &held, [12., -2.], blanks) < mp);
                 }
                 // Level, with nothing kept, moving is worth something.
-                assert!(rollout_end(0, bag, 0, &[[0; 27]; 2], [0.; 2]) > 0.5 && win(0., bag, 0, false) > 0.5);
+                assert!(rollout_end(0, bag, 0, &[[0; 27]; 2], [0.; 2], 2) > 0.5 && win(0., bag, 0, false) > 0.5);
             }
         }
         // The tool's own arithmetic on these racks.
-        for (bag, spread, end, known) in crate::tuned::EXAMPLES {
-            assert!((rollout_end(spread, bag, 1, &held, [12., -3.]) - end).abs() < 1e-9, "bag {bag}");
+        for (bag, spread, blanks, end, known) in crate::tuned::EXAMPLES {
+            assert!((rollout_end(spread, bag, 1, &held, [12., -3.], blanks) - end).abs() < 1e-9, "bag {bag}");
             assert!((win(f64::from(spread), bag, 1, false) - known).abs() < 1e-9, "bag {bag}");
         }
         assert_eq!(win(12., 0, 1, false), value(12., 0, 1, false));

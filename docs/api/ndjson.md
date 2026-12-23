@@ -44,7 +44,7 @@ silently ignored it.
 When it starts, Crab writes `hello` before it reads anything:
 
 ```json
-{"type":"hello","protocol_version":1,"engine":"crab","version":"0.1.1","champion":"crab-deep-v2","lexicon":"NWL23","engines":["crab-deep-v2","crab-deep-hybrid"],"commands":["isready","set","position","gen","go","play","stop","quit"]}
+{"type":"hello","protocol_version":1,"engine":"crab","version":"0.2.0","champion":"crab-deep-v2","lexicon":"NWL23","engines":["crab-deep-v2","crab-deep-hybrid"],"commands":["isready","set","position","gen","go","play","stop","quit"]}
 ```
 
 `crab json` loads no word lists before `hello`. A lexicon is loaded the first
@@ -178,8 +178,9 @@ table, with `max_level` also routing to the classical analyser, and
 
 A refused `go` (no position, a bad field, an illegal move in `only` or
 `also`) gets one `error` and no `bestmove`. A `go` that starts writes `info`
-messages every `interval_ms`, then exactly one `bestmove` when it ends, on
-`stop`, at a limit, or when every line is exact.
+messages every `interval_ms` (at an empty bag after each level too), then
+exactly one `bestmove` when it ends, on `stop`, at a limit, or when every
+line is exact.
 
 `info` and `bestmove` carry the same report:
 
@@ -187,9 +188,10 @@ messages every `interval_ms`, then exactly one `bestmove` when it ends, on
 | --- | --- | --- |
 | `phase` | string | `sim` (bag 8+), `peg-mc` (bag 1–4: every move against every rack the opponent can hold; bag 5–7, or with `iterations`, `stopcondition` or `max_level`: sampled worlds played to the end), `endgame` (bag 0). New values may be added |
 | `level` | integer | The deepest analysis level the leader has worlds at; at bags 1–4 the passes the solver finished |
-| `search` | string | Whose numbers these are: `crab-deep-hybrid` for the net's search (level 1), else `anytime-analysis`, the classical search, which also opens a hybrid analysis (level 0) |
-| `plies` | integer | Rollout plies at this level. 0 means whole games. On `crab-deep-hybrid` lines, the hybrid's playing depth |
+| `search` | string | Whose numbers these are: `crab-deep-hybrid` for the net's search (level 1, and level 2 and up when a long analysis [goes on without an end](../architecture.md#analysis-without-a-time-limit), with the classical one as its second judge), else `anytime-analysis`, the classical search, which also opens a hybrid analysis (level 0) |
+| `plies` | integer | The most plies that any level up to this one plays. 0 means whole games. On `crab-deep-hybrid` lines, the longest line the leader has been judged on: the hybrid's playing depth, and more in a long analysis |
 | `node_cap` | integer | The endgame node cap at this level. 0 means no endgame search |
+| `reach` | object | How far the analysis has gone, all of which grows for as long as it runs: `moves`, the moves with worlds of their own; `plies`, the longest line the leader was judged on (0: to the end of the game); `replies` and `deals`, the most replies tried where a reply was searched and the most deals for one of them (0 while replies are static) |
 | `elapsed_ms` | integer | Since the `go` |
 | `work` | integer | Rollouts or endgame solves, all levels together (cumulative). On `crab-deep-hybrid` lines, the opening's rollouts are in it |
 | `nodes` | integer | Endgame positions searched (phase `endgame`), else 0 |
@@ -212,12 +214,12 @@ Each line:
 | `leave` | string | Tiles kept, `""` for none, `?` for a blank |
 | `static_equity` | number | Score plus leave value, plus fitted points for the number of tiles a placement plays at this bag |
 | `win` | number 0–1 | Expected match points for the mover (a win 1, a draw ½): the leader's, less the move's paired gap to it |
-| `win_se` | number or null | Standard error of `win`: sampling noise, what deeper levels may still change and the finite read of the opponent's rack |
+| `win_se` | number or null | Standard error of `win`: sampling noise, what deeper levels may still change and the finite read of the opponent's rack. On `crab-deep-hybrid` lines, sampling noise and how far the judges may be from the truth |
 | `gap_se` | number or null | The same for the paired difference in `win` to the leader (0 for the leader) |
 | `spread_gain` | number or null | Expected change in the mover's spread from now to the end of the game, or to the rollout horizon with leave values. This is Macondo's sim equity and SIU's `eq` |
 | `final_spread` | number or null | Expected final spread for the mover: the current spread plus `spread_gain` |
-| `spread_se` | number or null | Sampling error of `spread_gain`; `null` at bags 1–4 |
-| `iterations` | integer | Worlds this move was valued on, all levels together; at bags 1–4 the opponent's racks priced |
+| `spread_se` | number or null | Sampling error of `spread_gain`; `null` at bags 1–7 |
+| `iterations` | integer | Worlds this move was valued on, all levels together; at bags 1–4 the opponent's racks priced, at 5–7 racks times levels |
 | `valued` | boolean | False while no world or solve has valued the move: its `win` is then 0.5 and its `spread_gain` its static equity, a placeholder |
 | `depth` | integer | Phase `endgame`: the plies of this move's deepest finished search (0: none finished yet) |
 | `endgames` | integer | Of those worlds, how many had their endgame searched under a node cap. One the cap stopped was played out with static moves. At bags 1–4 the racks priced |

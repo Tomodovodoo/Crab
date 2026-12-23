@@ -107,6 +107,10 @@ sim level 1 whole games, node cap 3000  5.0s  13415 rollouts
   3  H6 QuINATE              82           77.17   1.03    52.95   1.83     1227  79% of 52
 ```
 
+The first line says how far the search has gone: how many moves it looked at, how long its
+lines are, and how many replies it tried in them on how many deals of the unseen tiles. All of
+that grows for as long as it runs.
+
 `win%` is the chance to win after the move, and `spread` the expected margin at the end of the
 game. The `±se` after each is its error. When two moves differ by less than that, the search
 cannot tell them apart yet. `leave` is what stays on your rack. `proof` says how many
@@ -390,7 +394,7 @@ fetches anything.
 | Option | Values and default | Meaning |
 | --- | --- | --- |
 | `--lexicon NAME` | `NWL23` | The [word list](#word-lists). For `analyze`, `siu`, `json` and `bot`, the list that a position names goes first |
-| `--threads N` | `1` to `256`. Default: half of the logical processors, at most 32 | Threads for the search |
+| `--threads N` | `1` to `256`. Default: one a core, or all cores but one on processors that run one thread a core. At most 32 | Threads for the search |
 | `--engine ENGINE` | `v2` (default) or `hybrid` | The [CPU engine or the GPU engine](#the-two-engines). The full names `crab-deep-v2` and `crab-deep-hybrid` work too |
 | `--rack-model MODEL` | `bayesian[:T]` (default, T = 3), `racknet`, `uniform` | How Crab [guesses the opponent's tiles](#opponent-rack-models---rack-model) |
 | `--data DIR` | One or more folders, separated by `;`, in quotes | Look for word lists [here first](#where-crab-looks-for-word-lists) |
@@ -524,13 +528,14 @@ moves when the bag is empty, and compares them in the same sampled worlds. The
 longer it runs, the smaller the errors get. How deep it looks depends on the
 tiles in the bag:
 
-- **8 or more:** six plies first. When more of that no longer tells the best
-  moves apart, those moves are played to the end of the game. Both players then
-  search their replies, and the endgame's result is proved. There are three such
-  levels, each more careful than the last. The worlds of all levels count toward
-  one value, so a longer run builds on a shorter one. The list also grows past 64
-  moves, unless you give a width or a list of moves.
-- **5 to 7:** the same, but the first level already plays to the end of the game.
+- **15 or more:** six plies first, with the best static move for both players. Then
+  it measures what better play changes, step by step: the game played to its
+  end, searched replies, solved endgames. The worlds of all levels count toward
+  one value, so a longer run builds on a shorter one. The list also grows from 64
+  moves to every legal move, unless you give a width or a list of moves.
+- **5 to 14:** the search that a turn uses at 5 to 7, without its deadline. Every
+  line is played to the end of the game. With time, replies are searched and
+  endgames solved.
 - **1 to 4:** a solver compares every legal move against every rack that the
   opponent can have. It stops by itself when the best move is proved.
 - **0:** an exact solver looks at every legal move, deeper in each round. Crab
@@ -540,10 +545,17 @@ tiles in the bag:
 
 This engine needs an NVIDIA graphics card. [The GPU engine](#the-gpu-engine) says how to set it
 up. It uses CrabNet to judge positions at the end of each
-rollout. In a game, `crab-deep-v2`'s search plays its turns at 15 to 30 tiles
-in the bag, at 7 or fewer, and whenever a turn is too short for the network on
-this machine. The trace then says `search=deep`, with `handed-over=band` or
-`handed-over=short` at 8 or more tiles.
+rollout, together with `crab-deep-v2`'s own rollouts and win formula. In a game,
+`crab-deep-v2`'s search plays its turns at 7 or fewer tiles in the bag, and
+whenever a turn is too short for the network on this machine. The trace then says
+`search=deep`, with `handed-over=short` at 8 or more tiles.
+
+At 8 or more tiles in the bag, the trace of either engine's turn gives the `value` of the
+move that was played, that of the `second` best, and the standard error of the difference
+(`gap-se`), all in match points. At 15 or more, the GPU engine adds what each judge made of
+the move (`net-value`, `cpu-value`), how much the network counted (`net-part`) and in how
+many worlds the CPU had seen it (`cpu-worlds`). `deeper-worlds` counts the better worlds that
+the last few moves got.
 
 When it analyses with 8 or more tiles in the bag, the CPU analysis opens and
 answers while the network loads. Then one search with the network goes on until
@@ -567,7 +579,7 @@ moves that Macondo sends.
 | --- | --- |
 | `uniform` | Every unseen tile is equally likely |
 | `racknet` | RackNet draws the tiles that the opponent kept. One world in twenty is an ordinary random draw, in case RackNet is wrong |
-| `bayesian` or `bayesian:T` (default) | Draws in the same way, corrects for that one in twenty, and gives more weight to racks for which the opponent's move was a good one. `T` says how strict it is, in points of equity. The default is 3, and a lower number is stricter |
+| `bayesian` or `bayesian:T` (default) | Draws in the same way, corrects for that one in twenty, and gives more weight to racks for which the opponent's move was a good one. How strict it is, is fitted for each size of the bag to recorded games. The default `T`, 3, leaves that as it is. A lower number is stricter, and 6 trusts the move half as much |
 
 RackNet learned from NWL23 games. It works with the NWL23 files that Crab downloads, and
 with those of Macondo and MAGPIE, also when you mix them:
@@ -593,9 +605,9 @@ costs.
 The search starts at once and two other threads weigh the racks while it runs.
 For each rack, Crab compares the opponent's move with the best move that the
 rack allowed. After a number of different racks it reuses those it has: 256 on a
-short turn, up to 8,192 on a turn of 16 seconds. With 14 tiles in the bag or
-fewer the weights count for a part only, and RackNet for the rest. The weights
-count in every average that Crab reports. They are flattened when a few racks
+short turn, up to 8,192 on a turn of 16 seconds. The weights count for a part and
+RackNet for the rest: nearly all in the first turns, 30% at 1 to 4 tiles. The
+weights count in every average that Crab reports. They are flattened when a few racks
 would otherwise decide everything. An exchange or a pass gives no weights, so
 then the racks come from RackNet alone.
 
@@ -643,7 +655,8 @@ crab setup gpu
 ```
 
 It first shows what it will fetch, how much that is and NVIDIA's terms, and asks. It is a
-download of 942 MB, and 1.4 GB on disk. CrabNet, the engine's own network, comes with it (18 MB).
+download of 942 MB, and 1.4 GB on disk. CrabNet, the engine's own network, comes with it (18 MB),
+and so does the second network that long analyses use (18 MB).
 Crab checks every file, tests the engine on your card, and says whether it works. If the download
 stops, run the command again and it goes on where it was.
 
@@ -657,11 +670,35 @@ The graphics driver is the one thing Crab does not fetch. It must be version 560
 `%LOCALAPPDATA%\crab\gpu` on Windows and `~/.local/share/crab/gpu` on Linux.
 `CRAB_GPU_DIR` names another folder. Nothing else on your computer changes.
 
+### `crab setup macondo`
+
+Configures [Macondo 1.0](https://github.com/domino14/macondo) (desktop app and shell) to use
+Crab as its engine by setting `zig-engine` in Macondo's `config.yaml` while leaving every
+other setting untouched.
+
+```sh
+crab setup macondo          # CPU engine (crab-deep-v2)
+crab setup macondo --gpu    # GPU engine (crab-deep-hybrid)
+crab setup macondo --status # show which engine Macondo is configured to use
+crab setup macondo --undo   # switch Macondo back to its own built-in engine
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--cpu`, `--gpu`, `--engine v2\|hybrid` | Use Crab's CPU (default) or GPU engine. `--gpu` creates a small launcher script in Crab's data folder and requires a `-cuda` build |
+| `--rack-model MODEL` | Override the opponent rack model (`bayesian[:T]`, `racknet`, `uniform`) |
+| `--undo` | Remove `zig-engine` from Macondo's `config.yaml` and delete Crab's launcher script |
+| `--status` | Print Macondo's config path and currently configured engine |
+| `--config FILE` | Edit a specific `config.yaml` instead of Macondo's default location |
+
+The same commands work inside the console as `setup macondo`, `setup macondo gpu`,
+`setup macondo status`, and `setup macondo undo`.
+
 ### `crab doctor`
 
 Shows what Crab has and what it misses: the word lists, the networks, the graphics card and
-its libraries, the folders it writes to, and the addresses it fetches from. A line with `FIX`
-ends with the command that repairs it.
+its libraries, Macondo 1.0 wiring (when Macondo is installed), the folders it writes to, and
+the addresses it fetches from. A line with `FIX` ends with the command that repairs it.
 
 ```sh
 crab doctor
@@ -775,12 +812,19 @@ If the file is not there, Crab downloads it, checks its length and SHA-256 hash,
 `crab fetch crab-net racknet` does that now. The messages about it go to stderr. If RackNet
 cannot be had, a smaller RackNet inside `crab` takes its place.
 
+A second CrabNet, `crab-net-2-v1.bin` (17.8 MB), is optional. Long analyses with the GPU engine
+use it beside the first. If it is not there, Crab fetches it in the background during the first
+such analysis and uses it from the next one on. You do not have to wait for it, and if it cannot
+be had, Crab goes on with one network. `crab fetch crab-net-2` fetches it now.
+`CRAB_SECOND_LEAF_MODEL` names another file for it.
+
 | Environment variable | What it does |
 | --- | --- |
 | `CRAB_WEIGHTS_DIR` | Folder to look in and save to |
 | `CRAB_WEIGHTS_URL` | Another address with the same files (`https://` or `file://`) |
 | `CRAB_OFFLINE=1` | No downloads |
 | `CRAB_SPATIAL_LEAF_MODEL` | Path of a CrabNet file |
+| `CRAB_SECOND_LEAF_MODEL` | Path of a second CrabNet file, for long analyses |
 | `CRAB_RACKNET_MODEL` | Path of a RackNet v2 file |
 
 ## For other programs

@@ -1,15 +1,13 @@
 //! Necessary conditions for fitting a hand between known board letters.
-use super::Cell;
-
 // An additive fingerprint modulo 64 is unchanged by anagrams. The particular
 // residues affect collisions only. Index zero is unused.
-const RESIDUES: [u32; 27] = [
+const RESIDUES: [u32; 32] = [
     0, 59, 13, 39, 45, 33, 1, 7, 30, 11, 26, 63, 8, 2, 41, 20, 40, 52, 15, 12, 35, 28, 21, 6, 36,
-    43, 22,
+    43, 22, 0, 0, 0, 0, 0,
 ];
 
 pub(super) fn residue(letter: u8) -> u32 {
-    RESIDUES[usize::from(letter & 127)]
+    RESIDUES[usize::from(letter & 31)]
 }
 
 /// Each position pair stores the set of whole-word fingerprints that
@@ -26,7 +24,7 @@ impl Positions {
         (pair * 27 + usize::from(a & 127)) * 27 + usize::from(b & 127)
     }
 
-    pub(super) fn new(words: &[(u128, u32, u8)], letters: &[u8]) -> Self {
+    pub(super) fn new(words: &[(u64, u32, u8)], letters: &[u8]) -> Self {
         // C(16, 3) pairs and two machine letters per pair.
         let mut masks = vec![0; 560 * 27 * 27];
         for &(_, offset, n) in words {
@@ -45,7 +43,7 @@ impl Positions {
     /// For a hand with a blank, only an entirely empty mask can reject it.
     pub(super) fn hand_mask(
         &self,
-        cells: &[Cell; 15],
+        tile: impl Fn(usize) -> u8,
         from: usize,
         to: usize,
         mut occupied: u16,
@@ -62,7 +60,7 @@ impl Positions {
         while occupied != 0 {
             let j = occupied.trailing_zeros() as usize;
             mask &=
-                self.0[Self::index(to - from, i - from, j - from, cells[i].tile, cells[j].tile)];
+                self.0[Self::index(to - from, i - from, j - from, tile(i), tile(j))];
             i = j;
             occupied &= occupied - 1;
         }

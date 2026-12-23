@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "crab-arena"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "crab-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "rand",
@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "crab_inference"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "crab-core",
  "crossbeam-channel",

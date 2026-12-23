@@ -54,7 +54,7 @@ const WHERE: &str = "POSITION is one of
                             last move; --opp-drawn: drawn after it";
 
 const SHARED: &str = "  --lexicon NAME            NWL23 unless the position names one; this one wins
-  --threads N               half the processors unless given
+  --threads N               one a core unless given
   --json                    one JSON object a line";
 
 /// `crab help`, in this order; an empty line starts a group, named by `line`.
@@ -176,7 +176,7 @@ of the console's `new` command. With a position, Crab's move is printed:
         name: "fetch", line: "download word lists by name; NWL23 comes by itself when first needed",
         usage: "crab fetch [NAME...] [--again]",
         options: "NAME is NWL23 (when none is given), NWL20, NWL18, CSW24, CSW21, CSW19 or ECWL,
-or one of the engine's network files, crab-net and racknet.
+or one of the engine's network files, crab-net, crab-net-2 and racknet.
   --again                   fetch it anew
 Exit code 3: a word list could not be had; 4: a network file.",
         example: "crab fetch CSW24",
@@ -192,10 +192,10 @@ Exit code 3: a word list could not be had; 4: a network file.",
     },
     Page { name: "doctor", line: "what is installed, what is missing, and what repairs it", usage: "crab doctor [--json]", options: "", example: "crab doctor" },
     Page {
-        name: "setup", line: "install NVIDIA's libraries for the neural engine: setup gpu",
-        usage: "crab setup gpu [--yes] [--from DIR]",
-        options: "--yes       accept NVIDIA's terms without being asked, for scripts\n--from DIR  take NVIDIA's packages from a folder instead of the network",
-        example: "crab setup gpu",
+        name: "setup", line: "set up NVIDIA libraries (setup gpu) or Macondo 1.0 integration (setup macondo)",
+        usage: "crab setup gpu [--yes] [--from DIR]\n       crab setup macondo [--cpu | --gpu | --engine v2|hybrid] [--rack-model MODEL] [--undo | --status] [--config FILE]",
+        options: "setup gpu:\n  --yes                 accept NVIDIA's terms without being asked, for scripts\n  --from DIR            take NVIDIA's packages from a folder instead of the network\nsetup macondo:\n  --cpu, --gpu          use Crab's CPU (default) or GPU engine in Macondo 1.0\n  --engine v2|hybrid    choose the engine explicitly\n  --rack-model MODEL    override the rack model (bayesian[:T], racknet, uniform)\n  --undo                switch Macondo back to its own built-in engine\n  --status              show which engine Macondo is configured to use\n  --config FILE         use another Macondo config.yaml path",
+        example: "crab setup macondo",
     },
     Page { name: "", line: "For other programs", usage: "", options: "", example: "" },
     Page { name: "siu", line: "the SIU 0.3 engine protocol on standard input and output", usage: "crab siu", options: "", example: "crab siu" },
@@ -237,7 +237,7 @@ crab help COMMAND shows its options and an example, for instance: crab help revi
 
 Options of every command and of the console:
   --lexicon NAME            the word list: NWL23 unless given
-  --threads N               half the processors unless given
+  --threads N               one a core unless given
   --engine v2|hybrid        hybrid: the neural engine, on an NVIDIA GPU
   --rack-model bayesian[:T]|racknet|uniform
                             how the opponent's tiles are guessed: bayesian also weighs
@@ -1633,12 +1633,35 @@ mod tests {
     use super::*;
 
     /// The free word list of the repository.
-    fn engine() -> Engine {
+    fn free() -> Options {
         let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../data").to_string();
         let mut opts = super::super::options(&["--threads".into(), "2".into(), "--rack-model".into(), "uniform".into()], false).unwrap();
         opts.data = Some(data);
         opts.lexicon = "ENABLE".into();
-        Engine::new(&opts)
+        opts
+    }
+
+    /// What a command wrote.
+    #[derive(Clone, Default)]
+    struct Written(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Written {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Written {
+        fn sink(&self) -> Sink {
+            Arc::new(std::sync::Mutex::new(Box::new(self.clone())))
+        }
+        fn lines(&self) -> Vec<Value> {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+        }
     }
 
     /// A game with a phony that was challenged off, one that stood, an
@@ -1653,27 +1676,18 @@ mod tests {
 
     #[test]
     fn a_review_prices_every_turn_it_can() {
-        let mut e = engine();
+        let _serial = super::super::tests::serial();
+        let mut e = Engine::new(&free());
         // The last line's score is wrong: a game is checked as it loads.
         assert!(e.load_gcg_text(GAME, None).is_err());
         let game = GAME.lines().take(9).collect::<Vec<_>>().join("\n");
         e.load_gcg_text(&game, None).unwrap();
-        let written = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        struct Tee(Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Tee {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let out: Sink = Arc::new(std::sync::Mutex::new(Box::new(Tee(written.clone()))));
+        let written = Written::default();
         let stop = AtomicBool::new(false);
-        let r = Review { movetime: 300, json: true, ..Review::default() };
-        assert!(review(&mut e, &r, &out, &stop).unwrap());
-        let lines: Vec<Value> = String::from_utf8(written.lock().unwrap().clone()).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        // On a full machine 300 ms went by before the first world.
+        let r = Review { movetime: 1_500, json: true, ..Review::default() };
+        assert!(review(&mut e, &r, &written.sink(), &stop).unwrap());
+        let lines = written.lines();
         assert_eq!(lines.len(), 6, "five turns and the summary");
         assert_eq!(lines[1]["challenged_off"], true);
         assert_eq!(lines[1]["invalid_words"][0], "NEXQ");
@@ -1684,6 +1698,46 @@ mod tests {
         assert!(lines[4]["cost"].is_null() && lines[4]["best"].is_string(), "unnamed tiles have no cost: {}", lines[4]);
         assert_eq!(lines[5]["invalid_words"].as_array().unwrap().len(), 2);
         assert_eq!(lines[5]["players"][1]["turns"], 2);
+    }
+
+    /// An endgame given less time than the interval between reports, whose
+    /// own last report comes too late, still answers with a level it
+    /// finished: not with the best static move, and a review skips no turn.
+    #[test]
+    fn a_short_endgame_that_ends_late_is_answered_from_its_search() {
+        let _serial = super::super::tests::serial();
+        const ENDGAME: &str = "5PLEWS4C/9CHINTZ/3WEBBIER4A/9I1G2R/9M1E3/7MOP1O3/6FEU1GI3/5TATTlED3/6Q2AR1A2/2V2YIN1XU1UH1/F1INJERA2NORIA/A1TOONS3DEETS/D1A1E7I1K/GULLY9O/E13I DELNORS/ 327/362 0";
+        let hold = &super::super::HOLD_ANALYSIS;
+        let written = Written::default();
+        hold.store(true, Ordering::Release);
+        let ended = std::thread::scope(|s| {
+            // The command ends its session, which waits for the held search.
+            s.spawn(|| {
+                let late = Instant::now() + Duration::from_secs(30);
+                while written.0.lock().unwrap().is_empty() && Instant::now() < late {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                hold.store(false, Ordering::Release);
+            });
+            let args = ["--cgp", ENDGAME, "--movetime", "900ms", "--json"].map(String::from);
+            analysis("endgame", &free(), &args, &written.sink())
+        });
+        assert_eq!(ended.unwrap(), 0);
+        let told = written.lines();
+        assert!(told.len() == 1 && told[0]["stop"] == "movetime" && told[0]["level"].as_u64().unwrap() > 0, "{told:?}");
+
+        let mut e = Engine::new(&free());
+        e.set_cgp(ENDGAME).unwrap();
+        let turn = |text: &str, seat| Turn { before: e.position().unwrap().clone(), played: Some((Action::Pass, 0)), text: text.into(), seat, lines: Vec::new() };
+        e.game = vec![turn("pass", 0), turn("", 1)];
+        let written = Written::default();
+        let r = Review { movetime: 900, json: true, ..Review::default() };
+        hold.store(true, Ordering::Release);
+        let done = review(&mut e, &r, &written.sink(), &AtomicBool::new(false));
+        hold.store(false, Ordering::Release);
+        assert!(done.unwrap());
+        let told = &written.lines()[0];
+        assert!(told["skipped"].is_null() && told["cost"].is_object() && told["report"]["level"].as_u64().unwrap() > 0, "{told}");
     }
 
     #[test]

@@ -12,7 +12,7 @@ use crab_core::{
         best::{Best, best, exhaustive, walk},
         nonplacements,
     },
-    player::leave_term,
+    player::static_term,
     referee::DISTRIBUTION,
 };
 use serde::Deserialize;
@@ -156,7 +156,7 @@ fn main() {
         (0, 0, 0, 0, 0, 0);
     for (i, case) in cases.iter().enumerate() {
         let prepared = Prepared::new(&kwg, &case.board);
-        let term = leave_term(&klv, case.opponent.as_ref());
+        let term = static_term(klv.statics(case.bag), case.opponent.as_ref());
         let want = exhaustive(&prepared, &case.rack, case.bag, &term);
         let got = walk(&prepared, &case.rack, case.bag, &term);
         assert!(
@@ -228,7 +228,7 @@ fn main() {
         .collect();
     let time = |variant: usize, prepare: bool| {
         let run = |case: &Case, prepared: &Prepared<'_>| -> Best {
-            let term = leave_term(&klv, case.opponent.as_ref());
+            let term = static_term(klv.statics(case.bag), case.opponent.as_ref());
             match variant {
                 0 => exhaustive(prepared, &case.rack, case.bag, term),
                 1 => walk(prepared, &case.rack, case.bag, term),

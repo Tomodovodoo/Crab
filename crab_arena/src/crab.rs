@@ -6,7 +6,7 @@ use crab_core::{
     Observation,
     klv::Klv,
     movegen::{Action, Kwg},
-    player::{Candidate, Choice, Config, FixedObjective, View, choose, clock::Deadline, pre_endgame, search_shortlist, static_choice, unsearched_move},
+    player::{Candidate, Choice, Config, FixedObjective, View, choose, clock::Deadline, late_mid, pre_endgame, search_shortlist, static_choice, unsearched_move},
     referee::{Draw, Public},
 };
 use crab_inference::{gpu, model::Weights, net2, policy};
@@ -45,6 +45,19 @@ pub(crate) type MockSearch = fn(Instant) -> Result<(Choice, String, usize)>;
 #[cfg(test)]
 pub(crate) static MOCK_SEARCH: std::sync::Mutex<Option<MockSearch>> = std::sync::Mutex::new(None);
 
+/// What a turn's search made of its move and of the next best, in match
+/// points, for whoever checks afterwards how sure it was.
+pub fn verdict(choice: &Choice, gap_se: f64) -> String {
+    let mut row = String::new();
+    if let Some(first) = choice.candidates.first() {
+        row = format!(" value={:.5}", first.mean);
+    }
+    if let Some(second) = choice.candidates.get(1) {
+        row.push_str(&format!(" second={:.5} gap-se={gap_se:.5}", second.mean));
+    }
+    row
+}
+
 fn render_cuts(trace: crab_core::player::cutoff::RaceTrace) -> String {
     use crab_core::player::cutoff::StopReason;
     use std::fmt::Write;
@@ -54,6 +67,7 @@ fn render_cuts(trace: crab_core::player::cutoff::RaceTrace) -> String {
         StopReason::OnlyCandidate => "only-candidate",
         StopReason::Separated => "separation",
         StopReason::Settled => "settled",
+        StopReason::HandedOver => "finalists",
     };
     let mut row = format!(" race-stop={reason} race-us={}", trace.elapsed.as_micros());
     if let Some(snis) = &trace.snis {
@@ -66,6 +80,12 @@ fn render_cuts(trace: crab_core::player::cutoff::RaceTrace) -> String {
             let stage = if cut.halving { 'h' } else { 's' };
             write!(row, "{stage}/{}/{}/{:x}", cut.rounds, cut.elapsed.as_micros(), cut.survivors).unwrap();
         }
+    }
+    // The last moves of the turn, best first: value, what six-ply worlds
+    // said, gap and its error, deeper worlds.
+    for (i, f) in trace.finalists.iter().enumerate() {
+        row.push_str(if i == 0 { " finalists=" } else { "," });
+        write!(row, "{:.4}/{:.4}/{:.4}/{:.4}/{}", f.value, f.before, f.gap, f.se, f.worlds).unwrap();
     }
     row
 }
@@ -304,11 +324,11 @@ impl Crab {
     #[cfg(feature="spatial")]
     #[allow(clippy::too_many_arguments)]
     pub fn spatial_analysis(&self, lexicon: &Kwg, view: &View, public: &Public, opening: &crab_core::player::analysis::Report,
-        ask: (usize, u64, Instant), deals: &crab_core::player::cutoff::greedy::anytime::Deals,
-        limits: &crab_core::player::analysis::Limits, report: &mut dyn FnMut(&crab_core::player::analysis::Report))
+        ask: (usize, u64, Instant), beside: Option<crab_core::player::cutoff::greedy::anytime::Beside>,
+        deals: &crab_core::player::cutoff::greedy::anytime::Deals, limits: &crab_core::player::analysis::Limits, report: &mut dyn FnMut(&crab_core::player::analysis::Report))
         -> Result<crab_core::player::analysis::Report> {
         let mut actor = self.spatial_leaf.as_ref().ok_or_else(|| anyhow!("x-crab-internal not a neural player"))?.lock().expect("spatial leaf actor");
-        actor.analyze(lexicon, &self.klv, view, public, opening, ask, deals, limits, self.deep.as_ref().expect("deep workers"), report)
+        actor.analyze(lexicon, &self.klv, view, public, opening, ask, beside, deals, limits, self.deep.as_ref().expect("deep workers"), report)
     }
     /// See `spatial_leaf::Actor::deepen_probe`. Returns (first, deep, margin, first rounds, deep rounds).
     #[cfg(feature="spatial")]
@@ -817,7 +837,7 @@ impl Crab {
     ) -> String {
         #[cfg(feature = "search-profile")]
         let _profile = self.spatial_leaf.as_ref().filter(|_| !gpu_failed()).and_then(|actor| {
-            if !actor.lock().expect("spatial leaf actor").is_hybrid() || super::spatial_leaf::V2_BAGS.contains(&observation.bag_size) { return None }
+            if !actor.lock().expect("spatial leaf actor").is_hybrid() { return None }
             super::search_speed::profile::Live::start(self.deep.as_ref()?, observation.bag_size, seed)
         });
         let view = View::of(observation);
@@ -854,6 +874,8 @@ impl Crab {
             }
             return render_row(choice.action, choice.score, &trace);
         }
+        // What a late middle game too short for its own search leaves behind.
+        let mut late_start = LateStart::default();
         let (action, score, trace) = if mode != "static" && observation.bag_size == 0 && let Some(state) = &self.v2_primary {
             v2_late(state, lexicon, &view, turn, self.threads)
         } else if mode != "static" && pre_endgame::BAGS.contains(&observation.bag_size) {
@@ -1000,6 +1022,11 @@ impl Crab {
                 "search=depletion-tree shallow-rounds={} paired-worlds={} selected-rank={} estimated-delta={:.6}",
                 screen.rounds, estimate.worlds, estimate.rank, estimate.difference,
             ))
+        } else if mode != "static" && self.replay_worlds.is_none() && self.v2_primary.is_some() && !self.drain_proof
+            && late_mid::PLAYED.contains(&observation.bag_size)
+            && let Some(row) = late_middle(lexicon, &self.klv, &view, self.rack_belief, turn, self.threads, seed, &mut late_start)
+        {
+            row
         } else {
             let peg = mode != "static" && self.replay_worlds.is_none() && (5..=7).contains(&observation.bag_size);
             let turn_deadline = deadline;
@@ -1140,7 +1167,11 @@ impl Crab {
                 let (choice, trace) = crab_core::player::cutoff::search_deep_traced_with_deals(
                     lexicon, &self.klv, &view, seed, deadline, self.replay_worlds.unwrap_or(u64::MAX),
                     workers, self.six_ply_weights.as_ref().filter(|_| observation.bag_size >= 8), deals.as_ref());
+                let judged = verdict(&choice, trace.gap_se);
                 race_trace = render_cuts(trace);
+                if observation.bag_size >= 8 {
+                    race_trace.push_str(&judged);
+                }
                 if let Some(why) = self.handed_over.lock().expect("handed over").take() {
                     race_trace.push_str(&format!(" handed-over={why}"));
                 }
@@ -1250,14 +1281,14 @@ impl Crab {
                 let turn_deadline = if self.drain_proof { settlement_deadline(turn_deadline) } else { turn_deadline };
                 let field_size = choice.candidates.len();
                 let branches: u64 = choice.candidates.iter().map(|c| c.samples).sum();
-                let racks = late_racks(lexicon, &self.klv, &view, self.rack_belief, turn_deadline, threads);
+                let racks = late_start.racks.take().unwrap_or_else(|| late_racks(lexicon, &self.klv, &view, self.rack_belief, turn_deadline, threads));
                 let d = crab_core::player::depletion::refine_replies(lexicon, &self.klv, &view, &racks, choice, seed, turn_deadline, threads, finalists, self.search_peg_replies);
                 let pair_proved = d.bounds[0] > 0. || d.bounds[1] <= 0.;
                 let trace = format!("candidates={field_size} candidate-worlds={branches} draws={} peg-pairs={} complete={} pair-proved={pair_proved} bounds={:?} empty-solves={}/{} shallow={} switched={} finalists={} selected-rank={} total-pairs={} deepened={} pruned={} reply-proofs={}/{} rival-delta={:.4} shallow-ms={:.2} refine-ms={:.2}",
                     racks.label(), d.worlds, d.completed, d.bounds, d.proofs, d.solves, d.screened, d.switched,
                     d.finalists, d.selected_rank + 1, d.total_pairs, d.deepened, d.pruned, d.reply_proofs, d.reply_solves, d.estimated_delta,
                     (refine_start - now).as_secs_f64() * 1000., refine_start.elapsed().as_secs_f64() * 1000.);
-                return render_row(d.action, d.score, &(trace + &race_trace));
+                return render_row(d.action, d.score, &(trace + &race_trace + &late_start.trace));
             }
             if let Some(worlds) = self.replay_worlds {
                 assert_eq!(choice.rounds, worlds, "incomplete fixed-world sample");
@@ -1286,7 +1317,7 @@ impl Crab {
                 },
             )
         };
-        render_row(action, score, &trace)
+        render_row(action, score, &(trace + &late_start.trace))
     }
 }
 
@@ -1347,6 +1378,41 @@ pub(super) fn late_racks(
     let now = Instant::now();
     let until = now + deadline.saturating_duration_since(now) / 10;
     crab_core::belief::late::RackWeights::of(lexicon, klv, view, belief, None, until, threads)
+}
+
+#[derive(Default)]
+struct LateStart {
+    racks: Option<crab_core::belief::late::RackWeights>,
+    trace: String,
+}
+
+/// A `crab-deep-v2` turn at [`late_mid::PLAYED`]: every world played to the
+/// end of the game. None where the turn is too short for the play-outs that takes: the
+/// race, or the screen and refinement, have the rest of it.
+#[allow(clippy::too_many_arguments)]
+fn late_middle(
+    lexicon: &Kwg, klv: &crab_core::klv::Klv, view: &crab_core::player::View, belief: crab_core::belief::RackBelief,
+    turn: Deadline, threads: usize, seed: u64, start: &mut LateStart,
+) -> Option<(Action, i32, String)> {
+    let bag = view.unseen.iter().map(|&n| usize::from(n)).sum::<usize>() - view.opponent_rack_size;
+    if !late_mid::has_time(bag, threads, &turn) {
+        return None;
+    }
+    let racks = late_racks(lexicon, klv, view, belief, turn.target, threads);
+    let answered = crab_core::player::published::answered_flag();
+    let r = late_mid::solve(lexicon, klv, view, &late_mid::Settings {
+        threads, deadline: Some(turn), stop: answered.as_deref(), least: Some(late_mid::enough(bag)), racks: Some(&racks), seed, ..Default::default()
+    }, |_| {});
+    if r.short {
+        start.trace = format!(" late-mid-playouts={} late-mid-ms={:.1}", r.playouts, r.elapsed.as_secs_f64() * 1000.);
+        start.racks = Some(racks);
+        return None;
+    }
+    let (best, rival) = (r.best(), r.lines.get(1));
+    Some((best.action, best.score, format!(
+        "late-mid draws={} win={:.4} se={:.4} rival-gap={:.4} rival-se={:.4} open={:.5} racks={:?} moves={} passes={} finished={} playouts={} replies={} empty-solves={} nodes={} ms={:.1}",
+        racks.label(), best.win, best.se, rival.map_or(1., |l| l.gap), rival.map_or(0., |l| l.gap_se), r.doubt, best.cells, r.lines.len(),
+        r.passes, r.finished, r.playouts, r.replies, r.solves, r.nodes, r.elapsed.as_secs_f64() * 1000.)))
 }
 
 /// A `crab-deep-v2` turn at an empty bag. The table is cleared, on the turn

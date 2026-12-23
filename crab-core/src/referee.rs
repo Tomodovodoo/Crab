@@ -76,7 +76,7 @@ pub fn premium(square: u8) -> (u8, u8) {
     PREMIUMS[usize::from(square)]
 }
 
-const fn premium_at(square: u8) -> (u8, u8) {
+pub(crate) const fn premium_at(square: u8) -> (u8, u8) {
     let (r, c) = (square / 15, square % 15);
     let r = if r <= 7 { r } else { 14 - r };
     let c = if c <= 7 { c } else { 14 - c };

@@ -1,8 +1,8 @@
 mod packing;
 use packing::{Ordered, Packet, Packets};
 use super::{Candidate, InFlight, PipelineTiming, Rack};
-use crate::player::cutoff::prior::{self, Statics};
-use crate::movegen::words::CommonReplies;
+use crate::player::cutoff::{judges::Seen, prior::{self, Statics}};
+use crate::movegen::words::Replies;
 use crate::player::cutoff::top_two::{Evidence, Options, Report, SCOUT, Stop};
 use crate::player::{
     DrawBag, Pairs,
@@ -10,7 +10,7 @@ use crate::player::{
 };
 use rayon::prelude::*;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     sync::{atomic::Ordering::Relaxed, mpsc},
     time::Instant,
 };
@@ -21,6 +21,8 @@ pub(in crate::player::cutoff) type Deal = (Rack, DrawBag, u64, bool);
 enum Outcome {
     Native(f64),
     Neural(f64),
+    /// As `Neural`, with crab-deep-v2's own word on it.
+    Judged(Seen),
     Settled(f64, bool),
     Empty(f64, bool),
 }
@@ -28,7 +30,7 @@ enum Outcome {
 impl Outcome {
     fn value(self) -> f64 {
         match self {
-            Self::Native(p) | Self::Neural(p) | Self::Settled(p, _) | Self::Empty(p, _) => p,
+            Self::Native(p) | Self::Neural(p) | Self::Judged(Seen { own: p, .. }) | Self::Settled(p, _) | Self::Empty(p, _) => p,
         }
     }
 }
@@ -63,7 +65,7 @@ impl Ledger<'_> {
                 arm.mean += (outcome.value() - arm.mean) / arm.samples as f64;
                 let k = match outcome {
                     Outcome::Native(_) => continue,
-                    Outcome::Neural(_) => 0,
+                    Outcome::Neural(_) | Outcome::Judged(..) => 0,
                     Outcome::Settled(_, true) => 1,
                     Outcome::Empty(_, true) => 2,
                     Outcome::Empty(_, false) => 3,
@@ -87,8 +89,6 @@ struct Pending {
     device_rows: usize,
     branches: Vec<(usize, Outcome)>,
 }
-
-type RackCache = HashMap<Rack, CommonReplies>;
 
 /// Live SNIS over a streamed search. The producer draws traced worlds and
 /// queues their new leaves on the scorer pool; a stage's completed worlds
@@ -133,32 +133,20 @@ impl Snis<'_, '_> {
     }
 }
 
-/// One cache per pool worker for this root and KLV. Drop the rack entries
-/// after 64 branches, bounding both retained racks and per-rack lane proofs.
-/// A nested Rayon call may re-enter the worker while its cache is checked out.
-#[derive(Default)]
-struct WorkerCache {
-    racks: RackCache,
-    branches: usize,
-}
-
-struct WorkerCaches(Vec<std::sync::Mutex<Option<WorkerCache>>>);
+/// One table per pool worker for this root and KLV. A nested Rayon call may
+/// re-enter the worker while its table is checked out.
+struct WorkerCaches(Vec<std::sync::Mutex<Option<Replies>>>);
 
 impl WorkerCaches {
     fn new(workers: &rayon::ThreadPool) -> Self {
         Self((0..workers.current_num_threads()).map(|_| Default::default()).collect())
     }
 
-    fn with<R>(&self, count: usize, work: impl FnOnce(&mut RackCache) -> R) -> R {
+    fn with<R>(&self, work: impl FnOnce(&mut Replies) -> R) -> R {
         let slot = &self.0[rayon::current_thread_index().expect("rollout on the supplied pool")];
-        let mut cache = slot.lock().unwrap().take().unwrap_or_default();
-        if cache.branches + count > 64 {
-            cache.racks.clear();
-            cache.branches = 0;
-        }
-        cache.branches += count;
-        let result = work(&mut cache.racks);
-        *slot.lock().unwrap() = Some(cache);
+        let mut replies = slot.lock().unwrap().take().unwrap_or_else(Replies::new);
+        let result = work(&mut replies);
+        *slot.lock().unwrap() = Some(replies);
         result
     }
 }
@@ -171,13 +159,13 @@ pub(in crate::player::cutoff) fn run_top_two<T: Send>(
     mut pipe: Option<&mut InFlight<'_, T>>, field: &mut [Candidate], limit: u64, batch: usize,
     workers: &rayon::ThreadPool, until: Instant, options: Options<'_>, timing: &PipelineTiming,
     mut deal: impl FnMut() -> Deal + Send,
-    rollout: impl Fn(&Deal, usize, Instant, &mut RackCache) -> Option<Branch<T>> + Sync,
+    rollout: impl Fn(&Deal, usize, Instant, &mut Replies) -> Option<Branch<T>> + Sync,
 ) -> Result<Report, String> {
     let mut report = Report::default();
     let all: Vec<_> = (0..field.len()).collect();
     let mut evidence = Evidence::new(field.len());
     let mut challenged = vec![false; field.len()];
-    let native_caches = pipe.is_none().then(|| WorkerCaches::new(workers));
+    let caches = WorkerCaches::new(workers);
     let mut seconds_per_branch = 0.;
     let packet = options.packet.get() as u64;
     loop {
@@ -208,16 +196,15 @@ pub(in crate::player::cutoff) fn run_top_two<T: Send>(
         let mut ledger = Ledger { arms, field, partial: Vec::with_capacity(arms.len()),
             counts: [0; 4], rounds: 0, evidence: Some(&mut evidence), pairs: None, world: Vec::new(), kept: None };
         if let Some(p) = pipe.as_deref_mut() {
-            p.stage(&mut ledger, n, rounds == 0, batch, false, workers, until, timing, &mut deal, &rollout)?;
+            p.stage(&mut ledger, n, rounds == 0, batch, false, workers, until, timing, &caches, &mut deal, &rollout)?;
         } else {
             let worlds: Vec<_> = (0..n).map(|_| deal()).collect();
             let branches = arms.len() * worlds.len();
             let mut rows = vec![None; branches];
-            let caches = native_caches.as_ref().expect("native scorer caches");
             let chunk = chunk_size(branches, workers);
             timed_batch_op(Some(&timing.generation_us), || workers.install(|| {
                 rows.par_chunks_mut(chunk).enumerate().for_each(|(block, rows)| {
-                    caches.with(rows.len(), |cache| {
+                    caches.with(|cache| {
                         for (offset, row) in rows.iter_mut().enumerate() {
                             let job = chunk * block + offset;
                             if Instant::now() >= until { break; }
@@ -290,17 +277,17 @@ impl<T: Send> InFlight<'_, T> {
                 return Ok(false);
             }
             let outcome = match branch {
-                Outcome::Neural(base) => {
+                Outcome::Neural(_) | Outcome::Judged(_) => {
                     let p = *next.next().unwrap();
                     if !(0. ..=1.).contains(&p) {
                         return Err("invalid leaf match points".into());
                     }
-                    // Both supported horizons end on the opponent. Preserve the exact f64
-                    // scalar if the diagnostic scorer returned its f32 native anchor.
-                    Outcome::Neural(if p == (1. - base) as f32 {
-                        base
-                    } else {
-                        1. - f64::from(p)
+                    Outcome::Neural(match branch {
+                        Outcome::Judged(seen) => seen.with(f64::from(p)),
+                        // Both supported horizons end on the opponent. Preserve the exact f64
+                        // scalar if the diagnostic scorer returned its f32 native anchor.
+                        Outcome::Neural(base) if p == (1. - base) as f32 => base,
+                        _ => 1. - f64::from(p),
                     })
                 }
                 fixed => fixed,
@@ -325,7 +312,7 @@ impl<T: Send> InFlight<'_, T> {
         statics: Option<&Statics>,
         mut snis: Option<&mut Snis<'_, '_>>,
         mut deal: impl FnMut() -> Deal + Send,
-        rollout: impl Fn(&Deal, usize, Instant, &mut HashMap<Rack, CommonReplies>) -> Option<Branch<T>>
+        rollout: impl Fn(&Deal, usize, Instant, &mut Replies) -> Option<Branch<T>>
         + Sync,
     ) -> Result<u64, String> {
         let timed = limit == u64::MAX;
@@ -339,6 +326,7 @@ impl<T: Send> InFlight<'_, T> {
                 until
             }
         };
+        let caches = WorkerCaches::new(workers);
         let mut deadline = stage_end(active.iter().filter(|&&on| on).count());
         let mut next_look = 24;
         while rounds < limit && Instant::now() < until && !crate::player::published::answered() {
@@ -380,6 +368,7 @@ impl<T: Send> InFlight<'_, T> {
                 workers,
                 deadline,
                 timing,
+                &caches,
                 &mut deal,
                 &rollout,
             )?;
@@ -468,9 +457,10 @@ impl<T: Send> InFlight<'_, T> {
         workers: &rayon::ThreadPool,
         deadline: Instant,
         timing: &PipelineTiming,
+        caches: &WorkerCaches,
         deal: &mut (impl FnMut() -> Deal + Send),
         rollout: &(
-             impl Fn(&Deal, usize, Instant, &mut HashMap<Rack, CommonReplies>) -> Option<Branch<T>>
+             impl Fn(&Deal, usize, Instant, &mut Replies) -> Option<Branch<T>>
              + Sync
          ),
     ) -> Result<(), String> {
@@ -484,16 +474,11 @@ impl<T: Send> InFlight<'_, T> {
                 let mut world = deal();
                 let (mut number, mut arm) = (0u64, 0);
                 let mut jobs = Vec::with_capacity(batch);
-                // Each shard owns its table across CPU blocks. CommonReplies holds
-                // previous winners, so retire entries when moving to another deal.
                 let parallelism = workers.current_num_threads();
-                let mut caches: Vec<_> = (0..parallelism)
-                    .map(|_| (None, HashMap::new()))
-                    .collect();
                 while number < limit && Instant::now() < deadline {
                     jobs.clear();
                     while jobs.len() < batch && number < limit {
-                        jobs.push((number, world, arms[arm]));
+                        jobs.push((world, arms[arm]));
                         arm += 1;
                         if arm == arms.len() {
                             arm = 0;
@@ -519,17 +504,12 @@ impl<T: Send> InFlight<'_, T> {
                         block
                             .par_chunks_mut(chunk_len)
                             .zip(jobs.par_chunks(chunk_len))
-                            .zip(caches.par_iter_mut())
-                            .all(|((dst, chunk), (cached_deal, replies))| {
+                            .all(|(dst, chunk)| {
                                 crate::profile_scope!(K1, Tree);
-                                dst.iter_mut().zip(chunk).all(|(result, (ordinal, w, i))| {
-                                    if *cached_deal != Some(*ordinal) {
-                                        replies.clear();
-                                        *cached_deal = Some(*ordinal);
-                                    }
+                                caches.with(|replies| dst.iter_mut().zip(chunk).all(|(result, (w, i))| {
                                     *result = rollout(w, *i, deadline, replies);
                                     result.is_some()
-                                })
+                                }))
                             })
                     });
                     if !complete {

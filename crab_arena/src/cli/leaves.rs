@@ -79,7 +79,7 @@ pub fn make(job: &Job, stop: &AtomicBool, mut say: impl FnMut(&str)) -> Result<S
         format!("{name}: {:.1} million racks tried, about {}:{:02} left", p.racks as f64 / 1e6, left / 60, left % 60)
     };
     let Some(bytes) = leaves::generate(&data.kwg, &settings, stop, |p| say(&show(p))) else {
-        bail!("x-crab-stopped too early for leave values: nothing was written");
+        bail!("x-crab-stopped too few games for leave values, so nothing was written: give it more time");
     };
     let table = Klv::from_bytes(&bytes).map_err(|e| anyhow!("x-crab-internal {e}"))?;
     say(&format!("{name}: playing the new leave values against the ones in use"));

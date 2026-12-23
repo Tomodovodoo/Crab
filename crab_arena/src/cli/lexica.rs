@@ -13,17 +13,39 @@ const EXPLICIT: &str = "--data";
 const PAIR: &str = "CRAB_KWG and CRAB_KLV";
 
 fn home() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from)
+    std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
 }
 
-/// The user's configuration folder, as each system keeps it.
-fn config_dir() -> Option<PathBuf> {
+/// The user's configuration folder, as each system keeps it (matches Go's
+/// `os.UserConfigDir` that Macondo uses).
+pub(crate) fn config_dir() -> Option<PathBuf> {
     if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from)
+        std::env::var_os("APPDATA").filter(|v| !v.is_empty()).map(PathBuf::from)
     } else if cfg!(target_os = "macos") {
         home().map(|h| h.join("Library/Application Support"))
     } else {
-        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| home().map(|h| h.join(".config")))
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home().map(|h| h.join(".config")))
+    }
+}
+
+/// Macondo 1.0's default installed data folder.
+pub(crate) fn macondo_data_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|l| PathBuf::from(l).join("Macondo").join("data"))
+    } else if cfg!(target_os = "macos") {
+        home().map(|h| h.join("Library/Application Support/Macondo/data"))
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home().map(|h| h.join(".local/share")))
+            .map(|d| d.join("macondo").join("data"))
     }
 }
 
@@ -74,15 +96,7 @@ pub fn data_roots(explicit: Option<&str>) -> Vec<(PathBuf, &'static str)> {
     {
         roots.push((PathBuf::from(d), "Macondo config"));
     }
-    let macondo = if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("Macondo").join("data"))
-    } else if cfg!(target_os = "macos") {
-        home().map(|h| h.join("Library/Application Support/Macondo/data"))
-    } else {
-        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| home().map(|h| h.join(".local/share")))
-            .map(|d| d.join("macondo").join("data"))
-    };
-    if let Some(d) = macondo {
+    if let Some(d) = macondo_data_dir() {
         roots.push((d, "Macondo data"));
     }
     // MAGPIE: %LOCALAPPDATA%\MAGPIE\data on Windows, ~/.magpie/data
@@ -293,7 +307,7 @@ pub const HELP: &[(&str, &str, &str)] = &[
         "bring a word list to this computer: fetch CSW24",
         "fetch [--again] [NAME...]\n\nBrings NWL23, or the lists you name, to this computer: NWL23, NWL20, NWL18, CSW24, CSW21, CSW19 or ECWL. \
 Crab does this by itself when you first use one, so you need it only to prepare for a trip without a network. Each file is fetched once from woogles.io, \
-checked, and kept. --again fetches it anew. crab-net and racknet are the two network files of the engine.",
+checked, and kept. --again fetches it anew. crab-net, crab-net-2 and racknet are the network files of the engine.",
     ),
     (
         "lexica",
@@ -303,20 +317,21 @@ checked, and kept. --again fetches it anew. crab-net and racknet are the two net
 ];
 
 /// `crab fetch [--again] [NAME...]`: word lists, and by their names the
-/// network files (`crab-net`, `racknet`). What it did, a line each.
+/// network files (`crab-net`, `racknet`, `crab-net-2`). What it did, a line each.
 pub fn fetch_command(args: &[String]) -> Result<String> {
     let again = args.iter().any(|a| a == "--again");
     let mut names: Vec<String> = args.iter().filter(|a| *a != "--again").cloned().collect();
     if names.is_empty() {
         names.push(store::DEFAULT.into());
     }
-    let networks: Vec<String> = weights::Manifest::parse(weights::MANIFEST)?.files.into_keys().collect();
+    let manifest = weights::Manifest::parse(weights::MANIFEST)?;
+    let networks = manifest.names();
     for n in &mut names {
         ensure!(!n.starts_with('-'), "usage unknown flag {n}: crab fetch [--again] [NAME...]");
-        if !networks.contains(&n.to_ascii_lowercase()) {
+        if !networks.contains(&n.to_ascii_lowercase().as_str()) {
             n.make_ascii_uppercase();
             let known: Vec<_> = store::PUBLISHED.iter().map(|p| p.name).collect();
-            ensure!(store::fetchable(n), "usage Crab cannot fetch {n}. It can fetch {}, and the network files {}", known.join(", "), networks.join(" and "));
+            ensure!(store::fetchable(n), "usage Crab cannot fetch {n}. It can fetch {}, and the network files {}", known.join(", "), networks.join(", "));
         }
     }
     let mut done = Vec::new();

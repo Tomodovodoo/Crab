@@ -312,6 +312,14 @@ impl LeafCriticInput {
         input
     }
 
+    /// `from_leaf` with rows and columns exchanged: the same position to the
+    /// rules, and another view of it to the net.
+    pub fn mirrored(lex: &Kwg, row: greedy::Leaf<'_, '_>) -> Self {
+        let board = diagonal(row.board);
+        let prepared = Prepared::new(lex, &board);
+        Self::from_leaf(greedy::Leaf { board: &board, prepared: &prepared, history: transpose_history(row.history), ..row })
+    }
+
     /// Recompute all directional metadata, including cross/anchor and bingo bits.
     pub fn transposed(
         lex: &Kwg,

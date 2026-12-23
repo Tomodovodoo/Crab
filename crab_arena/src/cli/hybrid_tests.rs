@@ -14,6 +14,8 @@ pub(in crate::cli) struct Device {
     pub packet: Duration,
     /// Packets answered before the device fails.
     pub fails_after: u64,
+    /// The second net's device fails at once.
+    pub second_fails: bool,
 }
 
 pub(in crate::cli) static DEVICE: Mutex<Option<Device>> = Mutex::new(None);
@@ -56,7 +58,8 @@ impl Scorer<f32> for Simulated {
 /// failure of a test's stand-in for the whole GPU.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::cli) fn mocked(
-    data: &Data, view: &View, opening: &Report, req: &Request, deals: &anytime::Deals, limits: &Limits, report: &mut dyn FnMut(&Report),
+    data: &Data, view: &View, opening: &Report, req: &Request, beside: Option<anytime::Beside>, deals: &anytime::Deals, limits: &Limits,
+    report: &mut dyn FnMut(&Report),
 ) -> Option<Result<Report>> {
     let device = *DEVICE.lock().unwrap_or_else(|p| p.into_inner());
     let Some(device) = device else {
@@ -64,7 +67,8 @@ pub(in crate::cli) fn mocked(
         return mock(Instant::now()).err().map(Err);
     };
     let now = Instant::now();
-    let mut slots = Slots::with_slots(Simulated { device, rows: Default::default(), done: [now; 2], sent: 0 }, 2, true).unwrap();
+    let net = |device| Slots::with_slots(Simulated { device, rows: Default::default(), done: [now; 2], sent: 0 }, 2, true).unwrap();
+    let mut slots = net(device);
     let bag = view.unseen.iter().map(|&n| usize::from(n)).sum::<usize>() - view.opponent_rack_size;
     let (depth, reply) = if bag >= 15 {
         (4, ReplySearch { k: 4, later_k: 2, plies: ReplyPlies::Every, ..ReplySearch::default() })
@@ -76,10 +80,12 @@ pub(in crate::cli) fn mocked(
     };
     let workers = rayon::ThreadPoolBuilder::new().num_threads(req.threads.unwrap_or(2)).build().unwrap();
     let encode = |leaf: Leaf<'_, '_>| leaf.native_mp;
-    Some(anytime::analyze(&data.kwg, &data.klv, view, &settings, deals, limits, &workers, &mut slots, encode, report).map_err(|e| anyhow!(e)))
+    let (mut second, load) = (None, || Some(net(Device { fails_after: if device.second_fails { 0 } else { u64::MAX }, ..device })));
+    let long = beside.map(|beside| anytime::Long { beside, mirror: &encode, second: &mut second, load: &load });
+    Some(anytime::analyze(&data.kwg, &data.klv, view, &settings, deals, limits, &workers, &mut slots, encode, long, report).map_err(|e| anyhow!(e)))
 }
 
-const FAST: Device = Device { packet: Duration::from_millis(2), fails_after: u64::MAX };
+const FAST: Device = Device { packet: Duration::from_millis(2), fails_after: u64::MAX, second_fails: false };
 
 /// A session on real word lists whose hybrid runs on `device`.
 fn session(dir: &str, device: Device) -> Options {
@@ -149,6 +155,17 @@ fn on_time(what: &str, limit: Duration, mut case: impl FnMut() -> (String, Durat
     }
 }
 
+/// Wait until a stopped search has given up its hung device, half a minute
+/// after the wave began. Left alone it would do so in the middle of a later
+/// test, and take the GPU from that one.
+fn given_up() {
+    let began = Instant::now();
+    while !crate::crab::GPU_FAILED.load(Ordering::Relaxed) {
+        assert!(began.elapsed() < Duration::from_secs(120), "a hung device was never given up");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// The number after `key` on a line.
 fn number(line: &str, key: &str) -> f64 {
     let words: Vec<&str> = line.split_whitespace().collect();
@@ -182,7 +199,9 @@ fn the_gpu_analysis_accumulates() {
     let rows = table(&text);
     assert_eq!(rows.len(), 64, "no move is cut");
     let wins: Vec<f64> = rows.iter().map(|l| number(l, "wp")).collect();
-    assert!(wins.windows(2).all(|w| w[0] >= w[1]), "{wins:?}");
+    // The leader keeps its place until a rival is clearly ahead, so the second
+    // line can show a little more than the first.
+    assert!(wins[1..].windows(2).all(|w| w[0] >= w[1]), "{wins:?}");
     let leader = number(rows[0], "iters");
     assert!(leader >= 16. && number(status, "rollouts") >= *work.last().unwrap(), "{status}");
     for row in &rows {
@@ -220,6 +239,7 @@ fn stop_is_answered_at_once_at_any_moment() {
             assert!(text.contains("info sim status stop"), "{text}");
         }
     }
+    given_up();
 }
 
 /// The time limit is met whatever the device does, and the answer uses the
@@ -268,7 +288,7 @@ fn iterations_give_the_same_table_on_any_machine() {
 }
 
 /// Eleven tiles in the bag: greedy six-ply lines that can empty it.
-const BAG11: &str = "15/9CHINTZ/9R5/9I1G3/9M1E3/7MOP1O3/6FEU1GI3/5TATTlED3/6Q2AR1A2/2V2YIN1XU1UH1/F1INJERA2NORIA/A1TOONS3DEETS/D1A1E7I1K/GULLY9O/E13I BBEEIOW/ 344/327 0 -lex NWL23";
+pub(super) const BAG11: &str = "15/9CHINTZ/9R5/9I1G3/9M1E3/7MOP1O3/6FEU1GI3/5TATTlED3/6Q2AR1A2/2V2YIN1XU1UH1/F1INJERA2NORIA/A1TOONS3DEETS/D1A1E7I1K/GULLY9O/E13I BBEEIOW/ 344/327 0 -lex NWL23";
 
 /// Moves of the user's, a threshold, known opponent tiles and a rack model
 /// all run on the GPU, and the bags and requests that do not say so.
@@ -308,7 +328,7 @@ fn the_gpu_analysis_takes_every_request_it_can_honour() {
     assert!(!text.contains("x-crab-search=crab-deep-hybrid") && text.contains("bestmove"), "{text}");
 }
 
-const BAG3_CGP: &str = "5PLEWS4C/9CHINTZ/9R4A/9I1G2R/9M1E3/7MOP1O3/6FEU1GI3/5TATTlED3/6Q2AR1A2/2V2YIN1XU1UH1/F1INJERA2NORIA/A1TOONS3DEETS/D1A1E7I1K/GULLY9O/E13I BBEEIOW/ 344/327 0 -lex NWL23";
+pub(super) const BAG3_CGP: &str = "5PLEWS4C/9CHINTZ/9R4A/9I1G2R/9M1E3/7MOP1O3/6FEU1GI3/5TATTlED3/6Q2AR1A2/2V2YIN1XU1UH1/F1INJERA2NORIA/A1TOONS3DEETS/D1A1E7I1K/GULLY9O/E13I BBEEIOW/ 344/327 0 -lex NWL23";
 
 /// A GPU that fails after a while: its table stays the answer until the
 /// classical analysis has more to say, the clock is kept, and the session
@@ -318,21 +338,148 @@ const BAG3_CGP: &str = "5PLEWS4C/9CHINTZ/9R4A/9I1G2R/9M1E3/7MOP1O3/6FEU1GI3/5TAT
 fn a_gpu_that_fails_mid_analysis_hands_over_cleanly() {
     let _serial = serial();
     let Some(dir) = data_dir() else { return };
-    let live = ready(session(&dir, Device { fails_after: 60, ..FAST }), T7);
-    let valued_by = |level: &str, l: &str| l.starts_with("info progress") && l.ends_with(level);
+    // Two waves, before the net is sure enough of these two moves for the long
+    // phase: a failure there has a test of its own.
+    let live = ready(session(&dir, Device { fails_after: 20, ..FAST }), T7);
+    // Only the net's table compares four replies.
+    let nets = |l: &str| l.contains("x-crab-replies 4 ") && l.ends_with("x-crab-level 1");
     let text = go_until(&live, "go sim x-crab-interval 50 only pass 10F.Y(I)N", |t| {
-        let net = t.lines().position(|l| valued_by("x-crab-level 1", l));
-        net.is_some_and(|n| t.lines().skip(n).any(|l| valued_by("x-crab-level 0", l)))
+        let mut progress = t.lines().filter(|l| l.starts_with("info progress"));
+        progress.any(nets) && progress.any(|l| !nets(l))
     });
     assert!(text.contains(super::super::GPU_FAILED) && !text.contains("status error"), "{text}");
     let progress: Vec<&str> = text.lines().filter(|l| l.starts_with("info progress")).collect();
-    let net = progress.iter().position(|l| l.contains("x-crab-level 1")).expect("the net reported first");
+    let net = progress.iter().position(|l| nets(l)).expect("the net reported first");
     // From the net's first table on, no answer rests on a handful of worlds.
     for l in &progress[net..] {
-        assert!(l.contains("x-crab-level 1") || number(l, "iters") >= 512., "{l}\n{text}");
+        assert!(nets(l) || number(l, "iters") >= 512., "{l}\n{text}");
     }
     let (later, _) = go(&live, "go sim movetime 600");
     assert!(!later.contains("x-crab-search=crab-deep-hybrid") && !later.contains(super::super::GPU_FAILED), "{later}");
+}
+
+/// Two moves far apart: a search soon takes the noise out of this.
+const SETTLED: &str = "go sim x-crab-interval 50 only pass 10F.Y(I)N";
+
+/// Once the net's noise is small the CPU's analysis joins in: the table says
+/// so, holds every move, and a stop is answered as fast as before.
+#[test]
+#[ignore = "needs CRAB_TEST_DATA"]
+fn a_long_analysis_goes_on_with_both_judges() {
+    let _serial = serial();
+    let Some(dir) = data_dir() else { return };
+    let live = ready(session(&dir, FAST), T7);
+    let long = |t: &str| t.lines().any(|l| l.starts_with("info progress") && number(l, "x-crab-level") >= 2.);
+    let text = go_until(&live, SETTLED, long);
+    let rows = table(&text);
+    assert!(text.contains("x-crab-search=crab-deep-hybrid") && rows.len() == 2 && rows[0].contains("10F"), "{text}");
+    assert!(number(rows[0], "x-crab-level") >= 2. && number(rows[0], "wpse") > 0., "{}", rows[0]);
+    // The net has enough worlds by then, or has had twenty seconds for them.
+    let status = text.lines().find(|l| l.starts_with("info sim status")).unwrap();
+    assert!(number(rows[0], "iters") >= 256. || number(status, "time") >= 20_000., "{status}\n{}", rows[0]);
+    eprintln!("both judges at work: {status}");
+    let gate = std::env::var("CRAB_TIMING_GATE").is_ok_and(|v| v == "1");
+    on_time("a stop with both judges at work", Duration::from_millis(if gate { 30 } else { 150 }), || {
+        let from = live.buf.len();
+        live.send(SETTLED);
+        while !long(&live.buf.text()[from..]) {
+            assert!(!live.buf.has_since(from, b"bestmove"), "{}", live.buf.text());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let sent = Instant::now();
+        live.send("stop");
+        let text = answered(&live, from);
+        (text, live.buf.bestmove_since(from).unwrap().saturating_duration_since(sent))
+    });
+}
+
+/// An analysis without a limit never rests: to its last second the net gets
+/// rows at the same pace, the leading move gets worlds, the table takes in
+/// moves the opening did not have, and the line looks further ahead.
+#[test]
+#[ignore = "needs CRAB_TEST_DATA"]
+fn an_analysis_without_a_limit_never_rests() {
+    let _serial = serial();
+    let Some(dir) = data_dir() else { return };
+    for cgp in [T7, BAG11] {
+        let live = ready(session(&dir, Device { packet: Duration::from_millis(8), ..FAST }), cgp);
+        let (sent, asked) = (Instant::now(), std::cell::RefCell::new(Vec::new()));
+        // Twenty seconds after the part without an end begins.
+        let text = go_until(&live, "go sim x-crab-interval 500", |t| {
+            let mut asked = asked.borrow_mut();
+            if asked.is_empty() && !t.lines().any(|l| l.starts_with("info progress") && number(l, "x-crab-level") >= 2.) {
+                return false;
+            }
+            if asked.last().is_none_or(|a: &(Instant, u64)| a.0.elapsed() >= Duration::from_secs(5)) {
+                asked.push((Instant::now(), PACKETS.load(Ordering::Relaxed)));
+            }
+            asked.len() == 5
+        });
+        // And a stop ends all of it, whatever its threads were at.
+        #[cfg(windows)]
+        {
+            let stopped = Instant::now();
+            loop {
+                let (cpu, wall) = (process_cpu(), Instant::now());
+                std::thread::sleep(Duration::from_millis(300));
+                let share = (process_cpu() - cpu).as_secs_f64() / wall.elapsed().as_secs_f64();
+                if share < 0.1 {
+                    eprintln!("quiet {:?} after the stop", stopped.elapsed());
+                    break;
+                }
+                assert!(stopped.elapsed() < Duration::from_secs(15), "{share:.2} threads still at work");
+            }
+        }
+        let packets: Vec<u64> = asked.borrow().windows(2).map(|w| w[1].1 - w[0].1).collect();
+        let progress: Vec<&str> = text.lines().filter(|l| l.starts_with("info progress") && number(l, "x-crab-level") >= 2.).collect();
+        eprintln!("{:?}: packets in 5 s {packets:?}\n{}\n{}", sent.elapsed(), progress[0], progress[progress.len() - 1]);
+        // A loaded machine can be slow to find it work, but it never stops.
+        assert!(packets.iter().all(|&n| n > 20), "{packets:?} packets of 625");
+        let last = &progress[progress.len().saturating_sub(20)..];
+        assert!(number(last[last.len() - 1], "nodes") > number(last[0], "nodes") && number(last[last.len() - 1], "iters") > number(progress[0], "iters"), "{text}");
+        assert!(table(&text).len() > 64 && number(progress[progress.len() - 1], "x-crab-level") > 3., "{} moves\n{text}", table(&text).len());
+    }
+}
+
+/// The GPU's analysis and the CPU's beside it are over with their answer too:
+/// on a time, on a stop, and on a stop in the part without an end.
+#[cfg(windows)]
+#[test]
+#[ignore = "needs CRAB_TEST_DATA"]
+fn a_gpu_analysis_is_over_once_it_is_answered() {
+    let _serial = serial();
+    let Some(dir) = data_dir() else { return };
+    for (name, cgp) in [("56 tiles", T7), ("11 tiles", BAG11)] {
+        let live = ready(Options { threads: 12, ..session(&dir, FAST) }, cgp);
+        over_when_answered(&live, name, cgp, "go sim", &[410, 700, 1000, 420, 600, 1500]);
+        go_until(&live, "go sim x-crab-interval 100", |t| t.lines().any(|l| l.starts_with("info progress") && number(l, "x-crab-level") >= 3.));
+        over_when_answered(&live, &format!("{name}, after a long one"), cgp, "go sim", &[410]);
+    }
+}
+
+/// A GPU that fails when both judges are at work (here with the second net's
+/// first packet) leaves an analysis that is running already: its table takes
+/// over, and the session goes on without the GPU.
+#[test]
+#[ignore = "needs CRAB_TEST_DATA"]
+fn a_gpu_that_fails_in_a_long_analysis_leaves_the_cpus() {
+    let _serial = serial();
+    let Some(dir) = data_dir() else { return };
+    let live = ready(session(&dir, Device { second_fails: true, ..FAST }), T7);
+    let failed_at = std::cell::Cell::new(None);
+    let text = go_until(&live, SETTLED, |t| {
+        if failed_at.get().is_none() && crate::crab::GPU_FAILED.load(Ordering::Relaxed) {
+            failed_at.set(Some(t.len()));
+        }
+        // The net's last table stands still; the next to change is the CPU's.
+        let Some(at) = failed_at.get() else { return false };
+        let work: Vec<f64> = t[at..].lines().skip(1).filter(|l| l.starts_with("info progress") && l.contains("x-crab-level")).skip(1).map(|l| number(l, "nodes")).collect();
+        work.windows(2).any(|w| w[0] != w[1])
+    });
+    assert!(text.contains(super::super::GPU_FAILED) && !text.contains("status error"), "{text}");
+    assert!(table(&text).len() == 2 && number(table(&text)[0], "iters") >= 512., "{text}");
+    let (later, _) = go(&live, "go sim movetime 600");
+    assert!(!later.contains("x-crab-search=crab-deep-hybrid"), "{later}");
 }
 
 /// While the player loads, the classical analysis answers; the net takes over
@@ -379,6 +526,7 @@ fn waiting_for_the_device_costs_no_cpu() {
     eprintln!("{:.1}% of a core over {wall:?}", share * 100.);
     assert!(text.matches("info progress").count() >= 5, "{text}");
     assert!(share < 0.08, "{:.1}% of a core", share * 100.);
+    given_up();
 }
 
 /// NDJSON and the one-shot form name who searched and carry the numbers.

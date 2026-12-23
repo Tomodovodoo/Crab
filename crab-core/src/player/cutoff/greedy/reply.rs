@@ -1,5 +1,6 @@
 //! Advance common physical worlds one reply ply at a time. Scored plies share
 //! a device batch across worlds and root moves, then resume each winning branch.
+pub(super) mod lines;
 mod tree;
 
 use super::{BranchHistory, Leaf, Valuation, encode_state};
@@ -540,20 +541,15 @@ impl Branch<'_> {
         if k == 1 {
             return vec![best(s.kwg, klv, s)];
         }
-        // With no bag, the opponent rack is inferable from the public inventory.
-        let opponent = s.bag.is_empty().then(|| s.reply_view().unseen);
-        let ranked = words::top_k(
-            &s.prepared,
-            s.kwg.word_map(),
-            &s.racks[s.turn],
-            s.bag.len(),
-            leave_term(klv, opponent.as_ref()),
-            if field == ReplyField::Static {
-                k
-            } else {
-                4 * k
-            },
-        )
+        let rack = &s.racks[s.turn];
+        let width = if field == ReplyField::Static { k } else { 4 * k };
+        let ranked = if s.bag.is_empty() {
+            // The opponent rack is inferable from the public inventory.
+            let opponent = s.reply_view().unseen;
+            words::top_k(&s.prepared, s.kwg.word_map(), rack, 0, leave_term(klv, Some(&opponent)), width)
+        } else {
+            words::top_k_klv(&s.prepared, rack, s.bag.len(), klv, width)
+        }
         .into_iter()
         .map(|m| (m.action, m.score))
         .collect();
@@ -840,7 +836,7 @@ pub(in crate::player::cutoff) fn batch<T: Send, P>(
     valuation: Valuation,
     workers: &rayon::ThreadPool,
     until: Instant,
-    observer: Option<&super::CutoffObserver>,
+    observer: Option<&super::Observe<'_>>,
     encode: &(impl Fn(Leaf<'_, '_>) -> T + Sync),
     score: &mut impl FnMut(&[T]) -> Result<Vec<P>, String>,
     mover_mp: &impl Fn(&P) -> f64,
@@ -865,7 +861,7 @@ pub(super) fn schedule<T: Send, P>(
     valuation: Valuation,
     workers: &rayon::ThreadPool,
     until: Instant,
-    observer: Option<&super::CutoffObserver>,
+    observer: Option<&super::Observe<'_>>,
     encode: &(impl Fn(Leaf<'_, '_>) -> T + Sync),
     overlap: bool,
     score: &mut impl FnMut(Part, &[T]) -> Result<Option<Vec<P>>, String>,
