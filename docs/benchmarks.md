@@ -1,12 +1,13 @@
 # Benchmarks
 
-This page has five measurements: games against Macondo and MAGPIE, games of 60 seconds a side
-between Crab 0.2.0 and 0.1.0, fast games between 0.1.1 and 0.1.0, how well Crab guesses the
+This page has six measurements: games of 0.1.0 against Macondo and MAGPIE, games of 0.2.2 against
+Macondo, MAGPIE and 0.1.0, games of 60 seconds a side between Crab 0.2.0 and 0.1.0, fast games between 0.1.1 and 0.1.0, how well Crab guesses the
 opponent's tiles, and the speed test built into `crab`.
 
-**Which version?** Each version plays other moves than the one before it. The games against
-Macondo and MAGPIE belong to 0.1.0. Later versions have not played those programs. For them there
-are only games against an older Crab: [0.2.0 against 0.1.0](#version-020-against-010) and
+**Which version?** Each version plays other moves than the one before it. The long match against
+Macondo and MAGPIE belongs to 0.1.0. [Version 0.2.2](#version-022-against-macondo-magpie-and-010)
+played about 100 games against each of them. For the versions between there are only games against
+an older Crab: [0.2.0 against 0.1.0](#version-020-against-010) and
 [0.1.1 against 0.1.0](#version-011-against-the-older-crab).
 
 Everything was measured on one computer: a Ryzen 9 5900X (12 cores, 24 threads)
@@ -139,6 +140,31 @@ audit deal-macondo.json "$CRAB_KWG"
 `60000` is the clock in milliseconds. The program does not overwrite a file, so give
 each deal a new name. For the CPU engine, write `crab-deep-v2` instead of
 `crab-deep-hybrid`.
+
+## Version 0.2.2 against Macondo, MAGPIE and 0.1.0
+
+Version 0.2.2 played with the GPU engine, `crab-deep-hybrid`, and 60 seconds a side for the whole
+game. Every deal was played twice with the seats swapped. The 0.1.0 side is the build of the match
+above, `5068980c`.
+
+| Opponent | Deals | Score | Standard error | Luck-adjusted score | Standard error | Wins / ties / losses |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Macondo v1.0.8 | 50 | 49.5% | 4.3 | 48.3% | 3.3 | 49 / 1 / 50 |
+| MAGPIE `8abfaab9` | 50 | 48.0% | 4.9 | 49.6% | 4.0 | 48 / 0 / 52 |
+| Crab 0.1.0 | 49 | 53.1% | 4.9 | 51.1% | 3.9 | 52 / 0 / 46 |
+
+- **This is a small match.** It shows that 0.2.2 is about level with these programs. It does not
+  show which one is stronger. A lead of two points would take about 2,000 games to see.
+- **Do not set these scores beside those of 0.1.0 above.** Here two games ran at once on one
+  computer, with 6 threads for each side and one GPU for both, so Crab's network ran at about
+  three quarters of its speed. The match of 0.1.0 had 12 threads a side and the computer to itself.
+- **The deals.** Against Macondo and MAGPIE they are the first 50 of the 302 deals above. On those
+  50, 0.1.0 had scored 46.5% and 46.0%.
+- **How much of the clock.** Crab used 55 seconds a game, Macondo 22 and MAGPIE 39.
+- **Checks.** No game was lost on time. One deal against 0.1.0 is left out: its second game did not
+  start, while other programs filled the computer.
+- **The build.** The program that played was built shortly before the release. The changes after it
+  are only in what an endgame analysis shows.
 
 ## Version 0.2.0 against 0.1.0
 

@@ -88,12 +88,23 @@ interactive console or CLI. Type `crab help` or see [docs/cli.md](docs/cli.md).
 
 ## Results
 
-**Version 0.2.0 beat version 0.1.0.** With the GPU engine and 60 seconds a side, it scored
-55.7% (standard error 2.5) against 0.1.0 over 290 games. We stopped that match early, when it was
-ahead, so the true lead may be a little smaller.
+**Version 0.2.2 plays about level with Macondo and MAGPIE.** With the GPU engine and 60 seconds a
+side for the whole game, about 100 games an opponent:
 
-**The games below were played by version 0.1.0.** For newer versions see the
-[release notes](https://github.com/Tomodovodoo/Crab/releases/latest).
+| Opponent | Won / drawn / lost | Score | 95% range | With the luck of the draw taken out |
+| --- | ---: | ---: | ---: | ---: |
+| Macondo v1.0.8 | 49 / 1 / 50 | 49.5% | 41% to 58% | 48.3% |
+| MAGPIE `8abfaab9` | 48 / 0 / 52 | 48.0% | 38% to 58% | 49.6% |
+| Crab 0.1.0 | 52 / 0 / 46 | 53.1% | 43% to 63% | 51.1% |
+
+So few games cannot show which engine is stronger. Two games ran at once on one computer, with 6
+threads a side and one graphics card for both.
+
+**Version 0.2.0 beat version 0.1.0.** It scored 55.7% (standard error 2.5) over 290 games. We
+stopped that match early, when it was ahead, so the true lead may be a little smaller.
+
+**The longer match below was played by version 0.1.0**, with 12 threads a side and the computer to
+itself. Do not set its scores beside those of 0.2.2: the conditions differ.
 
 <!-- match-results:start -->
 The GPU engine played 604 games against each of two other strong engines, both at their strong settings. Each player had 60 seconds for the whole game. Every deal was played twice, with the seats swapped.
