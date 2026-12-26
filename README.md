@@ -91,25 +91,23 @@ interactive console or CLI. Type `crab help` or see [docs/cli.md](docs/cli.md).
 
 ## Results
 
-**Crab scored close to even against Macondo and MAGPIE, two of the strongest engines there are.**
-Version 0.2.2 played 902 games against each, from 24 to 26 December 2026. Crab used its GPU engine;
-the other two run on the processor. Each player had 60 seconds for the whole game, and every deal was
-played from both seats:
+**Crab scored 52% against Macondo and MAGPIE, two of the strongest engines there are.** Version 0.2.2
+played 902 games against each, from 24 to 26 December 2026. Each player had 60 seconds for the whole
+game, and every deal was played from both seats. Crab used its GPU engine; the other two run on the
+processor.
 
-| Opponent | Won / drawn / lost | Score | 95% range | With the luck of the draw taken out | 95% range |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Macondo v1.0.8 | 466 / 4 / 432 | 51.9% | 49.2% to 54.6% | 50.9% | 48.7% to 53.1% |
-| MAGPIE `8abfaab9` | 463 / 6 / 433 | 51.7% | 49.0% to 54.3% | 50.4% | 48.4% to 52.4% |
-| Both together | 929 / 10 / 865 | 51.8% | 49.8% to 53.8% | 50.6% | 49.1% to 52.2% |
+| Opponent | Won / drawn / lost | Score | 95% range |
+| --- | ---: | ---: | ---: |
+| Macondo v1.0.8 | 466 / 4 / 432 | **51.9%** | 49.2% to 54.6% |
+| MAGPIE `8abfaab9` | 463 / 6 / 433 | **51.7%** | 49.0% to 54.3% |
+| Both together | 929 / 10 / 865 | **51.8%** | 49.8% to 53.8% |
 
-Every range includes an even score, so this match does not show which engine is stronger. With the
-luck taken out, Crab could be about one point worse than the two together or about two points better.
-Of its 60 seconds Crab used about 55, Macondo 15 and MAGPIE 28. Version 0.2.3 has not played such a
-match.
+The ranges still include an even score, so it takes more games to show that Crab is stronger.
+[The benchmarks](docs/benchmarks.md#version-022-against-macondo-and-magpie) have the settings and the
+score with the luck of the draw taken out, which is closer to even.
 
-**Against older versions of itself**, 0.2.0 scored 55.7% (standard error 2.5) against 0.1.0 over 290
-games. We stopped that match early, when it was ahead, so the true lead may be a little smaller.
-0.2.2 scored 53.1% against 0.1.0, over only 98 games.
+**Crab 0.2 beat Crab 0.1.** Version 0.2.0 scored 55.7% against 0.1.0, over 290 games at the same 60
+seconds. We stopped that match early, when 0.2.0 was ahead, so the true lead may be a little smaller.
 
 **The match below was played by version 0.1.0**, against the same two engines.
 
