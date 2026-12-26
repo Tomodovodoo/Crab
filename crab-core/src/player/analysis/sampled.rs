@@ -11,7 +11,7 @@
 use super::{
     Care, FEW, SEVEN, cap, deeper::Judged, Limits, Line, MIDGAME_PLIES, Phase, Reach, Report, Rule, Settings, Wake, Watch, doubt,
     evidence::{Apart, Estimate, RUNGS, combine},
-    first_care, leave_of, mix,
+    Searched, leave_of, mix,
     playout::{self, Afterboard, Guess, Outcome, Table, Until},
     schedule,
     sums::{self, MP, Moments, SPREAD, Sums},
@@ -129,8 +129,11 @@ struct Level {
 }
 
 impl Level {
+    /// Static moves one more world takes. A world is never free: from 18 tiles
+    /// a turn searches no first reply after a move of four, and a level that
+    /// costs nothing would be the best buy for ever.
     fn cost(&self) -> f64 {
-        if self.playouts == 0 { self.guess } else { self.cost / self.playouts as f64 }
+        if self.playouts == 0 { self.guess } else { (self.cost / self.playouts as f64).max(1.) }
     }
 
     /// Match-point variance of a paired gap in an even game, and how many
@@ -273,6 +276,7 @@ struct Work<'a, 'k> {
     read: OnceLock<(WorldBook, f64)>,
     seed: u64,
     bag: usize,
+    replies: Searched,
     plies: usize,
     /// Rollouts played, those of a world under way and of a reply's search
     /// included.
@@ -358,7 +362,7 @@ impl<'k> Work<'_, 'k> {
         let mut replies: Option<CommonReplies> = None;
         let mut out = Vec::with_capacity(task.sides.len());
         let mut player = playout::Player {
-            kwg: self.kwg, klv: self.klv, until, plies: self.plies, bag: self.bag, guess: None, rolls: &self.rolls, cost, table,
+            kwg: self.kwg, klv: self.klv, until, plies: self.plies, bag: self.bag, replies: self.replies, guess: None, rolls: &self.rolls, cost, table,
         };
         for (i, side) in &task.sides {
             let (board, prepared, dirty) = self.after(side);
@@ -477,10 +481,11 @@ pub(super) struct Run<'a, 'k> {
 impl<'a, 'k> Run<'a, 'k> {
     pub(super) fn new(kwg: &'k Kwg, klv: &'k Klv, view: &'a View, settings: Settings<'a>, candidates: Vec<Candidate>, whole: bool, start: Instant) -> Self {
         let bag = count(&view.unseen) - view.opponent_rack_size;
+        let replies = Searched::of(bag, settings.turn);
         let rules = match settings.plies {
             // SIU's depth counts replies; a rule counts the root move too.
             Some(p) => vec![Rule::Plies(p.max(1) + 1)],
-            None => schedule(bag),
+            None => schedule(bag, settings.turn),
         };
         // One level alone leaves all the others would have found.
         let mut usual = Apart { parts: [0.; RUNGS], rest: if settings.plies.is_some() { doubt(bag, 0.5) } else { REST } };
@@ -503,6 +508,7 @@ impl<'a, 'k> Run<'a, 'k> {
             read: OnceLock::new(),
             seed: settings.seed,
             bag,
+            replies,
             plies: if let Rule::Plies(p) = rules[0] { p } else { MIDGAME_PLIES },
             rolls: AtomicU64::new(0),
             statics: Statics::fits(view).then(OnceLock::new),
@@ -513,7 +519,7 @@ impl<'a, 'k> Run<'a, 'k> {
             field: candidates.len(),
             whole,
             stats: Vec::new(),
-            levels: rules.iter().map(|&rule| Level { rule, arms: Vec::new(), cost: 0., playouts: 0, guess: guess(rule, bag) }).collect(),
+            levels: rules.iter().map(|&rule| Level { rule, arms: Vec::new(), cost: 0., playouts: 0, guess: guess(rule, bag, replies) }).collect(),
             weights,
             given: None,
             usual,
@@ -1065,12 +1071,12 @@ impl<'a, 'k> Run<'a, 'k> {
     fn reach(&self, lead: usize) -> Reach {
         let moves = self.levels[0].arms.iter().filter(|a| a.n() > 0).count();
         let mut r = Reach { moves, ..Reach::default() };
-        let (first, replies) = first_care(self.work.bag);
+        let replies = self.work.replies;
         for l in self.levels.iter().filter(|l| l.arms[lead].n() > 0) {
             let (plies, cares) = match l.rule {
                 Rule::Plies(p) | Rule::On { to: p, .. } => (p, vec![]),
                 Rule::Reply { care, .. } => (MIDGAME_PLIES, vec![care]),
-                Rule::Replies(n) => (MIDGAME_PLIES.max(replies + 2 * n), vec![first.doubled(n)]),
+                Rule::Replies(n) => (MIDGAME_PLIES.max(replies.count(n) + 2), vec![replies.care.doubled(n)]),
                 Rule::Late { few, seven, .. } => (usize::MAX, vec![few, seven]),
                 Rule::Ending(n) => (usize::MAX, vec![FEW.doubled(n), SEVEN.doubled(n)]),
             };
@@ -1172,17 +1178,16 @@ impl<'a, 'k> Run<'a, 'k> {
 
 /// The work of one world before any has run: `bag` tiles at four and a half a
 /// move, then the endgame.
-fn guess(rule: Rule, bag: usize) -> f64 {
+fn guess(rule: Rule, bag: usize, replies: Searched) -> f64 {
     let moves = |tiles: usize| tiles as f64 / 4.5 + 1.;
     // Play-outs of one searched reply.
     let tried = |care: Care| care.rounds.iter().scan(0, |before, &(keep, n)| Some(keep * (n - std::mem::replace(before, n)))).sum::<usize>() as f64;
     // The last tiles: two replies, and a proof long before its cap in most
     // endgames.
     let last = |cares: [Care; 2], cap: u64| cares.map(tried).iter().sum::<f64>() * 3. + 4. * (cap as f64).sqrt();
-    let (care, replies) = first_care(bag);
     let searched = |n: usize| {
-        let plies = (replies + 2 * n.saturating_sub(1)).min(bag.saturating_sub(14) / 5 + 1);
-        plies as f64 * (tried(care.doubled(n)) * care.doubled(n).ahead as f64 + 40.)
+        let care = replies.care.doubled(n);
+        replies.count(n).min(bag.saturating_sub(replies.left) / 5 + 1) as f64 * (tried(care) * care.ahead as f64 + 40.)
     };
     match rule {
         Rule::Plies(usize::MAX) => moves(bag) + 5.,

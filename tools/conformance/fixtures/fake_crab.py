@@ -10,6 +10,7 @@ It writes its pid to PIDFILE, then behaves as MODE says:
   flood       a good hello and 100,000 stderr lines, then answers isready
   deaf        a good hello, answers isready, and ignores quit
   noread      a good hello, then never reads its input
+  replay      a good hello, then answers every go with $FAKE_CRAB_REPLY
 """
 import json
 import sys
@@ -54,6 +55,8 @@ else:
         msg = json.loads(line)
         if msg.get("cmd") == "isready":
             say({"type": "readyok", "protocol_version": 1, "id": msg.get("id")})
+        elif msg.get("cmd") == "go" and mode == "replay":
+            say(dict(json.loads(os.environ["FAKE_CRAB_REPLY"]), id=msg.get("id")))
         elif msg.get("cmd") == "quit" and mode != "deaf":
             break
     if mode == "deaf":

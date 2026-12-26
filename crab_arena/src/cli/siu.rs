@@ -125,7 +125,7 @@ option name Lexicon type string default {lex}\n\
 option name LetterDistribution type string default english\n\
 option name FullRacks type check default true\n\
 option name X-Crab-RackModel type string default {rack}\n\
-option name X-Crab-Engine type combo default {engine} var crab-deep-v2 var crab-deep-hybrid\n\
+option name X-Crab-Engine type combo default {engine} var best var crab-deep-v2 var crab-deep-hybrid\n\
 option name X-Crab-Opp-Kept type string default <empty>\n\
 option name X-Crab-Opp-Drawn type string default <empty>\n\
 option name X-Crab-Opp-Known type string default <empty>\n\
@@ -158,7 +158,7 @@ fn fail(out: &Sink, e: &anyhow::Error) {
 }
 
 pub fn serve(lines: Lines, opts: &Options, out: Sink) -> Result<()> {
-    let opts = Options { data: opts.data.clone(), lexicon: opts.lexicon.clone(), threads: opts.threads, rack_model: opts.rack_model, player: opts.player.clone(), rest: Vec::new() };
+    let opts = Options { data: opts.data.clone(), lexicon: opts.lexicon.clone(), threads: opts.threads, rack_model: opts.rack_model, player: opts.player.clone(), named: opts.named, rest: Vec::new() };
     // Nothing is loaded before a position or `Lexicon` names what to load.
     let mut s = Session { engine: Engine::new(&opts), opts, out: out.clone(), kept: KeptSlot::default() };
     let _prompt = super::clock::Prompt::raise();
@@ -204,6 +204,7 @@ pub fn serve(lines: Lines, opts: &Options, out: Sink) -> Result<()> {
                 // After the handshake, in the background: RackNet V2 when
                 // the rack model uses it.
                 s.engine.start_racknet();
+                s.engine.start_engine();
                 Ok(())
             }
             "setoption" => set_option(&mut s, &rest),
@@ -306,8 +307,9 @@ fn set_option(s: &mut Session, args: &str) -> Result<()> {
         }
         "x-crab-engine" => {
             s.opts.player = match value.to_ascii_lowercase().as_str() {
+                super::BEST => super::BEST.into(),
                 "crab-deep-v2" | "v2" | "cpu" => super::CHAMPION.into(),
-                "crab-deep-hybrid" | "hybrid" | "gpu" => "crab-deep-hybrid".into(),
+                "crab-deep-hybrid" | "hybrid" | "gpu" => super::HYBRID.into(),
                 _ => bail!("bad-option x-crab-engine {value}"),
             };
             s.engine.player = s.opts.player.clone();
@@ -591,7 +593,7 @@ fn go(s: &mut Session, args: &str) -> Result<()> {
     }
     // The hybrid analyses bags 8 and up; a rollout depth and a time too
     // short for the net go to the classical analyser.
-    let hybrid_set = e.player != super::CHAMPION;
+    let hybrid_set = e.player == super::HYBRID;
     let analyser = if mode == "gen" || turn { None } else { Some(e.analyser(&req)?) };
     if hybrid_set && bag >= 8 && mode != "gen" && (if turn { known } else { req.classical_only() }) {
         notes.push("info string ignored X-Crab-Engine".into());
@@ -776,6 +778,9 @@ fn go(s: &mut Session, args: &str) -> Result<()> {
                 }
                 if super::gpu_failure_untold() {
                     text += &format!("info string {}\n", super::gpu_failed_notice());
+                }
+                if let Some(mark) = super::load_untold(who) {
+                    text += &format!("info string {}\n", super::load_notice(mark));
                 }
                 // Last before bestmove, where a client reading the answer finds it.
                 text += &notice().unwrap_or_default();

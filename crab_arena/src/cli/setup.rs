@@ -25,7 +25,7 @@ use std::{
 
 const USAGE: &str = "usage crab setup <gpu|macondo> ...";
 const USAGE_GPU: &str = "usage crab setup gpu [--yes] [--from DIR]";
-const USAGE_MACONDO: &str = "usage crab setup macondo [--cpu | --gpu | --engine v2|hybrid] [--rack-model MODEL] [--undo | --status] [--config FILE]";
+const USAGE_MACONDO: &str = "usage crab setup macondo [--cpu | --gpu | --engine best|v2|hybrid] [--rack-model MODEL] [--undo | --status] [--config FILE]";
 const RELEASES: &str = "https://github.com/Tomodovodoo/Crab/releases/download";
 /// `<os>-<arch>` as the downloads are named, where a GPU build exists.
 const PLATFORM: Option<&str> = if cfg!(all(windows, target_arch = "x86_64")) {
@@ -160,6 +160,33 @@ pub fn gpu_ready() -> std::result::Result<(), String> {
         }
     }
     device::neural_device().map_err(|why| own.err().unwrap_or(why))
+}
+
+/// The best engine this computer can run, and the one line that says so. It
+/// only looks: nothing is fetched, and nothing runs on the card. Without an
+/// NVIDIA driver it is over at once.
+pub fn best_engine() -> (&'static str, String) {
+    let net = || variable("CRAB_SPATIAL_LEAF_MODEL").is_some() || weights::Store::from_env().is_ok_and(|s| s.here("crab-net"));
+    choose(GPU_BUILD, crab_inference::device_check::driver(), gpu_ready, net)
+}
+
+/// [`best_engine`] by what is there: this build has the GPU engine, a driver and
+/// a card (or why not), the libraries (or what is missing), the network.
+fn choose(
+    build: bool, card: std::result::Result<(), String>, libraries: impl FnOnce() -> std::result::Result<(), String>, net: impl FnOnce() -> bool,
+) -> (&'static str, String) {
+    const CPU: &str = "the engine is crab-deep-v2, on the processor";
+    let lacks = |what: &str| (super::CHAMPION, format!("{CPU}. The GPU engine is stronger, but {what}: run `crab setup gpu`"));
+    match card {
+        Err(why) if why.contains("driver supports") => (super::CHAMPION, format!("{CPU}. The GPU engine is stronger, but {why}")),
+        Err(_) => (super::CHAMPION, CPU.into()),
+        Ok(()) if !build => lacks("this version of Crab does not have it"),
+        Ok(()) => match libraries() {
+            Err(why) => lacks(why.trim_end_matches(" (`crab setup gpu` fetches it)")),
+            Ok(()) if !net() => lacks("its network file is not here"),
+            Ok(()) => (super::HYBRID, "the engine is crab-deep-hybrid, on the GPU".into()),
+        },
+    }
 }
 
 /// Linux reads the library path once, when a program starts. If Crab has its own
@@ -358,7 +385,7 @@ fn ready(dir: &Path) -> String {
     match gpu_test() {
         Ok(t) => {
             let again = if cfg!(windows) { "" } else { "\nA Crab that is open now must be started again to use it." };
-            format!("{there}\nThe GPU engine works: {}, tested in {:.1} s. To play with it, start Crab with --engine hybrid, or type `engine hybrid` in its console.{again}", t.card, t.seconds)
+            format!("{there}\nThe GPU engine works: {}, tested in {:.1} s. Crab plays with it from its next start on, unless you name another engine.{again}", t.card, t.seconds)
         }
         Err(why) => format!("{there}\nThe GPU engine does not run yet: {why}.\nUntil then Crab plays with its CPU engine. `crab doctor` looks again."),
     }
@@ -842,8 +869,8 @@ fn second_network(online: bool) -> Result<Check> {
     };
     Ok(match path {
         Some(path) => check("network 2", Status::Ok, format!("a second CrabNet for long analyses ({})", path.display()), None),
-        None if online => check("network 2", Status::Note, "optional: a second CrabNet makes long analyses better. Crab fetches it during the first one, or now", Some("crab fetch crab-net-2".into())),
-        None => check("network 2", Status::Note, "optional: a second CrabNet makes long analyses better. Crab fetches it when there is a network", None),
+        None if online => check("network 2", Status::Note, "optional: a second CrabNet makes long analyses better. To fetch it", Some("crab fetch crab-net-2".into())),
+        None => check("network 2", Status::Note, "optional: a second CrabNet makes long analyses better. `crab fetch crab-net-2` fetches it when there is a network", None),
     })
 }
 
@@ -987,6 +1014,8 @@ fn answers(url: &str) -> std::result::Result<(), String> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MacondoEngine {
+    /// The best one this computer runs.
+    Best,
     Cpu,
     Gpu,
 }
@@ -1024,9 +1053,10 @@ fn parse_macondo_args(args: &[String]) -> Result<MacondoArgs> {
             "--engine" => {
                 let v = it.next().context(USAGE_MACONDO)?;
                 let parsed = match v.to_ascii_lowercase().as_str() {
+                    "best" => MacondoEngine::Best,
                     "v2" | "crab-deep-v2" | "cpu" => MacondoEngine::Cpu,
                     "hybrid" | "crab-deep-hybrid" | "gpu" => MacondoEngine::Gpu,
-                    _ => bail!("usage crab setup macondo --engine expects v2 or hybrid, not {v}"),
+                    _ => bail!("usage crab setup macondo --engine expects best, v2 or hybrid, not {v}"),
                 };
                 ensure!(engine.is_none() || engine == Some(parsed), USAGE_MACONDO);
                 engine = Some(parsed);
@@ -1050,7 +1080,7 @@ fn parse_macondo_args(args: &[String]) -> Result<MacondoArgs> {
     } else if status {
         MacondoAction::Status
     } else {
-        MacondoAction::Install { engine: engine.unwrap_or(MacondoEngine::Cpu), rack_model }
+        MacondoAction::Install { engine: engine.unwrap_or(MacondoEngine::Best), rack_model }
     };
     Ok(MacondoArgs { action, config })
 }
@@ -1140,15 +1170,15 @@ fn macondo_install_with(
     if engine == MacondoEngine::Gpu {
         ensure!(
             PLATFORM.is_some() || gpu_build,
-            "x-crab-gpu-setup the GPU engine needs Windows or Linux and an NVIDIA GPU. Run `crab setup macondo` for the CPU engine"
+            "x-crab-gpu-setup the GPU engine needs Windows or Linux and an NVIDIA GPU. Run `crab setup macondo --cpu` for the CPU engine"
         );
         ensure!(
             gpu_build,
-            "x-crab-gpu-setup this is the CPU version of Crab. The version with the GPU engine is {} (or run `crab setup macondo` for the CPU engine)",
+            "x-crab-gpu-setup this is the CPU version of Crab. The version with the GPU engine is {} (or run `crab setup macondo --cpu` for the CPU engine)",
             cuda_download()
         );
     }
-    let needs_wrapper = engine == MacondoEngine::Gpu || rack_model.is_some() || !exe_stem_is_crab(exe);
+    let needs_wrapper = engine != MacondoEngine::Best || rack_model.is_some() || !exe_stem_is_crab(exe);
     let target = if needs_wrapper {
         let dir = launcher_dir
             .context("x-crab-macondo-setup cannot create launcher: this account has no data folder")?;
@@ -1173,6 +1203,7 @@ fn macondo_install_with(
     write_private(cfg_path, &updated)?;
 
     let label = match engine {
+        MacondoEngine::Best => "the best engine this computer runs",
         MacondoEngine::Cpu => "CPU, crab-deep-v2",
         MacondoEngine::Gpu => "GPU, crab-deep-hybrid",
     };
@@ -1221,6 +1252,7 @@ fn macondo_undo_with(cfg_path: &Path, launcher_dir: Option<&Path>, env_override:
 }
 
 fn describe_configured_engine(value: &str, launcher_dir: Option<&Path>) -> Option<&'static str> {
+    const BEST: &str = "Crab (the best engine this computer runs)";
     let p = Path::new(value);
     if let Some(dir) = launcher_dir
         && p == macondo_launcher_path(dir)
@@ -1229,12 +1261,12 @@ fn describe_configured_engine(value: &str, launcher_dir: Option<&Path>) -> Optio
             if body.contains("--engine hybrid") {
                 return Some("Crab (GPU, crab-deep-hybrid)");
             }
-            return Some("Crab (CPU, crab-deep-v2)");
+            return Some(if body.contains("--engine v2") { "Crab (CPU, crab-deep-v2)" } else { BEST });
         }
         return Some("Crab launcher");
     }
     if p.file_stem().is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("crab")) {
-        return Some("Crab (CPU, crab-deep-v2)");
+        return Some(BEST);
     }
     if p.file_name().is_some_and(|n| {
         let low = n.to_string_lossy().to_ascii_lowercase();
@@ -1307,9 +1339,10 @@ fn launcher_contents(exe: &Path, engine: MacondoEngine, rack_model: Option<&str>
         "x-crab-macondo-setup crab's path contains a line break"
     );
     let mut flags = vec!["siu"];
-    if engine == MacondoEngine::Gpu {
-        flags.push("--engine");
-        flags.push("hybrid");
+    match engine {
+        MacondoEngine::Best => {}
+        MacondoEngine::Cpu => flags.extend(["--engine", "v2"]),
+        MacondoEngine::Gpu => flags.extend(["--engine", "hybrid"]),
     }
     if let Some(m) = rack_model {
         flags.push("--rack-model");
@@ -1604,6 +1637,28 @@ mod tests {
     }
 
     #[test]
+    fn the_best_engine_comes_with_what_it_lacks() {
+        let library = || Err("the cuBLAS library (cublas64_12) was not found (`crab setup gpu` fetches it)".into());
+        let old = || Err("the NVIDIA driver supports CUDA 12.2, and 12.6 is needed (driver 560 or newer; NVIDIA has it at https://www.nvidia.com/drivers)".into());
+        let none = || Err("no NVIDIA driver (nvcuda) was found".into());
+        // (this build has it, the card, its libraries, its network) -> (the GPU engine, what the line says)
+        for (build, card, libraries, net, gpu, says) in [
+            (true, Ok(()), Ok(()), true, true, None),
+            (true, Ok(()), Ok(()), false, false, Some("its network file is not here: run `crab setup gpu`")),
+            (true, Ok(()), library(), true, false, Some("but the cuBLAS library (cublas64_12) was not found: run `crab setup gpu`")),
+            (false, Ok(()), library(), true, false, Some("this version of Crab does not have it: run `crab setup gpu`")),
+            (true, old(), Ok(()), true, false, Some("12.6 is needed")),
+            (true, none(), Ok(()), true, false, None),
+            (false, none(), Ok(()), true, false, None),
+        ] {
+            let (engine, line) = choose(build, card, || libraries, || net);
+            assert_eq!(engine, if gpu { super::super::HYBRID } else { super::super::CHAMPION }, "{line}");
+            assert!(line.contains(engine) && line.lines().count() == 1, "{line}");
+            assert!(says.map_or(!line.contains("but"), |s| line.contains(s)), "{line}");
+        }
+    }
+
+    #[test]
     fn macondo_setup_install_gpu_status_and_undo() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("macondo").join("config.yaml");
@@ -1611,16 +1666,22 @@ mod tests {
         let exe_crab = dir.path().join(if cfg!(windows) { "crab.exe" } else { "crab" });
         let exe_arena = dir.path().join(if cfg!(windows) { "crab-arena.exe" } else { "crab-arena" });
 
-        // 1. Direct CPU setup with canonical `crab` name writes config directly, no launcher.
+        // 0. A named engine is written down, so that the default never takes its place.
         let msg = macondo_install_with(&cfg, Some(&launchers), &exe_crab, MacondoEngine::Cpu, None, false, None, None).unwrap();
         assert!(msg.contains("CPU, crab-deep-v2"), "{msg}");
+        assert!(fs::read_to_string(macondo_launcher_path(&launchers)).unwrap().contains("siu --engine v2"));
+        assert!(macondo_status_with(&cfg, Some(&launchers), None).contains("Crab (CPU, crab-deep-v2)"));
+
+        // 1. The default with canonical `crab` name writes config directly, no launcher.
+        let msg = macondo_install_with(&cfg, Some(&launchers), &exe_crab, MacondoEngine::Best, None, false, None, None).unwrap();
+        assert!(msg.contains("the best engine this computer runs"), "{msg}");
         assert!(!macondo_launcher_path(&launchers).exists());
         assert_eq!(
             yaml_get(&fs::read_to_string(&cfg).unwrap(), "zig-engine").as_deref(),
             Some(exe_crab.to_str().unwrap())
         );
         let st = macondo_status_with(&cfg, Some(&launchers), None);
-        assert!(st.contains("Crab (CPU, crab-deep-v2)"), "{st}");
+        assert!(st.contains("Crab (the best engine this computer runs)"), "{st}");
 
         // 2. GPU setup refuses on CPU-only build with a clear download message.
         let err = macondo_install_with(&cfg, Some(&launchers), &exe_crab, MacondoEngine::Gpu, None, false, None, None).unwrap_err();
@@ -1669,7 +1730,7 @@ mod tests {
         let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
         assert_eq!(
             parse_macondo_args(&s(&[])).unwrap(),
-            MacondoArgs { action: MacondoAction::Install { engine: MacondoEngine::Cpu, rack_model: None }, config: None }
+            MacondoArgs { action: MacondoAction::Install { engine: MacondoEngine::Best, rack_model: None }, config: None }
         );
         assert_eq!(
             parse_macondo_args(&s(&["gpu", "--rack-model", "bayesian:4"])).unwrap(),

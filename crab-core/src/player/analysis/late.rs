@@ -119,6 +119,8 @@ pub(super) fn run(
     // Proved, though under a belief only for that belief: `done` tells.
     let why = if last.proved {
         "exact"
+    } else if last.unsettled() {
+        "unsettled"
     } else if last.finished {
         "depth"
     } else {

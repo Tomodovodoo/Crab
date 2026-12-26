@@ -11,6 +11,10 @@ process and speaks the protocol for you:
             print(msg["type"], msg["best"])
         print(crab.play(movetime=1000)["move"])
 
+It asks for `best`, the best engine this computer can run: `crab.set()["engine"]`
+says which that is, and every answer names the engine that worked it out. To choose
+yourself, name one: `Crab(engine="v2")`.
+
 Messages are plain dicts, exactly as the schema describes them. Unknown
 fields are kept and never rejected, as the compatibility rules require.
 """
@@ -20,6 +24,7 @@ import collections
 import itertools
 import json
 import queue
+import re
 import shutil
 import subprocess
 import threading
@@ -56,10 +61,14 @@ class Crab:
     `timeout` is an inactivity limit: how long a call waits for the next
     message of its request, not for the whole request. If startup fails in
     any way, the child is killed and reaped before the error is raised.
+
+    `engine` is `best`, `v2` or `hybrid`. A Crab before 0.2.3 does not know
+    `best` and plays crab-deep-v2; so does every Crab with `engine=None`,
+    which asks for nothing.
     """
 
     def __init__(self, exe: Optional[Union[str, Sequence[str]]] = None, lexicon: Optional[str] = None,
-                 data: Optional[str] = None, threads: Optional[int] = None, engine: Optional[str] = None,
+                 data: Optional[str] = None, threads: Optional[int] = None, engine: Optional[str] = "best",
                  timeout: float = 120.0):
         if exe is None:
             exe = shutil.which("crab")
@@ -68,7 +77,9 @@ class Crab:
         # A list is a command prefix (for example an interpreter and script).
         args = [exe] if isinstance(exe, str) else list(exe)
         args.append("json")
-        for flag, value in [("--lexicon", lexicon), ("--data", data), ("--threads", threads), ("--engine", engine)]:
+        # `best` is asked for after the hello, whose version says whether crab knows it.
+        for flag, value in [("--lexicon", lexicon), ("--data", data), ("--threads", threads),
+                            ("--engine", None if engine == "best" else engine)]:
             if value is not None:
                 args += [flag, str(value)]
         self.timeout = timeout
@@ -89,6 +100,9 @@ class Crab:
             self.hello = self._take(hello_q)
             if self.hello.get("type") != "hello" or self.hello.get("protocol_version") != PROTOCOL_VERSION:
                 raise RuntimeError(f"not a crab NDJSON v{PROTOCOL_VERSION} engine: {self.hello}")
+            version = re.match(r"(\d+)\.(\d+)\.(\d+)", self.hello.get("version", ""))
+            if engine == "best" and version and tuple(map(int, version.groups())) >= (0, 2, 3):
+                self.set(engine="best")
         except BaseException:
             self._shutdown(quit_first=False)
             raise

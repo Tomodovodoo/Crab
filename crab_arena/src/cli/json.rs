@@ -151,7 +151,7 @@ pub fn turn_answer(played: &super::Played, pos: &Position) -> Value {
 }
 
 fn settings(e: &Engine) -> Value {
-    let mut v = json!({"type":"settings","threads":e.threads,"rack_model":e.rack_model.to_string(),"engine":e.player,"lexicon":e.lexicon});
+    let mut v = json!({"type":"settings","threads":e.threads,"rack_model":e.rack_model.to_string(),"engine":e.engine(),"lexicon":e.lexicon});
     // Bayesian's proposal is RackNet: both name the model that runs here.
     if matches!(e.rack_model, super::RackBelief::RackNet | super::RackBelief::BayesianSnis(_)) {
         v["racknet"] = json!(e.racknet_provenance());
@@ -162,7 +162,10 @@ fn settings(e: &Engine) -> Value {
 /// Word lists are loaded when a position or `set` names them, never before
 /// `hello`: the first position's own lexicon is the one read.
 pub fn serve(lines: Lines, opts: &Options, out: Sink) -> Result<()> {
-    let mut e = Engine::new(opts);
+    // Version 1 promises crab-deep-v2 to a program that names no engine
+    // (ndjson.md, section 6).
+    let unnamed = opts.player == super::BEST && !opts.named;
+    let mut e = if unnamed { Engine::new(&Options { player: super::CHAMPION.into(), ..opts.clone() }) } else { Engine::new(opts) };
     let _prompt = super::clock::Prompt::raise();
     // After `quit` (or the end of input with an endless search) nothing
     // more is written, not even the stopped search's bestmove.
@@ -174,6 +177,7 @@ pub fn serve(lines: Lines, opts: &Options, out: Sink) -> Result<()> {
     // After the handshake, in the background: RackNet V2 when the rack
     // model uses it.
     e.start_racknet();
+    e.start_engine();
     for line in lines {
         let line = line.trim();
         if line.is_empty() {
@@ -247,7 +251,7 @@ pub fn serve(lines: Lines, opts: &Options, out: Sink) -> Result<()> {
                     };
                     let engine = match text(o, "engine")? {
                         None => None,
-                        Some(s @ ("crab-deep-v2" | "crab-deep-hybrid")) => Some(s.to_string()),
+                        Some(s @ (super::BEST | super::CHAMPION | super::HYBRID)) => Some(s.to_string()),
                         Some(s) => bail!("bad-option engine {s}"),
                     };
                     let lexicon = text(o, "lexicon")?;

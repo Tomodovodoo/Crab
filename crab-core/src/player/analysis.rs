@@ -77,8 +77,8 @@ pub enum Rule {
     /// or fewer are left in the bag, with the care of `few` from four down,
     /// and the empty bag is solved under `cap` nodes.
     Late { few: Care, seven: Care, cap: u64 },
-    /// Every reply is searched, on the line that the searched replies before
-    /// it made, by the [`Player`] of this number. At number one it is
+    /// The first replies are searched, as many as `Searched` allows this
+    /// number, each on the line that the searched replies before it made, by the [`Player`] of this number. At number one it is
     /// compared with the [`Rule::Reply`] levels, from two up with the player
     /// before it.
     ///
@@ -156,23 +156,66 @@ pub fn plays_to_the_end(bag: usize, threads: usize, time: Option<Duration>) -> b
     time.is_none_or(|t| late_mid::has_time(bag, threads, &(Instant::now() + t / 2).into()))
 }
 
-/// How a reply is searched first with so many tiles in the bag at the root,
-/// and how many replies in a line. Only those most lines still have fourteen
-/// tiles in the bag for: with fewer they are static.
-fn first_care(bag: usize) -> (Care, usize) {
-    (if bag > 30 { CAREFUL } else { LIGHT }, (bag.saturating_sub(14) / 4).min(4))
+/// How a player searches the first replies of a line, and how many of them.
+///
+/// In an analysis the number hangs on the tiles in the bag at the root and
+/// nothing else, so that every root move is judged against as many. Asked in
+/// the line, the bag answers for one move and not for another: from 18 tiles a
+/// move of three is judged against a searched reply and one of four is not.
+/// More time never mends that. On 57 recorded positions at 18 to 29 tiles, two
+/// gaps of 114 were out by two points of 100 and more that way, and the spread
+/// of the error was 0.38, against 0.12 with two replies for every move. It is
+/// even, so that both sides answer as often: with only the opponent's reply
+/// searched, a move that leaves both sides more to do is judged by the half
+/// that speaks against it. And it is low enough that lines still have more
+/// than seven tiles for the last one, where [`Rule::Late`] takes over: two
+/// for every eight tiles above fourteen. After 22 tiles and up that holds for
+/// two replies whatever is played, and in 144 recorded games it did for four
+/// from 30 (218 of 218 turns) and for six from 38 (143 of 144).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Searched {
+    care: Care,
+    /// So many at first, two more with each doubling of care, up to `most`.
+    first: usize,
+    most: usize,
+    /// None once a line has so few tiles left in the bag.
+    left: usize,
+}
+
+impl Searched {
+    /// The last stage of a `turn` asks the bag in the line. A turn that is an
+    /// analysis with a clock (known tiles, the net still loading) does not.
+    /// Noise is what the stage loses by, not that:
+    /// on the same positions every rule tried, also no searched replies at all,
+    /// came within a hundredth of a point a turn of this one, and without noise
+    /// this one found the best move in all 57.
+    fn of(bag: usize, turn: bool) -> Self {
+        let care = if bag > 30 { CAREFUL } else { LIGHT };
+        if turn {
+            return Self { care, first: (bag.saturating_sub(14) / 4).min(4), most: usize::MAX, left: 14 };
+        }
+        let most = if bag < 18 { 0 } else { ((bag - 14) / 8 * 2).max(2) };
+        Self { care, first: most.min(4), most, left: playout::LATE }
+    }
+
+    /// How many with care number `n`; none is the first care.
+    fn count(self, n: usize) -> usize {
+        (self.first + 2 * n.saturating_sub(1)).min(self.most)
+    }
 }
 
 /// The levels of a position, by tiles in the bag: every way of judging a move
 /// there is. They stand in order of cost, but nothing climbs them in order.
-pub fn schedule(bag: usize) -> Vec<Rule> {
+/// Which replies are searched differs between a `turn` and an analysis
+/// ([`Searched`]).
+pub fn schedule(bag: usize, turn: bool) -> Vec<Rule> {
+    let Searched { care, first, .. } = Searched::of(bag, turn);
     let late = Rule::Late { few: FEW, seven: SEVEN, cap: CAP };
     let mut all = match bag {
         0 => return Vec::new(),
         1..=7 => vec![Rule::Plies(usize::MAX), late],
         8..=14 => vec![Rule::Plies(MIDGAME_PLIES), Rule::On { from: MIDGAME_PLIES, to: usize::MAX }, late],
         _ => {
-            let (care, replies) = first_care(bag);
             // What a longer static line changes of the gap between two of the
             // best three moves, on 40 positions of static games with up to
             // 17,408 common worlds each, squared, in points of 100. At 31 and
@@ -182,7 +225,7 @@ pub fn schedule(bag: usize) -> Vec<Rule> {
             // back (2.5), so only the end will do.
             let to = if bag > 30 { 12 } else { usize::MAX };
             let mut all = vec![Rule::Plies(MIDGAME_PLIES), Rule::On { from: MIDGAME_PLIES, to }];
-            all.extend((1..=replies).map(|ply| Rule::Reply { ply, care }));
+            all.extend((1..=first).map(|ply| Rule::Reply { ply, care }));
             all.push(late);
             if to < usize::MAX {
                 all.push(Rule::On { from: to, to: usize::MAX });
@@ -190,9 +233,8 @@ pub fn schedule(bag: usize) -> Vec<Rule> {
             all
         }
     };
-    let searched = first_care(bag).1 > 0;
     for n in 1..=DOUBLINGS {
-        all.extend(searched.then_some(Rule::Replies(n)));
+        all.extend((first > 0).then_some(Rule::Replies(n)));
         all.push(Rule::Ending(n));
     }
     all
@@ -202,7 +244,7 @@ pub fn schedule(bag: usize) -> Vec<Rule> {
 /// `win`, as a standard deviation in match points: what no more worlds of
 /// that kind can tell.
 pub fn doubt(bag: usize, win: f64) -> f64 {
-    let parts: f64 = schedule(bag).iter().skip(1).map(|&r| sampled::apart(r, bag).powi(2)).sum();
+    let parts: f64 = schedule(bag, false).iter().skip(1).map(|&r| sampled::apart(r, bag).powi(2)).sum();
     (parts + sampled::REST.powi(2)).sqrt() * playout::scale(win)
 }
 
@@ -228,6 +270,9 @@ pub type RackSampler<'a> = dyn Fn(u64, &mut Rng) -> Option<crate::belief::snis::
 pub struct Settings<'a> {
     /// Static top-N field when `moves` is empty.
     pub width: usize,
+    /// The last stage of a game turn, which searches other replies than an
+    /// analysis (`Searched`).
+    pub turn: bool,
     /// Let a long run grow the static field past `width`.
     pub widen: bool,
     /// The user's candidate list, each a legal (action, score). Replaces the
@@ -276,6 +321,7 @@ impl Default for Settings<'_> {
     fn default() -> Self {
         Self {
             width: 64,
+            turn: false,
             widen: true,
             moves: Vec::new(),
             matched: Vec::new(),
@@ -668,7 +714,7 @@ pub(super) mod tests {
     }
 
     /// Board rows and the mover's rack, the opponent holding the rest.
-    fn view_of(rows: &str, tiles: &str, scores: [i32; 2]) -> View {
+    pub(super) fn view_of(rows: &str, tiles: &str, scores: [i32; 2]) -> View {
         let mut board = [0u8; 225];
         for (r, row) in rows.split('/').enumerate() {
             let (mut c, mut gap) = (0, 0);

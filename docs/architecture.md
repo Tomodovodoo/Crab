@@ -20,7 +20,7 @@ know Scrabble. A few words come back often:
 | --- | --- | --- |
 | 15 or more | Rollouts of six moves, judged by a win formula. In a longer turn, better ones for the last few moves | The CPU engine's rollouts, and beside them rollouts of four moves, judged by the network |
 | 8 to 14 | Rollouts of six moves, judged by a win formula | Rollouts of six moves, judged by the network and the formula |
-| 5 to 7 | Rollouts, then a second stage with endgames | The same as the CPU engine |
+| 5 to 7 | Plays the moves out to the end of the game, the close ones with better replies and endgames | The same as the CPU engine |
 | 1 to 4 | Compares every move against every rack the opponent can have | The same as the CPU engine |
 | 0 | Solves the endgame | The same as the CPU engine |
 
@@ -135,15 +135,27 @@ The chance of winning follows from that. [training.md](training.md) explains how
 
 ## Five to seven tiles in the bag
 
-Both engines do the same here, in two stages. Each may use half of the turn's time.
+Both engines do the same here (`crab-core/src/player/late_mid.rs`). Crab plays every move out to
+the end of the game, all of them in the same worlds: one rack for the opponent and one order of
+the bag. A turn compares 100 to 1,000 moves, more when it has more time.
 
-1. The search of the CPU engine compares up to 64 moves, six moves deep.
-2. The best six go to a second stage. It plays each of them out until the bag is empty, in
-   the same draws, and searches the endgame that follows. Each endgame search stops after
-   768 positions. If it has not finished by then, its best estimate counts.
+- **It starts cheap.** The first worlds are played with the moves of highest equity, and a
+  curve fitted to solved endings judges how they end.
+- **Close moves get better worlds.** There are three more levels. Each measures, in fewer
+  worlds, what better replies and solved endgames change against the level before it, with up
+  to 1,000, 4,000 and 32,000 positions for one endgame. If an endgame is not finished by then,
+  its best estimate counts.
+- **A reply is chosen fairly.** The player who replies sees the board and their own rack, not
+  the bag or the other rack. So the same reply is played in every world that looks the same to
+  them.
+- **The work goes where it can change the choice.** After every round Crab works out what each
+  rival could still cost, and spends the next round on the moves and levels that lower this
+  most. No move is dropped.
+- **It ends by itself** when no other move is expected to be worth 0.001 points of a hundred
+  more. This is an estimate, not a proof.
 
-The search keeps a lower and an upper bound for each of the six moves. It drops a move as
-soon as the bounds show that it cannot be the best.
+A turn too short for 20,000 such games uses rollouts of six moves instead. The best six moves
+then go to a second stage that plays them out until the bag is empty and searches the endgames.
 
 ## One to four tiles in the bag
 
@@ -326,11 +338,10 @@ always gives the same result.
 
 ## Known limits
 
-- **Five to seven tiles in the bag is the weakest part.** The second stage compares only six
-  moves. Its endgame searches stay at 768 positions, however much time is left, unless
-  all six moves empty the bag. When a move leaves tiles in the bag, the opponent's
-  reply in that stage is chosen from two moves with a very short search. So Crab can
-  overrate moves that leave a few tiles.
+- **With five to seven tiles in the bag nothing is proved.** The chance of winning that Crab
+  gives there is an estimate. Most of its worlds are played out with simple moves, and only a
+  small part gets searched replies and solved endgames. A move that leaves one tile can be shown
+  too high: in one case Crab said 41.5% where 27.5% was true.
 - **Three or four tiles in the bag often cannot be solved in a game turn.** Crab then plays
   the best estimate and says that it is not proved.
 - **The guess about the opponent's tiles is worst late in the game.** With few tiles left,
@@ -338,8 +349,16 @@ always gives the same result.
 - **The win formulas are fitted to NWL23 games.** With other lexica, treat the chance of
   winning as approximate. CrabNet itself gets an older formula with three steps as input,
   because it was trained with it.
-- **CrabNet and RackNet know only NWL23.**
+- **CrabNet and RackNet know only NWL23.** Nobody has measured the GPU engine with another word
+  list, so there Crab takes the CPU engine unless you name the other.
+- **An analysis over SIU, so also in Macondo, runs on the CPU engine** unless you name the GPU
+  engine. Only the CPU engine has the figures for each ply and the result tables.
 - **Crab does not think during the opponent's turn.**
+- **While the GPU engine loads, a long analysis stands still.** With 8 or more tiles in the bag, in
+  the console or in JSON, it shows only its first quick look until the engine is there. If its time
+  ends before that, the quick look is the answer. Turns are played in full by the CPU engine.
+- **A change during that load waits for its end.** Set the threads and the word list before the
+  first `isready`: after a change Crab may be ready only when the load it began has ended.
 - **A very short endgame analysis can miss its search.** With a limit of less than a second on a
   busy computer it can show a move that it has not searched.
 

@@ -692,7 +692,7 @@
         },
         "stop": {
           "type": "string",
-          "description": "movetime, iterations, threshold, stop, exact, depth or error; new values may be added"
+          "description": "movetime, iterations, threshold, stop, exact, depth, unsettled or error; new values may be added"
         },
         "complete_field": {
           "type": "boolean"

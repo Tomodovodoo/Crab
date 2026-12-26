@@ -74,6 +74,8 @@ impl Drop for Serial {
     fn drop(&mut self) {
         super::HOLD_BUILDS.store(false, Ordering::Relaxed);
         super::FORCE_HYBRID.store(false, Ordering::Relaxed);
+        super::FAIL_LOAD.store(false, Ordering::Relaxed);
+        *super::LOAD_UNTOLD.lock().unwrap_or_else(|p| p.into_inner()) = None;
         super::ASSUME_DEVICE.store(false, Ordering::Relaxed);
         super::RETURN_DELAY_MS.store(0, Ordering::Relaxed);
         super::HOLD_SEARCH.store(false, Ordering::Release);
@@ -127,7 +129,7 @@ fn data_dir() -> Option<String> {
 /// A session's options as the command line gives them by default, on two
 /// threads: the rack model is bayesian.
 fn opts(dir: &str) -> Options {
-    Options { data: Some(dir.into()), lexicon: "NWL23".into(), threads: 2, rack_model: RackBelief::searched_default(), player: CHAMPION.into(), rest: Vec::new() }
+    Options { data: Some(dir.into()), lexicon: "NWL23".into(), threads: 2, rack_model: RackBelief::searched_default(), player: CHAMPION.into(), named: true, rest: Vec::new() }
 }
 
 /// `siu`, for a test about the player that searched a timed turn rather than
@@ -705,7 +707,7 @@ fn an_endgame_that_ends_late_is_answered_with_the_level_it_finished() {
     live.wait_for("bestmove", 1, Duration::from_secs(10));
     super::HOLD_ANALYSIS.store(false, Ordering::Release);
     let text = live.buf.text();
-    let told = text.lines().rfind(|l| l.starts_with("info endgame depth ")).expect("an endgame line");
+    let told = text.lines().rfind(|l| l.starts_with("info endgame ")).expect("an endgame line");
     assert!(told.contains("x-crab-stop movetime") && !told.contains(" depth 0 "), "{text}");
 }
 
@@ -1396,6 +1398,246 @@ fn a_cold_turn_answers_on_time_and_says_what_loading_took() {
     assert!(warm.clock.loading >= Duration::from_millis(550) && warm.clock.loading < Duration::from_millis(3_000), "{:?}", warm.clock);
 }
 
+/// The GPU engine that nobody named loads behind crab-deep-v2, which `isready`
+/// waits for and which searches the turns until then; from the first turn
+/// after it is loaded the GPU engine plays. One that is named is waited for.
+#[test]
+fn the_gpu_engine_by_default_loads_while_crab_deep_v2_plays() {
+    let _serial = serial();
+    super::FORCE_HYBRID.store(true, Ordering::Relaxed);
+    let tiny = Tiny::new();
+    let auto = Options { lexicon: "TINY".into(), rack_model: RackBelief::Uniform, player: BEST.into(), ..opts(tiny.data()) };
+    let ready = |e: &mut Engine| {
+        let asked = Instant::now();
+        assert!(e.warm().is_none());
+        asked.elapsed()
+    };
+    let turn = |e: &mut Engine| {
+        let time = super::clock::Stated::per_move(500);
+        let played = e.play(super::TurnRequest { time, default_ms: 0, arrived: Instant::now(), seed: 1, threads: None, rack_model: None, conditional: false }).unwrap();
+        assert!(!played.fallback, "{}", played.trace);
+        played.player
+    };
+    let cpu = |tag: &str| (CHAMPION.to_string(), tag.to_string());
+    let gpu = (HYBRID.to_string(), String::new());
+    let mut e = Engine::new(&auto);
+    e.set_cgp(&tiny_cgp(83)).unwrap();
+    let hold = Hold::builds();
+    // It would never end if it waited for the one that is held.
+    ready(&mut e);
+    assert_eq!([turn(&mut e), turn(&mut e)], [cpu(super::LOADING), cpu(super::LOADING)]);
+    // The CPU engine by name is there already, and takes back its name.
+    e.player = CHAMPION.into();
+    ready(&mut e);
+    assert_eq!(turn(&mut e), cpu(""));
+    e.player = BEST.into();
+    drop(hold);
+    assert!(e.warm_all().is_none());
+    assert_eq!([turn(&mut e), turn(&mut e)], [gpu.clone(), gpu.clone()]);
+    assert!(e.builder.shared.0.lock().unwrap().first.is_none(), "one player is kept");
+
+    let mut e = Engine::new(&Options { player: HYBRID.into(), ..auto });
+    e.set_cgp(&tiny_cgp(83)).unwrap();
+    let hold = Hold::builds();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(600));
+        drop(hold);
+    });
+    assert!(ready(&mut e) >= Duration::from_millis(550));
+    release.join().unwrap();
+    assert_eq!(turn(&mut e), gpu);
+}
+
+/// `isready` waits for the GPU engine only where it was named. Chosen by Crab
+/// it takes over later or never, every answer says who worked it out, and one
+/// says that the engine has changed, or that it will not.
+#[test]
+fn a_session_says_which_engine_answers_and_when_it_changes() {
+    let _serial = serial();
+    super::FORCE_HYBRID.store(true, Ordering::Relaxed);
+    let tiny = Tiny::new();
+    let auto = Options { lexicon: "TINY".into(), rack_model: RackBelief::Uniform, player: BEST.into(), ..opts(tiny.data()) };
+    let position = format!("position cgp {}", tiny_cgp(83));
+    let go = "go auto movetime 500";
+    // By name: no readyok while it loads.
+    {
+        let live = Live::on(auto.clone());
+        let hold = Hold::builds();
+        live.send(&format!("setoption name X-Crab-Engine value {HYBRID}"));
+        live.send(&position);
+        live.send("isready");
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(!live.buf.text().contains("readyok"), "{}", live.buf.text());
+        drop(hold);
+        live.wait_for("readyok", 1, Duration::from_secs(60));
+        let text = answer(&live, 83, go);
+        assert!(text.contains(&format!("x-crab-player={HYBRID}")) && !live.buf.text().contains(super::GPU_READY), "{text}");
+    }
+    for (loads, mark, then) in [(true, super::GPU_READY, HYBRID.to_string()), (false, super::GPU_NOT_LOADED, format!("{CHAMPION} x-crab-fallback=weights-unavailable"))] {
+        super::FAIL_LOAD.store(!loads, Ordering::Relaxed);
+        let live = Live::on(auto.clone());
+        let hold = Hold::builds();
+        // `answer` sends isready, which would never come if it waited.
+        let first = answer(&live, 83, go);
+        assert!(first.contains(&format!("x-crab-player={CHAMPION}{}", super::LOADING)) && !first.contains("x-crab-gpu-"), "{first}");
+        drop(hold);
+        let since = Instant::now();
+        let changed = loop {
+            let text = answer(&live, 83, go);
+            if !text.contains(super::LOADING) {
+                break text;
+            }
+            assert!(!text.contains("x-crab-gpu-r") && !text.contains("x-crab-gpu-n") && since.elapsed() < Duration::from_secs(60), "{text}");
+        };
+        assert!(changed.contains(&format!("x-crab-player={then}")), "{changed}");
+        assert_eq!(count(&changed, &format!("info string {}", super::load_notice(mark))), 1, "{changed}");
+        let next = answer(&live, 83, go);
+        assert!(next.contains(&format!("x-crab-player={then}")) && !next.contains(mark), "said twice:\n{next}");
+    }
+    // JSON says the same in `engine` and `notice`.
+    for (loads, mark, then) in [(true, super::GPU_READY, HYBRID), (false, super::GPU_NOT_LOADED, CHAMPION)] {
+        super::FAIL_LOAD.store(!loads, Ordering::Relaxed);
+        let mut e = Engine::new(&auto);
+        let hold = Hold::builds();
+        e.set_cgp(&tiny_cgp(83)).unwrap();
+        assert!(e.warm().is_none());
+        let turn = |e: &mut Engine| {
+            let time = super::clock::Stated::per_move(500);
+            let played = e.play(super::TurnRequest { time, default_ms: 0, arrived: Instant::now(), seed: 1, threads: None, rack_model: None, conditional: false }).unwrap();
+            json::turn_answer(&played, e.position().unwrap())
+        };
+        let first = turn(&mut e);
+        assert!(first["engine"] == CHAMPION && !first["notice"].to_string().contains("x-crab-gpu-"), "{first}");
+        drop(hold);
+        assert!(e.warm_all().is_none());
+        let (second, third) = (turn(&mut e), turn(&mut e));
+        assert!(second["engine"] == then && second["notice"].to_string().contains(&super::load_notice(mark)), "{second}");
+        assert!(third["engine"] == then && !third["notice"].to_string().contains(mark), "{third}");
+    }
+}
+
+/// `crab json` without an engine is crab-deep-v2 on every computer, as version
+/// 1 promises. `best` is asked for by name, and `settings` says which it is.
+#[test]
+fn json_promises_crab_deep_v2_and_settings_say_what_best_is() {
+    let _serial = serial();
+    let tiny = Tiny::new();
+    let flags = |f: &[&str]| {
+        let read = options(&f.iter().map(|s| s.to_string()).collect::<Vec<_>>(), false).unwrap();
+        Options { player: read.player, named: read.named, lexicon: "TINY".into(), rack_model: RackBelief::Uniform, ..opts(tiny.data()) }
+    };
+    let position = format!(r#"{{"cmd":"position","cgp":"{}"}}"#, tiny_cgp(83));
+    let play = [position.as_str(), r#"{"cmd":"isready"}"#, r#"{"cmd":"play","movetime":300}"#];
+    // With a card, and without one (a build with the net may find a real one).
+    for card in [true, false] {
+        if !card && cfg!(feature = "spatial") {
+            continue;
+        }
+        super::FORCE_HYBRID.store(card, Ordering::Relaxed);
+        let best = if card { HYBRID } else { CHAMPION };
+        let msgs = ndjson(&flags(&[]), &play);
+        let turn = of_type(&msgs, "turn")[0];
+        assert!(turn["engine"] == CHAMPION && !turn["trace"].as_str().unwrap().contains(super::LOADING.trim()), "{turn}");
+        let msgs = ndjson(&flags(&[]), &[r#"{"cmd":"set"}"#, r#"{"cmd":"set","engine":"best"}"#]);
+        let settings: Vec<_> = of_type(&msgs, "settings").iter().map(|s| s["engine"].as_str().unwrap()).collect();
+        assert_eq!(settings, [CHAMPION, best]);
+        // By flag, and by its name.
+        for (engine, want) in [("best", best), ("v2", CHAMPION), ("hybrid", HYBRID)] {
+            let msgs = ndjson(&flags(&["--engine", engine]), &[r#"{"cmd":"set"}"#]);
+            assert_eq!(of_type(&msgs, "settings")[0]["engine"], want, "{engine}");
+        }
+        // The one that then loads is the one `settings` named.
+        let mut e = Engine::new(&flags(&["--engine", "best"]));
+        e.set_cgp(&tiny_cgp(83)).unwrap();
+        assert!(e.warm_all().is_none());
+        assert!(e.ready().unwrap().starts_with(&format!("{best},")), "{:?}", e.ready());
+    }
+}
+
+/// `best` is crab-deep-v2 for a word list that the net was never measured on;
+/// the GPU engine still plays there by name.
+#[test]
+fn best_is_crab_deep_v2_for_another_word_list() {
+    let _serial = serial();
+    super::FORCE_HYBRID.store(true, Ordering::Relaxed);
+    let tiny = Tiny::new();
+    let dirs = format!("{};{}", tiny.data(), concat!(env!("CARGO_MANIFEST_DIR"), "/../data"));
+    let mut e = Engine::new(&Options { lexicon: "TINY".into(), rack_model: RackBelief::Uniform, player: BEST.into(), ..opts(&dirs) });
+    for (lexicon, best) in [("TINY", HYBRID), ("ENABLE", CHAMPION), ("TINY", HYBRID)] {
+        e.use_lexicon(lexicon).unwrap();
+        assert!(e.engine() == best && e.key(2).unwrap().player == best, "{lexicon}: {}", e.engine());
+    }
+    e.use_lexicon("ENABLE").unwrap();
+    e.player = HYBRID.into();
+    assert!(e.engine() == HYBRID && e.key(2).unwrap().named);
+}
+
+/// A command with one answer waits for the GPU engine only where its analysis
+/// uses it.
+#[test]
+fn an_analysis_without_the_net_does_not_load_it() {
+    let _serial = serial();
+    super::FORCE_HYBRID.store(true, Ordering::Relaxed);
+    let tiny = Tiny::new();
+    let mut e = Engine::new(&Options { lexicon: "TINY".into(), rack_model: RackBelief::Uniform, player: BEST.into(), ..opts(tiny.data()) });
+    let all = super::Request { movetime: Some(5_000), ..Default::default() };
+    let short = super::Request { movetime: Some(100), ..Default::default() };
+    let deep = super::Request { plies: Some(2), ..all.clone() };
+    for (bag, req, loads) in [(3, &all, false), (83, &short, false), (83, &deep, false), (83, &all, true)] {
+        e.set_cgp(&tiny_cgp(bag)).unwrap();
+        e.warm_analysis(req);
+        assert_eq!(e.builder.started() > 0, loads, "{bag} tiles, {req:?}");
+        assert_eq!(e.analyser(req).unwrap().unwrap().0 == HYBRID, loads, "{bag} tiles, {req:?}");
+    }
+}
+
+/// The GPU engine that Crab chose is not loaded again when somebody names it,
+/// nor the other way round, also if that happens while it loads.
+#[test]
+fn naming_the_engine_that_is_there_loads_nothing() {
+    let _serial = serial();
+    super::FORCE_HYBRID.store(true, Ordering::Relaxed);
+    let tiny = Tiny::new();
+    let new = || {
+        let mut e = Engine::new(&Options { lexicon: "TINY".into(), rack_model: RackBelief::Uniform, player: BEST.into(), ..opts(tiny.data()) });
+        e.set_cgp(&tiny_cgp(83)).unwrap();
+        e
+    };
+    let mut e = new();
+    assert!(e.warm_all().is_none());
+    for player in [HYBRID, BEST, HYBRID] {
+        e.player = player.into();
+        assert!(e.warm_all().is_none());
+        assert_eq!(e.ready().unwrap().split(',').next(), Some(HYBRID));
+        assert_eq!(e.builder.started(), 1, "{player}");
+    }
+    let mut e = new();
+    let hold = Hold::builds();
+    assert!(e.warm().is_none());
+    e.player = HYBRID.into();
+    e.start_load();
+    drop(hold);
+    assert!(e.warm_all().is_none());
+    assert_eq!((e.ready().unwrap().split(',').next(), e.builder.started()), (Some(HYBRID), 1));
+}
+
+/// SIU's `go sim` has its ply figures and result tables as long as nobody names
+/// the GPU engine, which has none, also without a `depth`.
+#[test]
+fn a_sim_without_a_depth_keeps_its_tables() {
+    let _serial = serial();
+    super::FORCE_HYBRID.store(true, Ordering::Relaxed);
+    let tiny = Tiny::new();
+    let live = Live::on(Options { lexicon: "TINY".into(), rack_model: RackBelief::Uniform, player: BEST.into(), ..opts(tiny.data()) });
+    let text = answer(&live, 83, "go sim iterations 40 top 3 seed 4");
+    assert!(text.contains("x-crab-player=anytime-analysis") && !text.contains("x-crab-search=") && !text.contains("x-crab-fallback="), "{text}");
+    assert!(text.contains(" ply1score "), "{text}");
+    let best = text.lines().rfind(|l| l.starts_with("bestmove ")).unwrap().split(' ').nth(1).unwrap().to_string();
+    live.send(&format!("result heatmap {best} 1"));
+    live.wait_for("resultok", 1, Duration::from_secs(10));
+    assert!(!live.buf.text().contains("no-result"), "{}", live.buf.text());
+}
+
 /// The record of a load names its steps in order, with times from the turn's
 /// arrival, and those of a build that began before it.
 #[test]
@@ -1732,7 +1974,7 @@ fn the_hybrid_falls_back_without_its_device_or_weights() {
     let klv = Path::new(&dir).join("lexica").join("NWL23.klv2");
     let build = |allow: bool| {
         crate::ALLOW_CPU_FALLBACK.store(allow, Ordering::Relaxed);
-        let b = super::build_player("crab-deep-hybrid", &klv, 1).map(|b| b.1);
+        let b = super::build_player("crab-deep-hybrid", &klv, 1, true).map(|b| b.1);
         crate::ALLOW_CPU_FALLBACK.store(false, Ordering::Relaxed);
         b
     };
@@ -3475,8 +3717,15 @@ fn a_given_last_move_is_used_at_every_number_of_tiles() {
         for (cgp, given) in [(&told, true), (&bare, false)] {
             let position = format!("position cgp {cgp}");
             let model = if given { "x-crab-rackmodel=bayesian:3 " } else { "x-crab-rackmodel=uniform " };
-            // A turn, by its own account of what it dealt.
-            let out = siu_searched(&[&position, "isready", "go auto movetime 1000"]);
+            // A turn, by its own account of what it dealt. One that was held up
+            // on a full machine and answered with its leader has none.
+            let turn = || siu_searched(&[&position, "isready", "go auto movetime 1000"]);
+            let mut out = turn();
+            for _ in 0..4 {
+                if out.contains("x-crab-partial") {
+                    out = turn();
+                }
+            }
             let read = out.contains(" belief=bayesian") || out.contains("draws=rack-belief");
             assert!(read == given && out.contains("draws=every-draw-alike") == (!given && bag <= 7), "{bag} tiles:\n{out}");
             assert!(out.contains(model) && count(&out, &format!("info string {NO_LAST_MOVE} ")) == usize::from(!given), "{bag} tiles:\n{out}");
@@ -3547,6 +3796,42 @@ fn a_last_move_is_missed_only_where_it_would_be_read() {
         }
         assert!(of_type(&msgs, "info").iter().all(|m| m["notice"].is_null()), "{msgs:?}");
     }
+}
+
+/// The default engine is the best one this computer can run, and one that is
+/// named wins over it, in every interface.
+#[test]
+#[ignore = "needs CRAB_TEST_DATA"]
+fn the_default_engine_is_the_best_here_and_a_named_one_wins() {
+    let _serial = serial();
+    let named = |a: &str| options(&a.split_whitespace().map(String::from).collect::<Vec<_>>(), false).unwrap().player;
+    assert_eq!([named(""), named("--engine best"), named("--engine v2"), named("--engine hybrid")], [BEST, BEST, CHAMPION, HYBRID]);
+    let Some(dir) = data_dir() else { return };
+    let auto = Options { player: BEST.into(), ..opts(&dir) };
+    let here = best_engine();
+    assert!(cfg!(feature = "spatial") || here == CHAMPION, "{here}");
+    let mut e = Engine::new(&auto);
+    e.use_lexicon("NWL23").unwrap();
+    let key = e.key(2).unwrap();
+    assert!(e.engine() == here && key.player == here && !key.named);
+    e.player = HYBRID.into();
+    assert!(e.engine() == HYBRID && e.key(2).unwrap().named);
+    let set = |engine: &str| ndjson(&auto, &[&format!(r#"{{"cmd":"set","engine":"{engine}"}}"#)]);
+    for (engine, want) in [(BEST, here), (CHAMPION, CHAMPION), (HYBRID, HYBRID)] {
+        assert_eq!(of_type(&set(engine), "settings")[0]["engine"], want);
+    }
+    let live = Live::on(auto);
+    live.send("siu");
+    live.wait_for("siuok", 1, Duration::from_secs(60));
+    live.send("setoption name X-Crab-Engine value crab-deep-v2");
+    live.send(&format!("position cgp {T7_LM}"));
+    live.send("isready");
+    live.wait_for("readyok", 1, Duration::from_secs(60));
+    live.send("go auto movetime 300");
+    live.wait_for("bestmove", 1, Duration::from_secs(60));
+    let text = live.buf.text();
+    assert!(text.contains("option name X-Crab-Engine type combo default best var best var crab-deep-v2 var crab-deep-hybrid"), "{text}");
+    assert!(text.contains("x-crab-player=crab-deep-v2"), "{text}");
 }
 
 /// t7 after A's TOONS: B kept two tiles and drew five.

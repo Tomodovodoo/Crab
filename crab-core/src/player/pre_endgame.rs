@@ -108,6 +108,13 @@ impl Report {
     pub fn best(&self) -> &Line {
         &self.lines[0]
     }
+
+    /// The search did all it can, every other move is proved lost, and the
+    /// best one is neither proved lost nor proved to save anything.
+    pub fn unsettled(&self) -> bool {
+        let [lo, hi] = self.best().bounds;
+        self.finished && !self.proved && lo == 0. && hi > 0. && self.lines[1..].iter().all(|l| l.bounds[1] == 0.)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1606,8 +1613,9 @@ pub fn solve(kwg: &Kwg, klv: &Klv, view: &View, settings: &Settings<'_>, on_pass
             None => {}
         }
     }
-    // Cut with the last hope open, it ended for want of time.
-    let report = search.report(finished && (!search.proved() || search.settled(search.play())));
+    // Cut with the last hope open, it ended for want of time. Not cut, it could
+    // not settle it.
+    let report = search.report(finished && (!search.proved() || search.settled(search.play()) || !search.over()));
     // Nothing is freed on the caller's clock: up to a million cells, and
     // the job if its threads have gone already.
     let arms = std::mem::take(&mut search.arms);
@@ -1756,6 +1764,7 @@ mod tests {
             let best = &report.lines[0];
             let hope = best.bounds[0] == 0. && best.bounds[1] > 0.;
             assert!(!search.proved() || report.proved != hope);
+            assert_eq!(report.unsettled(), search.proved() && hope);
             let first = report.lines[0].bounds[0];
             assert!(!report.proved || report.lines[1..].iter().all(|l| l.bounds[1] <= first), "{:?}", report.lines);
             (rows.iter().position(|r| r.0 == report.lines[0].action).unwrap(), report.proved)

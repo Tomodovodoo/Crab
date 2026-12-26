@@ -299,7 +299,7 @@ crab selfplay --seed 1 --out game.gcg
 | `--movetime TIME` | `1s` | Time for each move |
 | `--seed N` | from the clock | The order of the tiles in the first game. The next game has N+1 |
 | `--out PATH` | this folder | A `.gcg` file for one game, or a folder |
-| `--engine`, `--vs` | `v2` | Who plays first and second in the first game, `v2` or `hybrid`. They take turns |
+| `--engine`, `--vs` | `best` | Who plays first and second in the first game, `best`, `v2` or `hybrid`. They take turns |
 
 ### `crab check`
 
@@ -360,7 +360,7 @@ and lack a letter, Crab uses the blank by itself.
 | `opp kept\|drawn\|known TILES`, `opp clear` | | [What you know of the other rack](#pinning-the-opponents-tiles) |
 | `stop` | | End an analysis, or make Crab play its move now |
 | `set` | `settings` | Show all settings |
-| `lexicon NAME`, `engine v2\|hybrid`, `threads N`, `time T`, `rule R`, `name N`, `color on\|off` | `set lexicon NAME` ... | Change one, at once |
+| `lexicon NAME`, `engine best\|v2\|hybrid`, `threads N`, `time T`, `rule R`, `name N`, `color on\|off` | `set lexicon NAME` ... | Change one, at once |
 | `set rackmodel M`, `set multipv N`, `set interval MS`, `set tlim S` | `-threads N`, `-tlim S` | Settings for `sim` |
 | `check`, `anagram`, `infer`, `review`, `lexica`, `fetch`, `import`, `leaves`, `doctor`, `setup gpu` | | The same as the [commands](#all-commands) of `crab` |
 | `ready` | `isready` | Load everything now |
@@ -402,7 +402,7 @@ fetches anything.
 | --- | --- | --- |
 | `--lexicon NAME` | `NWL23` | The [word list](#word-lists). For `analyze`, `siu`, `json` and `bot`, the list that a position names goes first |
 | `--threads N` | `1` to `256`. Default: one a core, or all cores but one on processors that run one thread a core. At most 32 | Threads for the search |
-| `--engine ENGINE` | `v2` (default) or `hybrid` | The [CPU engine or the GPU engine](#the-two-engines). The full names `crab-deep-v2` and `crab-deep-hybrid` work too |
+| `--engine ENGINE` | `best` (default; `v2` in `crab json`), `v2` or `hybrid` | The [CPU engine or the GPU engine](#the-two-engines). `best` takes the best one this computer can run. The full names `crab-deep-v2` and `crab-deep-hybrid` work too |
 | `--rack-model MODEL` | `bayesian[:T]` (default, T = 3), `racknet`, `uniform` | How Crab [guesses the opponent's tiles](#opponent-rack-models---rack-model) |
 | `--data DIR` | One or more folders, separated by `;`, in quotes | Look for word lists [here first](#where-crab-looks-for-word-lists) |
 | `--weights FILE` | `crab-net-v1.bin`, which Crab downloads | Another CrabNet file for the GPU engine. Crab does not check it against the published hash |
@@ -521,7 +521,36 @@ helps.
 
 ## The two engines
 
-### `v2` or `crab-deep-v2` (default)
+Unless you name an engine, Crab takes the best one this computer can run: the GPU engine when this is
+a `-cuda` build and the graphics card, NVIDIA's libraries and the network file are there, and else the
+CPU engine. For any word list but NWL23 it is always the CPU engine, because the network of the GPU
+engine was never measured on another one; name `hybrid` to use it there all the same. Crab only
+looks, and fetches nothing for it. One line on stderr says which engine it took:
+
+```text
+crab: the engine is crab-deep-v2, on the processor. The GPU engine is stronger, but its network file is not here: run `crab setup gpu`
+```
+
+An engine that you name always wins: `--engine v2` or `--engine hybrid`, `engine v2` in the console,
+`X-Crab-Engine` in SIU, `"engine"` in JSON. A program that wants what Crab did up to 0.2.2 names
+`crab-deep-v2`. `crab json` plays `crab-deep-v2` unless the program asks for `best`: its protocol
+[promises that](api/ndjson.md#6-compatibility-rules).
+
+The GPU engine needs five to fifteen seconds to load. If you did not name it, a session does not
+wait for it: the CPU engine plays the turns that begin before it is there. In SIU and JSON every
+answer says which engine worked it out, and one notice says when the GPU engine takes over, or that
+it could not be loaded. A game in the console does not say it. `crab bot` cannot say so in its
+replies, so it waits, for the word list that it starts with.
+
+A single command (`analyze`, `sim`, `play`, `selfplay`, `review`) waits for the GPU engine before its
+clock starts. `endgame`, `peg`, and an analysis that the CPU engine does in any case do not wait:
+with fewer than 8 tiles in the bag, with `--plies` or `--max-level`, or in less than 0.4 seconds. A
+script that starts Crab many times names `--engine v2`.
+
+In SIU an analysis (`go sim`) is the CPU engine's unless you name the GPU engine, because only the
+CPU engine has the figures for each ply and the result tables. The turns are the best engine's.
+
+### `v2` or `crab-deep-v2`
 
 This engine runs on the CPU.
 
@@ -547,7 +576,9 @@ what a longer run may still change. How deep it looks depends on the tiles in th
   opponent can have. It stops by itself when the best move is proved. If every other
   move is proved lost, it first solves the draws from which the last one could still win,
   until one is not lost. That last step has no limit, so an analysis without a time limit
-  can go on for minutes there. Until it is over, Crab does not call the move proved.
+  can go on for minutes there. Until it is over, Crab does not call the move proved. Now and
+  then the search cannot settle those draws at all. It then ends with `unsettled` as the
+  reason: the move is the best, but how much it saves is an estimate.
 - **0:** an exact solver finds the best move first and then solves every other legal move, deeper
   in each round. Crab marks a value as exact only when its search finished. `no better` marks a
   move that is proved no better than the first while its own value is still an estimate.
@@ -653,8 +684,8 @@ blank.
 ## The GPU engine
 
 `crab-deep-hybrid` is a second engine, with a neural network. It needs an NVIDIA graphics
-card, a `-cuda` zip, and three NVIDIA libraries that `crab setup gpu` fetches. Start it with
-`--engine hybrid`, or type `engine hybrid` in the console.
+card, a `-cuda` zip, and three NVIDIA libraries that `crab setup gpu` fetches. Once they are there,
+Crab plays with it by itself.
 
 ### `crab setup gpu`
 
@@ -688,15 +719,16 @@ Crab as its engine by setting `zig-engine` in Macondo's `config.yaml` while leav
 other setting untouched.
 
 ```sh
-crab setup macondo          # CPU engine (crab-deep-v2)
-crab setup macondo --gpu    # GPU engine (crab-deep-hybrid)
+crab setup macondo          # the best engine this computer runs
+crab setup macondo --cpu    # always the CPU engine (crab-deep-v2)
+crab setup macondo --gpu    # always the GPU engine (crab-deep-hybrid)
 crab setup macondo --status # show which engine Macondo is configured to use
 crab setup macondo --undo   # switch Macondo back to its own built-in engine
 ```
 
 | Option | Meaning |
 | --- | --- |
-| `--cpu`, `--gpu`, `--engine v2\|hybrid` | Use Crab's CPU (default) or GPU engine. `--gpu` creates a small launcher script in Crab's data folder and requires a `-cuda` build |
+| `--cpu`, `--gpu`, `--engine best\|v2\|hybrid` | Always use Crab's CPU or GPU engine, with a small launcher script in Crab's data folder. `--gpu` requires a `-cuda` build. The default, `best`, takes the best one |
 | `--rack-model MODEL` | Override the opponent rack model (`bayesian[:T]`, `racknet`, `uniform`) |
 | `--undo` | Remove `zig-engine` from Macondo's `config.yaml` and delete Crab's launcher script |
 | `--status` | Print Macondo's config path and currently configured engine |
@@ -782,16 +814,19 @@ missing:
   only the move, so there stderr is the only sign.
 
 - **How a program can see it.** Game turns in SIU carry
-  `x-crab-fallback=no-cuda`, `x-crab-fallback=weights-unavailable` or
-  `x-crab-fallback=gpu-failed`, and JSON names the engine that played. An
+  `x-crab-fallback=no-cuda`, `x-crab-fallback=weights-unavailable`,
+  `x-crab-fallback=gpu-failed` or, in the first seconds of a session,
+  `x-crab-fallback=gpu-loading`, and JSON names the engine that played. An
   analysis in SIU does not always carry that tag, but
   `x-crab-player=anytime-analysis` shows that it ran on the CPU.
 
 Crab does not fall back in these cases:
 
 - A file that you name with `--weights` or `CRAB_SPATIAL_LEAF_MODEL` cannot be
-  read or loaded. Crab stops with exit code `4` or reports
-  `x-crab-weights-unavailable`.
+  read. Crab stops with exit code `4`.
+- Such a file can be read but is no network that Crab can load, and you named the GPU engine. Crab
+  reports `x-crab-weights-unavailable`. If you did not name the engine, the CPU engine goes on, and
+  one line on stderr says so.
 - A match of `crab-arena` loses its GPU. The match ends with an error.
   `--allow-cpu-fallback` only helps when there is no GPU at the start.
 
@@ -824,9 +859,10 @@ If the file is not there, Crab downloads it, checks its length and SHA-256 hash,
 cannot be had, a smaller RackNet inside `crab` takes its place.
 
 A second CrabNet, `crab-net-2-v1.bin` (17.8 MB), is optional. Long analyses with the GPU engine
-use it beside the first. If it is not there, Crab fetches it in the background during the first
-such analysis and uses it from the next one on. You do not have to wait for it, and if it cannot
-be had, Crab goes on with one network. `crab fetch crab-net-2` fetches it now.
+use it beside the first. `crab setup gpu` and `crab fetch crab-net-2` fetch it. If it is not there
+and you named the GPU engine, Crab fetches it in the background during the first such analysis and
+uses it from the next one on. You do not have to wait for it, and without it Crab goes on with one
+network. An engine that Crab chose by itself fetches nothing.
 `CRAB_SECOND_LEAF_MODEL` names another file for it.
 
 | Environment variable | What it does |

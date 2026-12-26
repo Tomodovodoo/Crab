@@ -2,6 +2,7 @@
 running the example in docs/api/library.md."""
 from __future__ import annotations
 
+import json
 import os
 import sys
 import unittest
@@ -40,6 +41,13 @@ class Client(unittest.TestCase):
         self.crab.position(cgp=cgp(ENDGAME))
         b = self.crab.analyse(movetime=10000)
         self.assertEqual(b["phase"], "endgame")
+
+    def test_the_engine_is_the_best_unless_one_is_named(self):
+        # The set below changes nothing if the client has asked for it.
+        self.assertEqual(self.crab.set()["engine"], self.crab.set(engine="best")["engine"])
+        for engine in ["v2", None]:
+            with self.subTest(engine=engine), Crab(exe=crab_bin(), lexicon=LEXICON, engine=engine) as crab:
+                self.assertEqual(crab.set()["engine"], "crab-deep-v2")
 
     def test_errors_raise_with_code(self):
         with self.assertRaises(CrabError) as e:
@@ -154,6 +162,27 @@ class Failures(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             Crab(exe=cmd, timeout=5.0)
         self.assertFalse(alive(self.pid(pidfile)))
+
+    def test_a_stop_reason_of_a_later_crab_is_kept(self):
+        from unittest import mock
+        with Crab(exe=crab_bin(), lexicon=LEXICON) as crab:
+            crab.position(cgp=cgp(ENDGAME))
+            real = crab.analyse(movetime=2000)
+        self.assertIsInstance(real["stop"], str)
+        for word in ["unsettled", "a-word-of-a-later-crab"]:
+            with self.subTest(word=word):
+                cmd, _, _ = self.fake("replay")
+                with mock.patch.dict(os.environ, FAKE_CRAB_REPLY=json.dumps(dict(real, stop=word))):
+                    with Crab(exe=cmd, timeout=30.0) as crab:
+                        got = crab.analyse(movetime=1)
+                        self.assertEqual((got["stop"], got["best"]), (word, real["best"]))
+                        self.assertEqual(crab.isready()["type"], "readyok")
+
+    def test_best_is_not_asked_of_a_crab_that_does_not_know_it(self):
+        # The fake's hello has no version, and it never answers a `set`.
+        cmd, _, _ = self.fake("deaf")
+        with Crab(exe=cmd, timeout=30.0) as crab:
+            self.assertEqual(crab.isready()["type"], "readyok")
 
     def test_malformed_output_and_bad_utf8_reach_the_caller(self):
         from crab_client import TransportError

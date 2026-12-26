@@ -1,7 +1,8 @@
 //! `crab`: the release command line. One binary with five modes:
 //! SIU engine (Macondo front ends), REPL, JSON stream, arena bot, one shot.
 //! Analysis uses `crab_core::player::analysis`; a game turn calls the
-//! champion `crab-deep-v2` unchanged.
+//! session's player: the best engine this computer can run ([`BEST`]) unless
+//! one is named, and `crab-deep-v2` in a JSON session that names none.
 mod clock;
 mod cores;
 pub mod position;
@@ -52,6 +53,39 @@ use lexica::data_roots;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CHAMPION: &str = "crab-deep-v2";
+/// The engine on the GPU.
+pub const HYBRID: &str = "crab-deep-hybrid";
+/// The best engine this computer can run: the default, but for `crab json`,
+/// whose protocol promises crab-deep-v2. An engine that is named wins over it.
+/// For a word list that its network was never measured on, the GPU engine is
+/// not the best one ([`Engine::engine`]).
+pub const BEST: &str = "best";
+const MEASURED: &str = "NWL23";
+
+/// What `best` is here and the line about it, looked for once. Nothing is
+/// fetched or tried on the card for it.
+fn found() -> &'static (&'static str, String) {
+    static FOUND: OnceLock<(&str, String)> = OnceLock::new();
+    FOUND.get_or_init(setup::best_engine)
+}
+
+/// What `best` is here, said in one line on stderr when it is first used: a
+/// program may still name an engine while Crab looks.
+pub fn best_engine() -> &'static str {
+    #[cfg(test)]
+    if FORCE_HYBRID.load(Ordering::Relaxed) {
+        return HYBRID;
+    }
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let (best, line) = found();
+    if !SAID.swap(true, Ordering::Relaxed) {
+        eprintln!("crab: {line}");
+    }
+    best
+}
+
+/// The GPU engine was asked for by name, so its networks may be fetched.
+pub static MAY_FETCH: AtomicBool = AtomicBool::new(false);
 
 /// The word graph and leaves of one lexicon, loaded once.
 pub struct Data {
@@ -189,6 +223,30 @@ pub fn gpu_failure_untold() -> bool {
 }
 static GPU_TOLD: AtomicBool = AtomicBool::new(false);
 
+/// Mark the first answer after the GPU engine that Crab chose by itself has
+/// taken over from crab-deep-v2, or could not be loaded; SIU and NDJSON also
+/// say so in a notice.
+pub const GPU_READY: &str = "x-crab-gpu-ready";
+pub const GPU_NOT_LOADED: &str = "x-crab-gpu-not-loaded";
+
+/// What an answer has yet to say of that load: one of the two, or nothing.
+static LOAD_UNTOLD: Mutex<Option<&'static str>> = Mutex::new(None);
+
+/// The notice for such an answer.
+fn load_notice(mark: &str) -> String {
+    match mark {
+        GPU_READY => format!("{mark} the GPU engine has loaded and takes over from crab-deep-v2"),
+        _ => format!("{mark} the GPU engine could not be loaded: crab-deep-v2 goes on"),
+    }
+}
+
+/// The mark of an answer worked out by `player`, once: of the first by the GPU
+/// engine, or of the first after the load failed.
+pub fn load_untold(player: &(String, String)) -> Option<&'static str> {
+    let mut untold = LOAD_UNTOLD.lock().unwrap_or_else(|p| p.into_inner());
+    untold.take_if(|mark| (*mark == GPU_READY) == (player.0 == HYBRID) && !player.1.contains(LOADING))
+}
+
 /// Who a built player runs as now: once the GPU has failed, the hybrid is
 /// crab-deep-v2.
 fn runs_as(actual: (String, String)) -> (String, String) {
@@ -204,6 +262,11 @@ pub fn turn_notices(trace: &str) -> Vec<String> {
     let mut notices = Vec::new();
     if trace.contains(GPU_FAILED) {
         notices.push(gpu_failed_notice());
+    }
+    for mark in [GPU_READY, GPU_NOT_LOADED] {
+        if trace.contains(mark) {
+            notices.push(load_notice(mark));
+        }
     }
     if trace.contains(BUSY) {
         notices.push(busy_notice());
@@ -402,7 +465,7 @@ impl Search {
         let loading = clock::Prompt::spawn(move || {
             #[cfg(all(test, windows))]
             WAITED_AT.store(clock::priority(), Ordering::Relaxed);
-            let built = builder.wait(&key, Some(end), Some(&stop), false);
+            let built = builder.wait_to_play(&key, Some(end), Some(&stop), false);
             steps::step(match &built {
                 Some(Ok(_)) => "turn: sees the player",
                 Some(Err(_)) => "turn: sees that the build failed",
@@ -663,7 +726,26 @@ pub struct PlayerKey {
     pub klv: PathBuf,
     pub kwg: [u8; 32],
     pub threads: usize,
+    /// The GPU engine was asked for by name: its network is fetched if need
+    /// be, and `isready` waits for it.
+    pub named: bool,
 }
+
+impl PlayerKey {
+    /// The CPU engine that plays while the GPU engine loads, if nobody named
+    /// that one: it takes ten seconds, and crab-deep-v2 less than one.
+    fn stand_in(&self) -> Option<Self> {
+        (self.player == HYBRID && !self.named).then(|| Self { player: CHAMPION.into(), ..self.clone() })
+    }
+
+    /// The same player, whether somebody named it or Crab chose it.
+    fn is_but_for_the_name(&self, other: &Self) -> bool {
+        *self == Self { named: self.named, ..other.clone() }
+    }
+}
+
+/// Who plays while the GPU engine loads, in provenance.
+pub const LOADING: &str = " x-crab-fallback=gpu-loading";
 
 #[derive(Default)]
 struct Builds {
@@ -674,11 +756,59 @@ struct Builds {
     /// after it does not replace its finished player.
     latest: Option<PlayerKey>,
     /// The one finished player (or the build's error): the session's only
-    /// cache. Readers clone it.
+    /// cache, but for `first`. Readers clone it.
     done: Option<(PlayerKey, std::result::Result<Built, String>)>,
+    /// crab-deep-v2 while the GPU engine loads ([`PlayerKey::stand_in`]).
+    first: Option<(PlayerKey, Built)>,
+    /// Somebody was told of it, or played with it: how the load of the other
+    /// ends is said once.
+    relied: bool,
     quit: bool,
     /// Builds started, for tests.
     started: usize,
+}
+
+impl Builds {
+    /// The finished player for `key`.
+    fn built(&self, key: &PlayerKey) -> Option<Built> {
+        match (&self.done, &self.first) {
+            (Some((k, Ok(built))), _) | (_, Some((k, built))) if k == key => Some(built.clone()),
+            (Some((k, Ok(built))), _) if k.is_but_for_the_name(key) && built.1.0 == HYBRID => Some(built.clone()),
+            _ => None,
+        }
+    }
+
+    /// The finished GPU engine is kept under the key it is asked for by now,
+    /// and may fetch its second network if that names it, as after a load.
+    fn keep_as(&mut self, key: &PlayerKey) {
+        if let Some((k, Ok(_))) = &mut self.done
+            && k.is_but_for_the_name(key)
+        {
+            *k = key.clone();
+            MAY_FETCH.store(key.named, Ordering::Relaxed);
+        }
+    }
+
+    /// If the load for `key`, which a stand-in was used for, has ended: the
+    /// next answer says how.
+    fn tell_load(&mut self, key: &PlayerKey) {
+        if let Some((k, Ok((_, actual)))) = &self.done
+            && k == key
+            && key.stand_in().is_some()
+            && std::mem::take(&mut self.relied)
+        {
+            let mark = if actual.0 == HYBRID { GPU_READY } else { GPU_NOT_LOADED };
+            *LOAD_UNTOLD.lock().unwrap_or_else(|p| p.into_inner()) = Some(mark);
+        }
+    }
+
+    /// Who can play for `key` now: its player, or the one that stands in.
+    fn plays(&self, key: &PlayerKey) -> Option<Built> {
+        self.built(key).or_else(|| {
+            let (player, (name, _)) = self.built(&key.stand_in()?)?;
+            Some((player, (name, LOADING.into())))
+        })
+    }
 }
 
 /// One thread builds players, one at a time, newest request first; it is
@@ -704,20 +834,60 @@ impl Builder {
                         return;
                     }
                     let key = b.wanted.take().unwrap();
+                    if b.built(&key).is_some() {
+                        // Named while the same engine was loading unnamed.
+                        b.keep_as(&key);
+                        cv.notify_all();
+                        continue;
+                    }
                     b.building = Some(key.clone());
                     steps::step("builder: takes the request");
                     b.started += 1;
                     key
                 };
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_player(&key.player, &key.klv, key.threads)))
-                    .unwrap_or_else(|p| Err(anyhow!("x-crab-internal {}", panic_text(&*p))))
-                    .map_err(|e| format!("{e:#}"));
+                let build = |key: &PlayerKey| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_player(&key.player, &key.klv, key.threads, key.named)))
+                        .unwrap_or_else(|p| Err(anyhow!("x-crab-internal {}", panic_text(&*p))))
+                        .map_err(|e| format!("{e:#}"))
+                };
+                if let Some(first) = key.stand_in() {
+                    // If it cannot be built, neither can the other, which says why.
+                    let there = lock.lock().expect("builds").built(&first);
+                    let built = there.map_or_else(|| build(&first), Ok);
+                    let mut b = lock.lock().expect("builds");
+                    b.first = built.ok().map(|built| (first, built));
+                    cv.notify_all();
+                    if b.quit || b.latest.as_ref() != Some(&key) {
+                        // Another player is wanted by now.
+                        b.building = None;
+                        continue;
+                    }
+                }
+                #[cfg(test)]
+                hold_builds();
+                let r = build(&key);
                 steps::step(if r.is_ok() { "builder: has the player" } else { "builder: the build failed" });
                 let mut b = lock.lock().expect("builds");
+                // Crab chose the GPU engine by itself: without it, the CPU
+                // engine that stands in plays on.
+                let r = match (r, &b.first) {
+                    (Err(why), Some((first, (player, (name, _))))) if key.stand_in().as_ref() == Some(first) => {
+                        eprintln!("{}", weights_fallback_line(&key.player, &why));
+                        Ok((player.clone(), (name.clone(), " x-crab-fallback=weights-unavailable".into())))
+                    }
+                    (r, _) => r,
+                };
                 b.building = None;
                 let keeps = matches!(&b.done, Some((k, Ok(_))) if b.latest.as_ref() == Some(k));
+                if b.latest.as_ref() == Some(&key) {
+                    b.first = None;
+                }
                 if b.latest.as_ref() == Some(&key) || !keeps {
-                    b.done = Some((key, r));
+                    let latest = b.latest.as_ref() == Some(&key);
+                    b.done = Some((key.clone(), r));
+                    if latest {
+                        b.tell_load(&key);
+                    }
                 }
                 cv.notify_all();
             }
@@ -744,7 +914,13 @@ impl Builder {
         let (lock, cv) = &*self.shared;
         let mut b = lock.lock().expect("builds");
         b.latest = Some(key.clone());
-        let built = matches!(&b.done, Some((k, Ok(_))) if k == key);
+        let built = b.built(key).is_some();
+        if built {
+            b.keep_as(key);
+        }
+        if built && key.player == HYBRID {
+            b.first = None;
+        }
         if built || b.building.as_ref() == Some(key) {
             // Built or being built: anything queued is obsolete.
             b.wanted = None;
@@ -767,10 +943,22 @@ impl Builder {
 
     /// The finished player for `key`, if there is one now.
     fn ready(&self, key: &PlayerKey) -> Option<Built> {
-        match &self.shared.0.lock().expect("builds").done {
-            Some((k, Ok(built))) if k == key => Some(built.clone()),
-            _ => None,
+        self.shared.0.lock().expect("builds").built(key)
+    }
+
+    /// The engine that stands in for the one still loading is used.
+    fn rely(&self, key: &PlayerKey, built: &Built) {
+        if built.1.1 == LOADING {
+            let mut b = self.shared.0.lock().expect("builds");
+            b.relied = true;
+            // Unless that load has ended this moment.
+            b.tell_load(key);
         }
+    }
+
+    /// Who can play a turn for `key` now ([`Builds::plays`]).
+    fn ready_to_play(&self, key: &PlayerKey) -> Option<Built> {
+        self.shared.0.lock().expect("builds").plays(key)
     }
 
     /// Wait for the build of `key` until `deadline` or `stop`: the player,
@@ -778,11 +966,27 @@ impl Builder {
     /// asked for).
     /// `precise`: an answer is due at `deadline` (else it is a report tick).
     fn wait(&self, key: &PlayerKey, deadline: Option<Instant>, stop: Option<&AtomicBool>, precise: bool) -> Option<Result<Built>> {
+        self.wait_for(Builds::built, key, deadline, stop, precise)
+    }
+
+    /// The same for whoever can play a turn for `key` first.
+    fn wait_to_play(&self, key: &PlayerKey, deadline: Option<Instant>, stop: Option<&AtomicBool>, precise: bool) -> Option<Result<Built>> {
+        let built = self.wait_for(Builds::plays, key, deadline, stop, precise);
+        if let Some(Ok(built)) = &built {
+            self.rely(key, built);
+        }
+        built
+    }
+
+    fn wait_for(
+        &self, who: fn(&Builds, &PlayerKey) -> Option<Built>, key: &PlayerKey, deadline: Option<Instant>, stop: Option<&AtomicBool>, precise: bool,
+    ) -> Option<Result<Built>> {
         let (lock, cv) = &*self.shared;
         // What the builds say now: Some(Some(r)) finished, Some(None) no
         // longer asked for, None still building.
-        let state = |b: &Builds| match &b.done {
-            Some((k, r)) if k == key => Some(Some(r.clone().map_err(|e| anyhow!(e)))),
+        let state = |b: &Builds| match (who(b, key), &b.done) {
+            (Some(built), _) => Some(Some(Ok(built))),
+            (_, Some((k, Err(e)))) if k == key => Some(Some(Err(anyhow!(e.clone())))),
             _ if b.building.as_ref() != Some(key) && b.wanted.as_ref() != Some(key) => Some(None),
             _ => None,
         };
@@ -802,13 +1006,18 @@ impl Builder {
 
 impl Drop for Builder {
     fn drop(&mut self) {
-        {
+        let loads = {
             let mut b = self.shared.0.lock().unwrap_or_else(|p| p.into_inner());
             b.quit = true;
             b.wanted = None;
-        }
+            b.building.as_ref().is_some_and(|k| k.stand_in().is_some())
+        };
         self.shared.1.notify_all();
-        if let Some(t) = self.thread.take() {
+        // The GPU engine that nobody asked for by name loads for seconds, and
+        // cannot be told to stop: Crab ends without it.
+        if let Some(t) = self.thread.take()
+            && (cfg!(test) || !loads)
+        {
             let _ = t.join();
         }
     }
@@ -828,9 +1037,13 @@ pub(super) fn runs_hybrid(actual: &(String, String)) -> bool {
 pub(super) static FORCE_HYBRID: AtomicBool = AtomicBool::new(false);
 
 /// Tests only: hold every player build while this is set, as a slow model
-/// load would.
+/// load would, but for crab-deep-v2 where it stands in.
 #[cfg(test)]
 pub(super) static HOLD_BUILDS: AtomicBool = AtomicBool::new(false);
+
+/// Tests only: under [`FORCE_HYBRID`], the GPU engine does not load.
+#[cfg(test)]
+pub(super) static FAIL_LOAD: AtomicBool = AtomicBool::new(false);
 
 /// Tests only: how many builds have entered the hold, so a test can wait
 /// for one to be held instead of guessing with a sleep.
@@ -875,8 +1088,9 @@ fn weights_fallback(player: &str, klv: &Path, threads: usize, why: &str) -> Resu
     Ok((Arc::new(Mutex::new(built)), (actual.player, " x-crab-fallback=weights-unavailable".into())))
 }
 
-fn build_player(player: &str, klv: &Path, threads: usize) -> Result<Built> {
-    #[cfg(test)]
+/// Tests only: see [`HOLD_BUILDS`].
+#[cfg(test)]
+fn hold_builds() {
     if HOLD_BUILDS.load(Ordering::Relaxed) {
         HELD_BUILDS.fetch_add(1, Ordering::Relaxed);
         while HOLD_BUILDS.load(Ordering::Relaxed) {
@@ -884,8 +1098,13 @@ fn build_player(player: &str, klv: &Path, threads: usize) -> Result<Built> {
         }
         steps::step("build: no longer held by the test");
     }
+}
+
+fn build_player(player: &str, klv: &Path, threads: usize, asked: bool) -> Result<Built> {
+    MAY_FETCH.store(asked, Ordering::Relaxed);
     #[cfg(test)]
     if FORCE_HYBRID.load(Ordering::Relaxed) && !crate::crab::gpu_failed() {
+        ensure!(player == CHAMPION || !FAIL_LOAD.load(Ordering::Relaxed), "x-crab-weights-unavailable the net is made to fail");
         let mut built = crate::deep_variant(CHAMPION, klv, threads)?.context("x-crab-internal no champion")?;
         built.outlive_gpu();
         return Ok((Arc::new(Mutex::new(built)), (player.into(), String::new())));
@@ -904,12 +1123,17 @@ fn build_player(player: &str, klv: &Path, threads: usize) -> Result<Built> {
     if device && !explicit {
         // The hybrid's net: verified from the release manifest, downloaded
         // on first use (crab_arena::weights).
-        match crab_arena::weights::resolve("crab-net") {
+        let net = if asked {
+            crab_arena::weights::resolve("crab-net")
+        } else {
+            crab_arena::weights::Store::from_env().and_then(|s| s.find("crab-net")?.context("the file here is damaged: `crab fetch crab-net` replaces it"))
+        };
+        match net {
             Ok(path) => {
-                // SAFETY: no search runs while a player is built (one search
-                // at a time, and turns wait for this build), and the other
-                // threads of ours read the environment only through std::env,
-                // which locks.
+                // SAFETY: no search on the GPU runs while a player is built
+                // (one search at a time, and the CPU's beside it reads no
+                // environment), and the other threads of ours read it only
+                // through std::env, which locks.
                 unsafe { std::env::set_var("CRAB_SPATIAL_LEAF_MODEL", &path) };
                 *RESOLVED.lock().unwrap_or_else(|p| p.into_inner()) = Some(path.into_os_string());
             }
@@ -956,7 +1180,8 @@ fn searched_line(r: &Report, who: &(String, String)) -> String {
         return String::new();
     }
     let failed = if r.stop.is_some() && gpu_failure_untold() { format!("{}\n", gpu_failed_notice()) } else { String::new() };
-    format!("{failed}searched by {}{}\n", searched_by(who), who.1)
+    let load = r.stop.and_then(|_| load_untold(who)).map_or(String::new(), |mark| load_notice(mark) + "\n");
+    format!("{failed}{load}searched by {}{}\n", searched_by(who), who.1)
 }
 
 /// A line under the final table in the text modes, if one is called for.
@@ -970,6 +1195,9 @@ fn tell_json(v: &mut serde_json::Value, r: &Report, pos: &Position, who: &(Strin
     v["search"] = serde_json::json!(searched_by(who));
     v["rack_model"] = serde_json::json!(rack_model_used(pos, model).to_string());
     let mut notices = more;
+    if r.stop.is_some() && let Some(mark) = load_untold(who) {
+        notices.push(load_notice(mark));
+    }
     if r.stop.is_some() && last_move_missing(pos, model) {
         notices.push(no_last_move_notice());
     }
@@ -1184,7 +1412,8 @@ pub struct Engine {
     pub lexicon: String,
     pub threads: usize,
     pub rack_model: RackBelief,
-    /// The player for game turns: crab-deep-v2, or the neural hybrid.
+    /// The player for game turns, as it was asked for: crab-deep-v2, the neural
+    /// hybrid, or `best` ([`Self::engine`]).
     pub player: String,
     pub position: Option<Position>,
     pub game: Vec<Turn>,
@@ -1394,10 +1623,45 @@ impl Engine {
         self.running.is_some()
     }
 
+    /// A new session that looks for its engine already.
+    pub fn looking(opts: &Options) -> Self {
+        let e = Self::new(opts);
+        e.start_engine();
+        e
+    }
+
+    /// The engine that plays: the one asked for, or the best one here, which
+    /// is crab-deep-v2 for every word list but [`MEASURED`].
+    pub fn engine(&self) -> &str {
+        if self.player != BEST {
+            return &self.player;
+        }
+        let lexicon = self.data.as_ref().map_or(&self.lexicon, |d| &d.lexicon);
+        let measured = lexicon == MEASURED;
+        #[cfg(test)]
+        let measured = measured || lexicon == "TINY";
+        if measured {
+            return best_engine();
+        }
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            eprintln!("crab: the engine is {CHAMPION}, on the processor: the GPU engine's network was measured on {MEASURED} only, and the word list is {lexicon}");
+        }
+        CHAMPION
+    }
+
+    /// Look for the best engine on a thread of its own, if none is named, so
+    /// that the first position does not wait for it.
+    pub fn start_engine(&self) {
+        if self.player == BEST {
+            std::thread::spawn(found);
+        }
+    }
+
     /// The key of the session's player for `threads` on the current data.
     fn key(&self, threads: usize) -> Result<PlayerKey> {
         let data = self.data()?;
-        Ok(PlayerKey { player: self.player.clone(), klv: data.klv_path.clone(), kwg: data.kwg.sha256(), threads })
+        Ok(PlayerKey { player: self.engine().into(), named: self.player == HYBRID, klv: data.klv_path.clone(), kwg: data.kwg.sha256(), threads })
     }
 
     /// Build the player the current settings need and wait for it, as UCI
@@ -1407,7 +1671,32 @@ impl Engine {
     /// `position` and `go` sent together after `readyok` find it loaded.
     /// The error when it cannot be read or fetched: `isready` says it, and
     /// answers all the same.
+    ///
+    /// While the GPU engine that nobody named loads, crab-deep-v2 can play and
+    /// that is enough here; see [`Self::warm_all`].
     pub fn warm(&mut self) -> Option<anyhow::Error> {
+        self.warm_for(Builder::wait_to_play)
+    }
+
+    /// What an analysis by a command with one answer needs: the GPU engine only
+    /// where it takes part ([`Self::route`]), else the word list alone.
+    pub fn warm_analysis(&mut self, req: &Request) {
+        let bag = self.position.as_ref().and_then(|p| p.bag().ok());
+        if bag.is_some_and(|n| n >= 8) && !req.classical_only() {
+            self.warm_all();
+        } else if let Some(d) = &self.data {
+            d.kwg.word_map();
+        }
+    }
+
+    /// As [`Self::warm`], for a command with one answer, which has no later turn for the
+    /// GPU engine to play: it waits for that one, before its clock starts.
+    pub fn warm_all(&mut self) -> Option<anyhow::Error> {
+        self.warm_for(Builder::wait)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn warm_for(&mut self, wait: fn(&Builder, &PlayerKey, Option<Instant>, Option<&AtomicBool>, bool) -> Option<Result<Built>>) -> Option<anyhow::Error> {
         let missing = if self.data.is_none() { self.use_lexicon(&self.lexicon.clone()).err() } else { None };
         if let Some(d) = &self.data {
             d.kwg.word_map();
@@ -1415,7 +1704,7 @@ impl Engine {
         if !self.busy() {
             if let Ok(key) = self.key(self.threads) {
                 self.builder.request(&key);
-                let _ = self.builder.wait(&key, None, None, false);
+                let _ = wait(&self.builder, &key, None, None, false);
             }
         }
         missing
@@ -1459,7 +1748,7 @@ impl Engine {
     pub fn ready(&self) -> Option<String> {
         let data = self.data.as_ref()?;
         data.kwg.cached_word_map()?;
-        let (name, tag) = runs_as(self.builder.ready(&self.key(self.threads).ok()?)?.1);
+        let (name, tag) = runs_as(self.builder.ready_to_play(&self.key(self.threads).ok()?)?.1);
         Some(format!("{name}{tag}, {}, {} threads", data.lexicon, self.threads))
     }
 
@@ -1604,12 +1893,14 @@ impl Engine {
     /// Where an analysis goes, without waiting: `None` for the classical
     /// analyser (crab-deep-v2's), else the hybrid's player, built or still
     /// building. The hybrid takes bags 8 and up unless the request is
-    /// `classical_only`; its job waits for a build itself, analysing
+    /// `classical_only`, or may ask for ply figures and result tables (SIU's),
+    /// which the hybrid has none of: there it has to be named. Its job waits
+    /// for a build itself, analysing
     /// classically meanwhile, and goes on so if the player turns out to be
     /// crab-deep-v2 (no usable GPU).
     fn route(&mut self, req: &Request) -> Result<Option<Source>> {
         let pos = self.position()?;
-        if self.player == CHAMPION || pos.bag()? < 8 || req.classical_only() {
+        if pos.bag()? < 8 || req.classical_only() || (req.summaries && self.player == BEST) || self.engine() == CHAMPION {
             return Ok(None);
         }
         let key = self.key(req.threads.unwrap_or(self.threads))?;
@@ -1675,7 +1966,11 @@ impl Engine {
                 bail!(e);
             }
             self.builder.request(&key);
-            Some(self.builder.ready(&key).ok_or_else(|| (self.builder.clone(), key)))
+            let built = self.builder.ready_to_play(&key);
+            if let Some(built) = &built {
+                self.builder.rely(&key, built);
+            }
+            Some(built.ok_or_else(|| (self.builder.clone(), key)))
         };
         let allotted = turn.time.allot(turn.arrived, turn.default_ms, &view);
         let still = self.still(&data, &view);
@@ -1800,6 +2095,11 @@ impl Engine {
                 (_, true) => (ANALYSER.into(), String::new()),
                 _ => runs_as(progress.searcher),
             };
+            if error.is_none()
+                && let Some(mark) = load_untold(&player)
+            {
+                trace += &format!(" {mark}");
+            }
             // A search still running holds the player until it ends, and the
             // next one waits for it.
             orphans.lock().expect("orphans").extend(worker);
@@ -2145,8 +2445,10 @@ pub struct Options {
     pub lexicon: String,
     pub threads: usize,
     pub rack_model: RackBelief,
-    /// `crab-deep-v2` (the default) or `crab-deep-hybrid` (`--engine hybrid`).
+    /// `best` (the default), `crab-deep-v2` or `crab-deep-hybrid`.
     pub player: String,
+    /// The command line says which.
+    pub named: bool,
     pub rest: Vec<String>,
 }
 
@@ -2156,7 +2458,7 @@ pub fn options(args: &[String], own_flags: bool) -> Result<Options> {
     let mut o = Options {
         data: None, lexicon: "NWL23".into(), threads: cores::default_threads(),
         rack_model: RackBelief::searched_default(),
-        player: CHAMPION.into(), rest: Vec::new(),
+        player: BEST.into(), named: false, rest: Vec::new(),
     };
     let mut it = args.iter();
     let value = |it: &mut std::slice::Iter<String>, flag: &str| it.next().cloned().ok_or_else(|| anyhow!("usage {flag} needs a value"));
@@ -2188,10 +2490,12 @@ pub fn options(args: &[String], own_flags: bool) -> Result<Options> {
                 unsafe { std::env::set_var("CRAB_SPATIAL_LEAF_MODEL", &v) };
             }
             "--engine" => {
+                o.named = true;
                 o.player = match value(&mut it, "--engine")?.as_str() {
+                    "best" => BEST.into(),
                     "v2" | "crab-deep-v2" => CHAMPION.into(),
-                    "hybrid" | "crab-deep-hybrid" => "crab-deep-hybrid".into(),
-                    other => bail!("usage --engine takes v2 or hybrid, not {other}"),
+                    "hybrid" | "crab-deep-hybrid" => HYBRID.into(),
+                    other => bail!("usage --engine takes best, v2 or hybrid, not {other}"),
                 }
             }
             _ if own_flags => o.rest.push(a.clone()),
@@ -2296,7 +2600,7 @@ pub fn dispatch(args: &[String]) -> Result<bool> {
     }
     let (mode, rest) = if named { (args[0].as_str(), &args[1..]) } else { ("", args) };
     let opts = options(rest, matches!(mode, "analyze" | "fetch" | "lexica" | "import" | "leaves")).unwrap_or_else(|e| die(e));
-    if opts.player != CHAMPION && opts.lexicon != "NWL23" {
+    if opts.player == HYBRID && opts.lexicon != "NWL23" {
         eprintln!("note: the hybrid's neural weights were trained on NWL23 only");
     }
     let out: Sink = Arc::new(Mutex::new(Box::new(std::io::stdout())));

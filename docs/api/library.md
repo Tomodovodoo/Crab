@@ -53,6 +53,10 @@ prefix as a list). A message of type `error` raises `CrabError` with its
 `code`. It ignores unknown fields, as
 [ndjson.md](ndjson.md#6-compatibility-rules) requires.
 
+- **The engine.** The client asks for `best`, the best engine this computer can run, and
+  `crab.set()["engine"]` says which that is. `Crab(engine="v2")` or
+  `Crab(engine="hybrid")` names one. A Crab before 0.2.3 does not know `best` and plays
+  `crab-deep-v2`.
 - **Routing.** One reader thread reads every message and routes it by id to
   the request that sent it, so requests may overlap: an `isready` or `stop`
   while a `go` or `play` runs loses nothing. `send(cmd, **fields)` returns the

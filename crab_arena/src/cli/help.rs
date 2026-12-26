@@ -205,7 +205,7 @@ set NAME VALUE
 Without a name it shows all settings. Each also works without set: threads 4.
 
   lexicon NWL23      the word list
-  engine v2|hybrid   hybrid needs an NVIDIA graphics card
+  engine ENGINE      best, v2 or hybrid
   threads N          processor threads for the search
   time T             Crab's time for a move in a game without a clock
   rule R             void, single, double, 5 or 10
@@ -223,10 +223,11 @@ lexicon NAME
 It counts from now on, also in the game on the board. Crab fetches a list it
 does not have yet."),
     ("engine", "change the engine", "\
-engine v2 | hybrid
+engine best | v2 | hybrid
 
 v2 runs on the processor. hybrid runs on an NVIDIA graphics card, and plays as
-v2 if it finds none."),
+v2 if it finds none. best, which it is unless you choose, takes the best one
+this computer can run. For other word lists than NWL23 that is v2."),
     ("threads", "how many processor threads to use", "threads N\n\n1 to 256. More than your processor has does not help."),
     ("time", "Crab's time for a move", "time T\n\n  time 10s\n\nFor games without a clock. It counts from Crab's next move."),
     ("rule", "the challenge rule", "\

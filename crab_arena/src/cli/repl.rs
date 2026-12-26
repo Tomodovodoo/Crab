@@ -97,7 +97,7 @@ impl OneShot {
         }
         // A one-shot loads its player, and RackNet V2 when its rack model
         // uses it, before its clock starts.
-        e.warm();
+        e.warm_analysis(&self.req);
         e.resolve_racknet();
         let (json, top, model) = (self.json, self.top, e.rack_model);
         let sink = out.clone();
@@ -147,7 +147,7 @@ pub(super) fn board(pos: &Position) -> String {
 /// Load what a turn needs, if it is not there yet, and say so.
 fn load(e: &mut Engine, out: &Sink) {
     if e.ready().is_none() {
-        emit(out, &format!("loading {}", e.player));
+        emit(out, &format!("loading {}", e.engine()));
         e.warm();
     }
 }
@@ -369,7 +369,7 @@ struct Shell {
 impl Shell {
     fn new(opts: &Options, out: Sink, prompt: bool) -> Self {
         Self {
-            e: Engine::new(opts), out, prompt, color: false, table: Default::default(), seen: 0, trail: Vec::new(), picks: Default::default(),
+            e: Engine::looking(opts), out, prompt, color: false, table: Default::default(), seen: 0, trail: Vec::new(), picks: Default::default(),
             multipv: 8, interval: 1000, tlim: None, name: YOURSELF.into(), think: 5_000, rule: None, asked: None, owed: false, wanted: None,
         }
     }
@@ -1365,7 +1365,7 @@ impl Shell {
     // ---- settings ----
 
     fn set(&mut self, key: &str, value: &str) -> Result<()> {
-        const USE: &str = "set threads N | rackmodel MODEL | multipv N | interval MS | tlim S | lexicon NAME | engine v2|hybrid | time T | rule R | name N | color on|off";
+        const USE: &str = "set threads N | rackmodel MODEL | multipv N | interval MS | tlim S | lexicon NAME | engine best|v2|hybrid | time T | rule R | name N | color on|off";
         ensure!(!value.is_empty(), USE);
         let told = match key {
             "threads" => {
@@ -1400,11 +1400,12 @@ impl Shell {
             }
             "engine" => {
                 self.e.player = match value.to_ascii_lowercase().as_str() {
+                    super::BEST => super::BEST.into(),
                     "v2" | "cpu" | super::CHAMPION => super::CHAMPION.into(),
-                    "hybrid" | "gpu" | "crab-deep-hybrid" => "crab-deep-hybrid".into(),
-                    _ => bail!("engine takes v2 or hybrid, not {value}"),
+                    "hybrid" | "gpu" | super::HYBRID => super::HYBRID.into(),
+                    _ => bail!("engine takes best, v2 or hybrid, not {value}"),
                 };
-                format!("The engine is {}.", self.e.player)
+                format!("The engine is {}.", self.e.engine())
             }
             "time" => {
                 self.think = duration(value, 1000)?;
@@ -1450,7 +1451,7 @@ impl Shell {
         let rule = open_up(&self.table).as_ref().map(|g| g.rule).or(self.rule).unwrap_or(Rule::Void);
         let rows = [
             ("lexicon", self.e.data().map_or(format!("{}, not loaded yet", self.e.lexicon), |d| format!("{}, from {}", d.lexicon, d.dir))),
-            ("engine", self.e.player.clone()),
+            ("engine", self.e.engine().to_string()),
             ("threads", self.e.threads.to_string()),
             ("time", format!("{} for a move of Crab's, in a game without a clock", time_text(self.think))),
             ("rule", format!("{}: {}", rule.name(), rule.told())),
@@ -1519,7 +1520,7 @@ mod tests {
         let paper = Paper::default();
         let opts = Options {
             data: Some(concat!(env!("CARGO_MANIFEST_DIR"), "/../data").into()), lexicon: "ENABLE".into(), threads: 1,
-            rack_model: super::super::RackBelief::Uniform, player: super::super::CHAMPION.into(), rest: Vec::new(),
+            rack_model: super::super::RackBelief::Uniform, player: super::super::CHAMPION.into(), named: true, rest: Vec::new(),
         };
         let lines: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
         serve(Box::new(lines.into_iter()), &opts, Arc::new(Mutex::new(Box::new(paper.clone()))), false).unwrap();

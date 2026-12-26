@@ -44,7 +44,7 @@ They apply to every mode, and may come in any order after the mode.
 | `--lexicon LEX` | `NWL23` | The lexicon for positions that do not name one |
 | `--threads N` | one a core (all but one core where a core runs one thread), at most 32 | 1–256 |
 | `--rack-model MODEL` | `bayesian` (temperature 3) | [Rack models](#rack-models) |
-| `--engine v2\|hybrid` | `v2` | The player: `crab-deep-v2` (CPU), or `crab-deep-hybrid` (a CUDA build and its weights). The full names are accepted too |
+| `--engine best\|v2\|hybrid` | `best`; `v2` in `crab json` | The player: `crab-deep-v2` (CPU), or `crab-deep-hybrid` (a CUDA build and its weights). `best` is the hybrid where it can run at once, without a download, and the word list is NWL23, and else `crab-deep-v2`; one line on stderr says which. The full names are accepted too. Before 0.2.3 the default was `v2` |
 | `--weights FILE` | | The hybrid's weights from this file instead of the store ([Weights](#weights)), as `CRAB_SPATIAL_LEAF_MODEL` names them. A file that is not there or not readable exits 4 at startup, in every mode and with either engine |
 
 `crab analyze` also takes:
@@ -132,7 +132,7 @@ are checked before anything is loaded, so a usage error is always status 2.
 | `CRAB_LEXICON_URL` | Another address with the published `LEX.kwg` and `LEX.klv2` files, `https://` or `file://` |
 | `CRAB_GPU_DIR` | Where `crab setup gpu` puts NVIDIA's libraries, and where Crab looks for them first |
 | `CRAB_SPATIAL_LEAF_MODEL` | A checkpoint file for the hybrid, used instead of the verified release weights. Provenance names it by its SHA-256 prefix (`model=<sha8>`) |
-| `CRAB_SECOND_LEAF_MODEL` | A second checkpoint that long hybrid analyses judge positions with, used instead of `crab-net-2-v1.bin`, which the first long analysis fetches in the background. Without either they use one net |
+| `CRAB_SECOND_LEAF_MODEL` | A second checkpoint that long hybrid analyses judge positions with, used instead of `crab-net-2-v1.bin`, which the first long analysis fetches in the background if the hybrid was named. Without either they use one net |
 | `APPDATA`, `LOCALAPPDATA`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `HOME`, `USERPROFILE` | Where the config file, Crab's own folders, the caches and other programs' word lists are, as each system keeps them |
 
 Other `CRAB_*` variables in the source belong to research commands and tests.
@@ -281,7 +281,8 @@ available (<why>); playing crab-deep-v2 on the CPU instead` once on stderr.
 The exit status stays 0. In SIU a game turn's provenance carries
 `x-crab-player=crab-deep-v2 x-crab-fallback=weights-unavailable` or
 `x-crab-fallback=no-cuda`. A GPU that fails during a session leaves the rest of
-it to `crab-deep-v2` too, tagged `x-crab-fallback=gpu-failed`
+it to `crab-deep-v2` too, tagged `x-crab-fallback=gpu-failed`, and so are the turns that began
+while a GPU engine chosen by `best` was loading, tagged `x-crab-fallback=gpu-loading`
 ([../cli.md](../cli.md#fallback-behaviour)). An analysis is crab-deep-v2's classical analyser
 and reports `x-crab-player=anytime-analysis` without a fallback tag, except
 an analysis that started while the player was still building, which carries

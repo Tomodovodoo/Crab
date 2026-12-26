@@ -659,9 +659,10 @@ mod tests {
         for (i, spread) in [(0, 30), (1, -5), (2, -4)] {
             drawn.take(i, guess(spread));
         }
-        drawn.root((action(1), 0), Found { won: Some(Order::Equal), ..Found::default() });
+        // It stands behind move 0 in the static order.
+        drawn.root((action(2), 0), Found { won: Some(Order::Equal), ..Found::default() });
         let d = drawn.report(None);
-        assert!(d.lines[0].action == action(1) && d.lines[0].win_exact && d.lines[1].spread == 0. && !d.lines[1].win_exact, "{d:?}");
+        assert!(d.lines[0].action == action(2) && d.lines[1].action == action(0) && d.lines[0].win_exact && d.lines[1].spread == 0. && !d.lines[1].win_exact, "{d:?}");
         // The order is by the win first, then the margin.
         assert!(r.lines.windows(2).all(|w| (w[0].win, w[0].spread) >= (w[1].win, w[1].spread)));
     }
@@ -690,7 +691,7 @@ mod tests {
                 let moves = all[..given].iter().map(|c| (c.action, c.score)).collect();
                 let settings = Settings { width: usize::MAX, threads, moves, interval: Duration::from_millis(1), ..Settings::default() };
                 let stop = AtomicBool::new(false);
-                let mut leader = None;
+                let mut top = None;
                 let mut check = |r: &Report| {
                     let first = &r.lines[0];
                     for l in &r.lines {
@@ -704,7 +705,8 @@ mod tests {
                     assert_eq!(r.done, r.lines.iter().all(|l| l.exact));
                     if r.best_proved() {
                         assert!(first.exact);
-                        assert_eq!(*leader.get_or_insert(first.action), first.action, "the proved move stays first");
+                        // Another move as good may take its place once solved.
+                        assert_eq!(*top.get_or_insert(first.spread), first.spread, "what is proved the best stays so");
                     }
                 };
                 let r = analyze(&kwg, &klv, &view, &settings, &limits(&stop), &mut check);

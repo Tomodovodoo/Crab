@@ -1,17 +1,58 @@
 # Benchmarks
 
-This page has six measurements: games of 0.1.0 against Macondo and MAGPIE, games of 0.2.2 against
-Macondo, MAGPIE and 0.1.0, games of 60 seconds a side between Crab 0.2.0 and 0.1.0, fast games between 0.1.1 and 0.1.0, how well Crab guesses the
-opponent's tiles, and the speed test built into `crab`.
+This page has seven measurements: a long match of 0.2.2 against Macondo and MAGPIE, an earlier one of
+0.1.0, a small one of 0.2.2, games of 60 seconds a side between Crab 0.2.0 and 0.1.0, fast games
+between 0.1.1 and 0.1.0, how well Crab guesses the opponent's tiles, and the speed test built into
+`crab`.
 
-**Which version?** Each version plays other moves than the one before it. The long match against
-Macondo and MAGPIE belongs to 0.1.0. [Version 0.2.2](#version-022-against-macondo-magpie-and-010)
-played about 100 games against each of them. For the versions between there are only games against
-an older Crab: [0.2.0 against 0.1.0](#version-020-against-010) and
+**Which version?** Each version plays other moves than the one before it. Two versions have played a
+long match against Macondo and MAGPIE: [0.2.2](#version-022-against-macondo-and-magpie) and
+[0.1.0](#games-against-macondo-and-magpie). For the versions between there are only games against an
+older Crab: [0.2.0 against 0.1.0](#version-020-against-010) and
 [0.1.1 against 0.1.0](#version-011-against-the-older-crab).
 
 Everything was measured on one computer: a Ryzen 9 5900X (12 cores, 24 threads)
 with an RTX 3070 Ti (8 GB), on Windows 10.
+
+## Version 0.2.2 against Macondo and MAGPIE
+
+Version 0.2.2, as it can be downloaded, played 451 deals against each of the two engines, from 24 to
+26 December 2026. It used the GPU engine, `crab-deep-hybrid`. Every deal was played twice with the
+seats swapped, so that is 902 games an opponent. Both opponents got the same deals.
+
+| Opponent | Won / drawn / lost | Score | 95% range | With the luck of the draw taken out | 95% range |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Macondo v1.0.8 | 466 / 4 / 432 | 51.9% | 49.2% to 54.6% | 50.9% | 48.7% to 53.1% |
+| MAGPIE `8abfaab9` | 463 / 6 / 433 | 51.7% | 49.0% to 54.3% | 50.4% | 48.4% to 52.4% |
+| Both together | 929 / 10 / 865 | 51.8% | 49.8% to 53.8% | 50.6% | 49.1% to 52.2% |
+
+**The match does not show which engine is stronger.** Every range includes an even score, by either way
+of counting. Against the two together the range goes from about one point worse to about two points
+better.
+
+- **The rules were fixed before the first game:** the programs, the deals, the end by the clock and
+  not by the score, the figure that decides (the luck of the draw taken out), and that "stronger"
+  needs the whole range to lie above 50%.
+- **How the luck is taken out.** For each draw we ask how good the drawn tiles are on that board: the
+  best plain move they allow, after the best plain move of the other side. We compare that with 1,000
+  other draws from the same bag, and take off 0.68 of the difference. On average this changes nothing;
+  it makes the error smaller. The method was chosen on older games. The simpler method of the match
+  below gives 51.8% (49.4% to 54.2%) against Macondo and 51.2% (49.1% to 53.4%) against MAGPIE.
+- **Settings** as in the match of 0.1.0 [below](#settings): 60 seconds a player for the whole game, 12
+  threads each, one game at a time, NWL23 with MAGPIE's leave table for Crab, and the same programs
+  and strong settings for Macondo and MAGPIE. The computer had nothing else to do, apart from
+  the usual background programs and a few minutes of other work.
+- **How much of the clock.** Crab used 55 seconds a game, Macondo 15 and MAGPIE 28. Our match runner
+  sets the opponents' time for each move, as [below](#settings). Another way of spending their 60
+  seconds could make them stronger. Crab also had the graphics card, which the other two do not use.
+- **Checks.** No game was lost on time and none was played again. A separate program replayed every
+  game. An AI agent that had not run the match then replayed all games with code of its own and did
+  the sums again.
+- **The luck.** Over this match and the one of 0.1.0 together, taking the luck out costs Crab 1.3
+  points (standard error 0.5). We found no fault in the method, and with made-up draws it is right on
+  average, so we take it for luck.
+- **Not to be read from it:** that 0.2.2 is better or worse than 0.1.0. The deals differ, and the two
+  results lie well within each other's error.
 
 ## Games against Macondo and MAGPIE
 
@@ -141,9 +182,9 @@ audit deal-macondo.json "$CRAB_KWG"
 each deal a new name. For the CPU engine, write `crab-deep-v2` instead of
 `crab-deep-hybrid`.
 
-## Version 0.2.2 against Macondo, MAGPIE and 0.1.0
+## A smaller match of version 0.2.2
 
-Version 0.2.2 played with the GPU engine, `crab-deep-hybrid`, and 60 seconds a side for the whole
+Before its release, version 0.2.2 played with the GPU engine, `crab-deep-hybrid`, and 60 seconds a side for the whole
 game. Every deal was played twice with the seats swapped. The 0.1.0 side is the build of the match
 above, `5068980c`.
 
@@ -153,8 +194,8 @@ above, `5068980c`.
 | MAGPIE `8abfaab9` | 50 | 48.0% | 4.9 | 49.6% | 4.0 | 48 / 0 / 52 |
 | Crab 0.1.0 | 49 | 53.1% | 4.9 | 51.1% | 3.9 | 52 / 0 / 46 |
 
-- **This is a small match.** It shows that 0.2.2 is about level with these programs. It does not
-  show which one is stronger. A lead of two points would take about 2,000 games to see.
+- **This is a small match.** The [longer one](#version-022-against-macondo-and-magpie) says more about
+  Macondo and MAGPIE.
 - **Do not set these scores beside those of 0.1.0 above.** Here two games ran at once on one
   computer, with 6 threads for each side and one GPU for both, so Crab's network ran at about
   three quarters of its speed. The match of 0.1.0 had 12 threads a side and the computer to itself.
@@ -305,8 +346,8 @@ shows whether a build computes the same thing as this version.
 crab bench --kwg /path/to/NWL23.kwg --klv /path/to/NWL23.klv2 --threads 6
 ```
 
-| Leave table | Signature of 0.2.2 | Signature of 0.2.0 and 0.2.1 | Signature of 0.1.1 | Signature of 0.1.0 |
-| --- | --- | --- | --- |
+| Leave table | Signature of 0.2.2 and 0.2.3 | Signature of 0.2.0 and 0.2.1 | Signature of 0.1.1 | Signature of 0.1.0 |
+| --- | --- | --- | --- | --- |
 | The `NWL23.klv2` that Crab downloads, also Macondo's (`c9526d6e…`) | `b52f5bbdfd5e6bcd` | `b802f9d8d341650e` | `7bcc722d5658343d` | `829b36e2ad13bfbf` |
 | MAGPIE's `NWL23.klv2` (`8ff8db0d…`) | `cb82d504b7f7fdaa` | `f4c297229a02a4c1` | `394ef06925defdd1` | `425cb223d41d258f` |
 

@@ -1,5 +1,72 @@
 # Changelog
 
+## 0.2.3
+
+### Playing and analysing
+
+- **Crab takes the best engine your computer can run.** Until now the GPU engine had to be asked for
+  with `--engine hybrid`, also after `crab setup gpu`. Now it is used wherever it is ready, one line
+  says which engine it is, and what the GPU engine still lacks if there is a card for it. An engine you
+  name always wins: `--engine v2` is the CPU engine. For other word lists than NWL23 Crab still takes
+  the CPU engine by itself.
+- **If you chose the CPU engine for Macondo with `crab setup macondo --cpu`, run that again.** 0.2.2
+  did not write the choice down, so Macondo now gets the best engine.
+- **A single command waits for the GPU engine**, five to fifteen seconds, if it uses it. Name
+  `--engine v2` in a script that starts Crab many times.
+- **An analysis with 18 or more tiles in the bag compares its moves more fairly.** It looks for
+  better replies in the lines after each move. How many it looked for could depend on how many tiles
+  the move itself used, so the gap between a short and a long move could be out by up to two or three
+  points of win chance, however long the analysis ran. Now every move gets as many. The gaps are
+  truer; it does not find better moves by it. The last stage of a game turn searches replies as
+  before.
+- **A turn with 18 to 21 tiles in the bag uses all of its last stage.** When every move still in
+  question left 14 tiles or fewer, nearly all of that stage went to the leading move alone, and its
+  rivals were hardly looked at any further. The turn was never late and the move never illegal. In
+  our 200 games of 24 December, played again afterwards, that was so in 7 of 198 turns with 15 to 22
+  tiles in the bag. The mended version chose the same moves there.
+
+### For programs that read Crab's analysis
+
+- **`best` is a new name for an engine**: the best one this computer can run. It is the default in
+  SIU, and so in Macondo, also where you set that up before, and in the bot. A program that wants
+  the CPU engine as before sets `X-Crab-Engine` to `crab-deep-v2`. An analysis in SIU stays the CPU
+  engine's, with its figures for each ply and its result tables, unless you name the GPU engine.
+- **`crab json` keeps `crab-deep-v2` as its default.** The commands with `--json` (`analyze`, `sim`,
+  `play`, `review`) use `best` unless you name an engine. In `crab json`, to ask for the best engine, send
+  `{"cmd":"set","engine":"best"}` or start `crab json --engine best`; the `settings`
+  answer says which one it is. The Python client asks for `best` unless you name an engine.
+- **`isready` does not wait for a GPU engine that Crab chose.** It answers as soon as
+  before: the CPU engine plays the first seconds, until the GPU engine has loaded. Every answer names
+  its engine, and a notice says when it changes (`x-crab-gpu-ready`, `x-crab-gpu-not-loaded`). An
+  engine that you name is waited for. **If you play a match, name the engine.**
+- **`unsettled`** is a new reason why an analysis ended, with 1 to 4 tiles in the bag: every other move
+  is proved lost, and the search could not settle what the best one still saves. 0.2.2 gave `stop`
+  there. `go peg` now says `done`, and no longer `movetime`. New reasons can appear: treat one you do
+  not know as "stopped before the end".
+- **Some level numbers of an analysis mean another step than in 0.2.2** (`level` in JSON, `x-crab-level`
+  in SIU, `--max-level`), with 18 to 21 and 26 to 29 tiles in the bag. A run with a highest level set
+  may stop at another step.
+- **`x-crab-stop`** now stands before `depth` in SIU's `info endgame` lines. Its value can be the word
+  `depth`, which Macondo could take for the key.
+
+### Known limits
+
+- With 5 to 7 tiles in the bag, a move that leaves one tile can be shown too high, in one case 41.5%
+  where 27.5% was true.
+- With 5 to 7 tiles in the bag the win chance is too high on average. Over 850 games of 0.2.0 to 0.2.2
+  Crab said 54.6% there and won 48.8%. With more tiles, and with the bag empty, it was right within
+  the error. This version does not change that.
+- Nobody has measured the GPU engine with another word list than NWL23. Crab takes the CPU engine
+  there unless you name the other.
+- An analysis over SIU, so also in Macondo, runs on the CPU engine (`crab-deep-v2`) unless you name
+  the GPU engine. Only the CPU engine has the figures for each ply and the result tables.
+- An analysis of less than 0.4 seconds runs on the CPU engine, also when you name the GPU engine, and
+  its answer does not say so.
+- While the GPU engine loads, an analysis in the console or in JSON with 8 or more tiles in the bag
+  shows only its first quick look. If its time ends before that, the quick look is the answer.
+- If you change the threads or the word list during that load, Crab may be ready only when the load
+  has ended. Set them before the first `isready`.
+
 ## 0.2.2
 
 Crab analyses endgames much faster, uses more of its clock, and no longer forgets the opponent's

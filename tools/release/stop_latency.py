@@ -25,13 +25,14 @@ def main():
     ap.add_argument("crab")
     ap.add_argument("--data", required=True)
     ap.add_argument("--threads", type=int, default=6)
+    ap.add_argument("--engine", default="v2", help="v2 (the CPU engine) or hybrid")
     ap.add_argument("--trials", type=int, default=10)
     ap.add_argument("--after-ms", type=int, default=3000)
     ap.add_argument("--cgp", default=EXAMPLE)
     a = ap.parse_args()
 
     version = subprocess.run([a.crab, "--version"], capture_output=True, text=True).stdout.strip()
-    p = subprocess.Popen([a.crab, "siu", "--threads", str(a.threads), "--data", a.data],
+    p = subprocess.Popen([a.crab, "siu", "--engine", a.engine, "--threads", str(a.threads), "--data", a.data],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
     lines = queue.Queue()
     threading.Thread(target=lambda: [lines.put((time.perf_counter(), l.rstrip())) for l in p.stdout],

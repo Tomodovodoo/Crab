@@ -14,7 +14,7 @@ adds starts with `x-crab-` (`X-Crab-` for options).
 
 ```
 > siu
-< id name Crab 0.2.2
+< id name Crab 0.2.3
 < id author Crab authors
 < id protocol siu 0.3
 < capability gen sim infer endgame peg auto stream stop seed top
@@ -26,7 +26,7 @@ adds starts with `x-crab-` (`X-Crab-` for options).
 < option name LetterDistribution type string default english
 < option name FullRacks type check default true
 < option name X-Crab-RackModel type string default bayesian:3
-< option name X-Crab-Engine type combo default crab-deep-v2 var crab-deep-v2 var crab-deep-hybrid
+< option name X-Crab-Engine type combo default best var best var crab-deep-v2 var crab-deep-hybrid
 < option name X-Crab-Opp-Kept type string default <empty>
 < option name X-Crab-Opp-Drawn type string default <empty>
 < option name X-Crab-Opp-Known type string default <empty>
@@ -45,7 +45,10 @@ data-not-found ...` before `readyok`.
 **Loading and `isready`.** `position` reads the word lists before it answers,
 then builds the player in the background, so the reader stays free. `isready`
 waits for the player the current settings need, keyed by engine, leave file
-and threads, and answers `readyok` when it is loaded. Sent before any
+and threads, and answers `readyok` when it is loaded. The GPU engine takes five
+to fifteen seconds. If your program did not name it but `best` chose it, `isready`
+does not wait for it: crab-deep-v2 plays until it has loaded, with
+`x-crab-fallback=gpu-loading` in the provenance. Name it, and `isready` waits. Sent before any
 `position`, it first reads the session's word lists (the `Lexicon` option),
 so a `position` and `go` sent together after `readyok` find them loaded. As in
 UCI, a host should send `isready` after the first `position` of a game, and
@@ -113,7 +116,7 @@ pre-endgame ([Results](#results)).
 | `EndgameHash` | 1–65536 declared | Any value is accepted, unchecked. Crab sizes its own tables, so a value gets `info string ignored option endgamehash` |
 | `FullRacks` | `true`, `false` (also `1`/`0`, `on`/`off`, `yes`/`no`) | Macondo's option: the opponent holds a full rack of unknown tiles, which is always Crab's model. A false value gets `info string ignored option fullracks`; any other spelling gets `bad-option` |
 | `X-Crab-RackModel` | `uniform`, `bayesian`, `bayesian:<T>`, `racknet` | How sampled worlds deal the opponent's rack ([cli.md](cli.md#rack-models)). `<T>` is a plain decimal (`3`, `0.5`, `.5`); any other spelling, such as `1e2`, `+3` or `3.`, gets `bad-option` and leaves the setting unchanged. `racknet` is the learned rack model. Crab downloads its V2 file on first use and has a small V1 model built in. Both need NWL23 as Crab downloads it, or the NWL23 files of Macondo or MAGPIE |
-| `X-Crab-Engine` | `crab-deep-v2`, `crab-deep-hybrid` (also `v2`/`cpu`, `hybrid`/`gpu`) | The player for `go auto` and for analysis at bag 8 and above. Declared as a `combo` option for hosts with an engine-option UI. The hybrid needs a CUDA build and its verified weights |
+| `X-Crab-Engine` | `best` (the default), `crab-deep-v2`, `crab-deep-hybrid` (also `v2`/`cpu`, `hybrid`/`gpu`) | The player for `go auto`, and for analysis at bag 8 and above where the hybrid is named. `best` is the hybrid where it can run at once, without a download, and the word list is NWL23, and else crab-deep-v2; the provenance names it, and one line on stderr. Before 0.2.3 the default was `crab-deep-v2`: set that if your program needs it. Declared as a `combo` option for hosts with an engine-option UI. The hybrid needs a CUDA build and its verified weights |
 | `X-Crab-Opp-Kept`, `X-Crab-Opp-Drawn`, `X-Crab-Opp-Known` | up to seven tiles, `A`–`Z` in any case and `?`, `.` or `_` for a blank | Pin tiles of the opponent's rack: kept through their last move, drawn after it, or held either way ([cli.md](cli.md#opponent-tiles)). They need a position (`no-position` otherwise) and apply to it; a new `position` clears all three. An empty value or `<empty>` unpins. Pins that do not fit get `bad-position opponent-pins: …` and change nothing. While the bag holds tiles, `go sim` and `go auto` on a position with known opponent tiles write `info string x-crab-opp-rack <display>` after `info string x-crab-known-opponent-tiles conditioned: …`. `go gen` writes neither line, `go infer` refuses the position with `cannot-infer opponent-tiles-known`, and `go endgame` (an empty bag) shows nothing |
 
 These options are accepted with `info string ignored option <name>`, so that
@@ -213,9 +216,9 @@ differ, as the last rows say.
 | A game turn (`go auto` with only `movetime` or a game clock, or no limit) | The `X-Crab-Engine` player. With the CGP naming opponent tiles and tiles in the bag, the classical analyser plays the turn, dealing those tiles in every world |
 | `go endgame`, and any analysis at bag 0 | The classical endgame search |
 | An analysis at bags 1–7 | The classical analyser |
-| An analysis at bag 8 or more, `X-Crab-Engine crab-deep-v2` | The classical analyser |
+| An analysis at bag 8 or more, `X-Crab-Engine best` or `crab-deep-v2` | The classical analyser, with its `ply<k>` keys and its tables for `result` |
 | An analysis at bag 8 or more, `X-Crab-Engine crab-deep-hybrid` | The hybrid (`x-crab-search=crab-deep-hybrid`), opened by the classical analyser. It takes every limit, `only`, `also`, `candidates` and known opponent tiles |
-| The same with `depth`, or with a `movetime` under 400 | The classical analyser, with `info string ignored X-Crab-Engine` |
+| The same with `depth`, or with a `movetime` under 400 | The classical analyser, with `info string ignored X-Crab-Engine` if the hybrid was named |
 | The hybrid selected, its player still building | The classical analyser, until the build is done. If the time or `stop` comes first, its table is the answer |
 | The hybrid selected, its build resolving to `crab-deep-v2` (no usable GPU) | The classical analyser goes on to the end |
 
@@ -244,7 +247,7 @@ Any other parameter refuses the `go` with `info string error bad-go
 Every search writes one provenance line:
 
 ```
-info string provenance engine=Crab/<version> leaves=<klv2 file> winpct=crab-nwl23-logistic lexicon=<LEX> x-crab-rackmodel=<model> x-crab-player=<player> [model=<sha256 prefix>] [x-crab-fallback=weights-unavailable|no-cuda|gpu-failed]
+info string provenance engine=Crab/<version> leaves=<klv2 file> winpct=crab-nwl23-logistic lexicon=<LEX> x-crab-rackmodel=<model> x-crab-player=<player> [model=<sha256 prefix>] [x-crab-fallback=weights-unavailable|no-cuda|gpu-failed|gpu-loading]
 ```
 
 An analysis (`go gen`, `go sim`, `go endgame`, and `go auto` with
@@ -271,6 +274,7 @@ seven tiles, nothing was kept, so every unseen tile is equally likely and
 | Any answer that is only the best static move | `x-crab-player=static-fallback`; the trace says why ([auto](#output)) |
 | A game turn with `X-Crab-Engine crab-deep-hybrid` but without its weights, or without a CUDA device | `x-crab-player=crab-deep-v2 x-crab-fallback=weights-unavailable` or `x-crab-fallback=no-cuda`: crab-deep-v2 played on the CPU, and the session goes on |
 | An analysis with `X-Crab-Engine crab-deep-hybrid` but without its weights or a CUDA device | `x-crab-player=anytime-analysis`, with no `x-crab-search` and no fallback tag: crab-deep-v2's analyser is the classical one. An analysis that started while the player was still building names it when it ends, and only that answer carries the tag: `x-crab-player=anytime-analysis x-crab-fallback=no-cuda` (or `weights-unavailable`) |
+| A game turn with `X-Crab-Engine best` that began while the GPU engine was loading | `x-crab-player=crab-deep-v2 x-crab-fallback=gpu-loading`: crab-deep-v2 played the whole turn, and the GPU engine plays from the first turn after it has loaded |
 | A game turn with `X-Crab-Engine crab-deep-hybrid` in or after which the GPU failed | `x-crab-player=crab-deep-v2 x-crab-fallback=gpu-failed`: crab-deep-v2 took the time that was left, and plays until Crab is restarted |
 | A hybrid analysis during which the GPU failed | A second provenance line in the final answer, `x-crab-player=anytime-analysis x-crab-fallback=gpu-failed`: the classical analyser took the time that was left. If it had not yet valued its leader on 512 worlds, the hybrid's last table is the answer, under the hybrid's name. Later analyses carry no tag |
 | A hybrid analysis that ended before the hybrid's first wave | A second provenance line, `x-crab-player=anytime-analysis`: the table is the classical opening's |
@@ -296,7 +300,7 @@ every `x-crab-interval`, then once more after the status line:
 ```
 info progress time <ms> nodes <n> nps <n> iters <n> wp <x> eq <x> best <m> x-crab-moves <n> x-crab-plies <n> x-crab-replies <n> x-crab-deals <n> x-crab-level <k> [x-crab-nodecap <n>]
 info sim move <m> score <n> leave <tiles> wp <x> wpse <x> eq <x> eqse <x> x-crab-spread <x> iters <n> x-crab-gapse <x> x-crab-level <k> [x-crab-unvalued 1] [endgames <n> x-crab-endgamesproved <n>] [x-crab-winexact 1] [x-crab-spreadexact 1] [ply<k>score <x> ply<k>sd <x> ply<k>bingo <x> ply<k>iters <n> ...]
-info sim status <iterations|movetime|threshold|stop|exact> iters <n> rollouts <n> time <ms> threads <n> x-crab-level <k>
+info sim status <iterations|movetime|threshold|stop|exact|depth|unsettled|error> iters <n> rollouts <n> time <ms> threads <n> x-crab-level <k>
 ```
 
 | Key | Meaning |
@@ -343,7 +347,7 @@ From level 1 on the hybrid writes no `ply<k>` keys, and keeps no summary for
 best <m>`, then after each level
 
 ```
-info endgame [rank <k>] depth <d> [x-crab-stop <reason>] move <m> spread <n> exact <0|1> nodes <n> time <ms> x-crab-field <all|partial> x-crab-ranking <proved|partial> [x-crab-winexact 1] [x-crab-spreadexact 1] line <m> ...
+info endgame [rank <k>] [x-crab-stop <reason>] depth <d> move <m> spread <n> exact <0|1> nodes <n> time <ms> x-crab-field <all|partial> x-crab-ranking <proved|partial> [x-crab-winexact 1] [x-crab-spreadexact 1] line <m> ...
 ```
 
 With `top` above 1 or with `also`, ranked lines follow the best one.
@@ -356,7 +360,7 @@ With `top` above 1 or with `also`, ranked lines follow the best one.
 | `x-crab-field all` | Every legal move is in the list and has been searched |
 | `x-crab-winexact 1`, `x-crab-spreadexact 1` | The win, draw or loss of the move is proved; its spread is solved. The first can come before the second, and `exact 1` stands for both. Added in 0.2.2 |
 | `x-crab-ranking proved` | The first line is proved the best of all legal moves. Another line with `exact 0` is then no better, and its `spread` an estimate. `partial` means the first is only the best so far: a proved win if there is one, else the highest `spread` |
-| `x-crab-stop` | On the last lines, why the search ended: `exact`, `movetime`, `stop`, `depth` or `error` |
+| `x-crab-stop` | On the last lines, why the search ended: `exact`, `movetime`, `stop`, `depth` or `error`. New reasons can appear, here and in `info sim status`: take one you do not know as "stopped before the end" |
 
 **auto.** A game turn writes `info string mode <sim|endgame>` and its notes
 when it starts. At its end it writes the provenance line, `info string trace
@@ -384,6 +388,12 @@ A GPU failure is not a failed turn: crab-deep-v2 finishes the search on the
 time that is left. The first answer after it, a turn or an analysis, adds
 `info string x-crab-gpu-failed …`, and that turn's trace ends with
 `x-crab-gpu-failed`.
+
+Where `best` chose the GPU engine and crab-deep-v2 played until it had loaded, the
+first answer that the GPU engine works out adds `info string x-crab-gpu-ready …`. If it
+could not be loaded, the next answer adds `info string x-crab-gpu-not-loaded …`, and
+crab-deep-v2 goes on with `x-crab-fallback=weights-unavailable`. A turn's trace ends with
+the same word.
 
 Under a rack model that reads the last move, a last move no drawn rack
 could have played leaves no posterior. This happens with a phony that

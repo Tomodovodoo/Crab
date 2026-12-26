@@ -189,7 +189,7 @@ class ExitCodes(unittest.TestCase):
         cache = str(Path(ISOLATED.name) / "home")
         env = {"CRAB_OFFLINE": "1", "CRAB_WEIGHTS_DIR": empty, "CRAB_SPATIAL_LEAF_MODEL": None,
                "LOCALAPPDATA": cache, "XDG_CACHE_HOME": cache}
-        r = run("analyze", "--engine", "hybrid", "--cgp", cgp(MIDGAME), "--movetime", "100", env=env, **isolated())
+        r = run("analyze", "--engine", "hybrid", "--cgp", cgp(MIDGAME), "--movetime", "1000", env=env, **isolated())
         self.assertEqual(r.returncode, OK, r.stderr)
         self.assertIn("playing crab-deep-v2 on the CPU instead", r.stderr)
         env = dict(env, CRAB_SPATIAL_LEAF_MODEL=os.path.join(empty, "missing.bin"))

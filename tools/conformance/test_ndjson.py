@@ -96,6 +96,12 @@ class Session(unittest.TestCase):
         for c in ["isready", "set", "position", "gen", "go", "play", "stop", "quit"]:
             self.assertIn(c, h["commands"])
 
+    def test_no_engine_named_is_crab_deep_v2_and_settings_say_the_best(self):
+        # ndjson.md, section 6: the default stays within version 1.
+        self.assertEqual(self.j.ask({"cmd": "set"}, "settings")["engine"], "crab-deep-v2")
+        self.assertIn(self.j.ask({"cmd": "set", "engine": "best"}, "settings")["engine"], self.j.hello["engines"])
+        self.assertEqual(self.j.ask({"cmd": "set", "engine": "crab-deep-v2"}, "settings")["engine"], "crab-deep-v2")
+
     def test_isready(self):
         self.assertEqual(self.j.ask({"cmd": "isready"}, "readyok")["type"], "readyok")
 

@@ -1335,6 +1335,7 @@ pub(super) mod tests {
                             // proved, and is the best all the same (below).
                             let hope = r.best().bounds[0] == 0. && r.best().bounds[1] > 0. && r.lines[1..].iter().all(|l| l.bounds[1] == 0.);
                             assert!(r.proved != hope || r.lines.len() == 1, "position {at}: proved {}, last hope {hope}", r.proved);
+                            assert!(r.finished && r.unsettled() != r.proved, "position {at}: finished {}, unsettled {}", r.finished, r.unsettled());
                             for l in &r.lines {
                                 let exact = sums.iter().find(|s| s.0 == l.action).unwrap().1 as f64 / mass as f64;
                                 assert!(l.bounds[0] - 1e-9 <= exact && exact <= l.bounds[1] + 1e-9, "position {at}: {l:?} is worth {exact}");

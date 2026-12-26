@@ -1,6 +1,6 @@
 //! One world of an analysis: a root move played on, and what better play
 //! would change in it.
-use super::{Care, FEW, MIDGAME_PLIES, Rule, SEVEN, cap, ending, first_care, mix};
+use super::{Care, FEW, MIDGAME_PLIES, Rule, SEVEN, Searched, cap, ending, mix};
 use crate::{
     Rack,
     belief::{self, LastMove, LeaveModel, Seen, multiset, racknet},
@@ -49,11 +49,11 @@ pub(super) struct Outcome {
 
 /// Static moves (20 to 45 us each) that take as long as one endgame node.
 const NODE: f64 = 0.4;
-/// A searched reply is no better than the static one with eight to fourteen
-/// tiles in the bag (late_mid's own levels, 55 replies, 22 December 2026). So
-/// replies are searched above the one and up to the other.
-const SEARCHED: usize = 14;
-const LATE: usize = 7;
+/// A line's first replies are searched, as many as [`Searched`] says for the
+/// root, and those from this many tiles down, by [`Rule::Late`]. In between a
+/// light search gains 0.3 to 0.5 points of 100 on the static reply, as it does
+/// with 15 to 29 tiles left (57 recorded positions, 24 December 2026).
+pub(super) const LATE: usize = 7;
 
 /// Match points static equity promises each move: `margin` is the mover's
 /// lead, `equity` each move's score plus leave. Over 192 recorded roots the
@@ -217,6 +217,14 @@ fn less(a: Value, b: Value) -> Value {
     (a.0 - b.0, a.1 - b.1)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Replies this thread has searched.
+    static SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// And how often it left one to [`Rule::Late`].
+    static CUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// One worker at one world.
 pub(super) struct Player<'a, 't> {
     pub kwg: &'a Kwg,
@@ -227,6 +235,7 @@ pub(super) struct Player<'a, 't> {
     pub plies: usize,
     /// Tiles in the bag at the root.
     pub bag: usize,
+    pub replies: Searched,
     /// The root mover's kept tiles as its opponent may read them.
     pub guess: Option<&'a Guess>,
     /// Every rollout played is counted here at once, so that a long world
@@ -384,6 +393,17 @@ impl Player<'_, '_> {
         Some(less(on, stopped?))
     }
 
+    /// Whether no level of searched replies has a say here: the game is over,
+    /// or too few tiles are left. In an analysis [`Rule::Late`] searches this
+    /// reply then, but with other care and more noise, so [`Searched`] keeps
+    /// such lines rare.
+    fn others(&self, line: &Line<'_>) -> bool {
+        let few = line.s.bag.len() <= self.replies.left;
+        #[cfg(test)]
+        CUT.set(CUT.get() + usize::from(!line.s.terminal && few));
+        line.s.terminal || few
+    }
+
     /// What it changes that reply number `ply` is searched and the others are
     /// static. Nothing in the worlds where the search picks the static move.
     fn one_reply(&mut self, mut line: Line<'_>, ply: usize, care: &Care, mut rng: Rng, seed: u64) -> Option<Value> {
@@ -394,7 +414,7 @@ impl Player<'_, '_> {
             let row = self.best(&line);
             self.play(&mut line, row, &mut rng);
         }
-        if line.s.terminal || line.s.bag.len() <= SEARCHED {
+        if self.others(&line) {
             return Some((0., 0.));
         }
         let rows = self.search(&line, care, self.guess.filter(|_| ply == 1))?;
@@ -435,9 +455,9 @@ impl Player<'_, '_> {
         let before = if n > 1 {
             self.searched(line.clone(), n - 1, rng.clone(), seed)?
         } else {
-            let (care, replies) = first_care(self.bag);
+            let Searched { care, first, .. } = self.replies;
             let mut sum = (0., 0.);
-            for ply in 1..=replies {
+            for ply in 1..=first {
                 let one = self.one_reply(line.clone(), ply, &care, rng.clone(), seed)?;
                 sum = (sum.0 + one.0, sum.1 + one.1);
             }
@@ -452,11 +472,10 @@ impl Player<'_, '_> {
     /// the whole gain, and hardly noisier than one reply: a line in which
     /// both players part from the static moves never stands against another.
     fn searched(&mut self, mut line: Line<'_>, n: usize, mut rng: Rng, seed: u64) -> Option<Value> {
-        let (care, replies) = first_care(self.bag);
-        let (care, replies) = (care.doubled(n), replies + 2 * (n - 1));
+        let care = self.replies.care.doubled(n);
         let mut sum = (0., 0.);
-        for ply in 1..=replies {
-            if line.s.terminal || line.s.bag.len() <= SEARCHED {
+        for ply in 1..=self.replies.count(n) {
+            if self.others(&line) {
                 break;
             }
             let rows = self.search(&line, &care, self.guess.filter(|_| ply == 1))?;
@@ -557,6 +576,8 @@ impl Player<'_, '_> {
     /// their results shrunk towards static equity as far as so few deals can
     /// be trusted.
     fn search(&mut self, from: &Line<'_>, care: &Care, guess: Option<&Guess>) -> Option<[(Action, i32); 2]> {
+        #[cfg(test)]
+        SEARCHES.set(SEARCHES.get() + 1);
         let s = &from.s;
         let (mut view, bag, whole) = (s.reply_view(), s.bag.len(), care.ahead == usize::MAX);
         self.cost += 3.;
@@ -748,7 +769,7 @@ fn deal_with(unseen: &Rack, kept: Rack, held: usize, rng: &mut Rng) -> (Rack, Dr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::player::analysis::{cap, schedule, tests::{b15, data, midgame}};
+    use crate::player::analysis::{cap, schedule, tests::{b15, data, midgame, view_of}};
 
     /// In one world the levels add up to the value of the last one's line, at
     /// every number of tiles from fourteen down: none leaves a part of the
@@ -768,10 +789,10 @@ mod tests {
                 if line.s.terminal || bag == 0 {
                     break;
                 }
-                let mut rules = schedule(bag);
+                let mut rules = schedule(bag, false);
                 rules.truncate(rules.iter().position(|&r| r == Rule::Ending(1)).unwrap() + 1);
                 if let Rule::Plies(plies) = rules[0] && bag <= 14 {
-                    let mut p = Player { kwg: &kwg, klv: &klv, until, plies, bag, guess: None, rolls: &AtomicU64::new(0), cost: 0., table: None };
+                    let mut p = Player { kwg: &kwg, klv: &klv, until, plies, bag, replies: Searched::of(bag, false), guess: None, rolls: &AtomicU64::new(0), cost: 0., table: None };
                     let stream = Rng::new(seed ^ 77);
                     let sum = rules.iter().map(|&rule| p.world(line.s.clone(), line.leaves, stream.clone(), None, rule, seed).unwrap()).fold((0., 0.), |a, o| (a.0 + o.mp, a.1 + o.spread));
                     let (mut last, mut rng) = (line.clone(), stream);
@@ -803,7 +824,7 @@ mod tests {
             assert!(Statics::fits(&view));
             let (prepared, statics) = (Prepared::new(&kwg, &view.board), Statics::new(&view));
             let mut table = Table::new(&kwg, &klv, &view, &prepared, &statics);
-            let mut rules = schedule(bag);
+            let mut rules = schedule(bag, false);
             rules.truncate(rules.iter().position(|&r| r == Rule::Ending(1)).unwrap() + 1);
             for seed in 0..3 {
                 let mut rng = Rng::new(seed);
@@ -815,7 +836,7 @@ mod tests {
                 for &rule in &rules {
                     let [plain, tabled] = [None, Some(&mut table)].map(|table| {
                         let mut p = Player {
-                            kwg: &kwg, klv: &klv, until, plies: MIDGAME_PLIES, bag, guess: None, rolls: &AtomicU64::new(0), cost: 0., table,
+                            kwg: &kwg, klv: &klv, until, plies: MIDGAME_PLIES, bag, replies: Searched::of(bag, false), guess: None, rolls: &AtomicU64::new(0), cost: 0., table,
                         };
                         p.start(c.action);
                         let o = p.world(line.s.clone(), line.leaves, rng.clone(), None, rule, seed).unwrap();
@@ -832,6 +853,70 @@ mod tests {
             view = s.reply_view();
         }
         assert!(seen.len() >= 3 && seen.iter().any(|&b| (8..15).contains(&b)), "{seen:?}");
+    }
+
+    /// In an analysis all moves of a root are judged against as many searched
+    /// replies, even in number: from 18 tiles one of three tiles leaves fifteen
+    /// in the bag and one of four leaves fourteen, and that decides nothing. In
+    /// every level that searches them, one at a time or in a row.
+    #[test]
+    #[ignore = "requires CRAB_KWG and CRAB_KLV"]
+    fn every_root_move_meets_as_many_searched_replies() {
+        for bag in 1..=86 {
+            let r = Searched::of(bag, false);
+            let counts: Vec<usize> = (0..=6).map(|n| r.count(n)).collect();
+            assert!(counts[0] == r.first && counts[1] == r.first && counts.is_sorted() && counts.iter().all(|n| n % 2 == 0), "bag {bag}: {counts:?}");
+            assert_eq!(r.first, match bag { ..18 => 0, ..30 => 2, _ => 4 }, "bag {bag}");
+            // Four tiles a move leave more than seven for the last one.
+            assert!(r.most == 0 || bag - 4 * r.most > LATE || bag < 22, "bag {bag}: {r:?}");
+        }
+        let (kwg, klv) = data();
+        let bag_of = |v: &View| count(&v.unseen) - v.opponent_rack_size;
+        // 18 tiles in the bag, from a recorded game; 56; and 22 to 29 of the same game.
+        let late = view_of("15/2R12/2I3BEET5/2G1OVERWISE3/2AUK5C4/2T4GACH4/2O3JOW1NAY2/PANTY2DETOX3/2I7Z4/9OE4/3VITRAINS4/QUAI5O5/O2DEFUSES5/P14/H14", "AFILNR?", [336, 373]);
+        let mut between = midgame();
+        while bag_of(&between) > 29 {
+            let mut rng = Rng::new(3);
+            let (theirs, drawn) = deal_uniform(&tiles(&between.unseen), between.opponent_rack_size, &mut rng);
+            let mut s = root(&kwg, &between, between.board, Prepared::new(&kwg, &between.board), theirs, drawn.own_ends());
+            let row = crate::player::best(&kwg, &klv, &s);
+            s.play(row.0, row.1, &mut rng);
+            between = s.reply_view();
+        }
+        assert!((22..=29).contains(&bag_of(&between)), "{} tiles", bag_of(&between));
+        let stop = AtomicBool::new(false);
+        let until = Until { stop: &stop, home: &stop, deadline: Instant::now() + std::time::Duration::from_secs(600) };
+        for view in [late, between, midgame()] {
+            let (bag, prepared) = (bag_of(&view), Prepared::new(&kwg, &view.board));
+            let all = crate::player::shortlist(&kwg, &klv, &view, usize::MAX >> 1);
+            // The best placement of each number of tiles.
+            let moves: Vec<_> = (2..=7).filter_map(|n| all.iter().find(|c| matches!(c.action, Action::Place(_)) && count(&c.action.consumed()) == n)).collect();
+            assert!(moves.len() >= 3, "bag {bag}, {} moves", moves.len());
+            for rule in schedule(bag, false) {
+                let replies = Searched::of(bag, false);
+                let due = match rule {
+                    Rule::Reply { .. } => 1,
+                    // Its own care and the one before it.
+                    Rule::Replies(n @ 1..=2) => replies.count(n) + replies.count(n - 1),
+                    _ => continue,
+                };
+                for seed in 0..3 {
+                    let (theirs, drawn) = deal_uniform(&tiles(&view.unseen), view.opponent_rack_size, &mut Rng::new(seed));
+                    for c in &moves {
+                        let mut line = Line::new(root(&kwg, &view, view.board, prepared.clone(), theirs, drawn.own_ends()), [[0; 27]; 2], 0);
+                        line.play((c.action, c.score), &mut Rng::new(seed));
+                        let mut p = Player { kwg: &kwg, klv: &klv, until, plies: MIDGAME_PLIES, bag, replies, guess: None, rolls: &AtomicU64::new(0), cost: 0., table: None };
+                        SEARCHES.set(0);
+                        CUT.set(0);
+                        p.world(line.s, line.leaves, Rng::new(seed ^ 5), None, rule, seed).unwrap();
+                        let (searched, cut) = (SEARCHES.get(), CUT.get());
+                        let what = format!("bag {bag}, {rule:?}, seed {seed}, {} tiles played: {searched} of {due} searched, {cut} left to the last tiles", count(&c.action.consumed()));
+                        // Only from 18 to 21 tiles does a line come to them.
+                        assert!(if cut == 0 { searched == due } else { searched < due && bag < 22 }, "{what}");
+                    }
+                }
+            }
+        }
     }
 
     /// The levels that search one reply each and those that search them all
@@ -853,9 +938,9 @@ mod tests {
                 line.play(row, &mut rng);
             }
             let bag = line.s.bag.len();
-            let mut p = Player { kwg: &kwg, klv: &klv, until, plies: MIDGAME_PLIES, bag, guess: None, rolls: &AtomicU64::new(0), cost: 0., table: None };
+            let mut p = Player { kwg: &kwg, klv: &klv, until, plies: MIDGAME_PLIES, bag, replies: Searched::of(bag, false), guess: None, rolls: &AtomicU64::new(0), cost: 0., table: None };
             let mut sum = 0.;
-            for rule in schedule(bag).into_iter().filter(|r| matches!(r, Rule::Reply { .. } | Rule::Replies(1 | 2))) {
+            for rule in schedule(bag, false).into_iter().filter(|r| matches!(r, Rule::Reply { .. } | Rule::Replies(1 | 2))) {
                 sum += p.world(line.s.clone(), line.leaves, rng.clone(), None, rule, seed).unwrap().mp;
             }
             let whole = p.searched(line, 2, rng.clone(), seed).unwrap().0;

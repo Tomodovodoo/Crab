@@ -61,13 +61,15 @@ def ignored(lines: list[str]) -> set[str]:
 class Session:
     """A crab SIU session after the handshake and a Macondo-style setup."""
 
-    def __init__(self, macondo: bool = True):
+    def __init__(self, macondo: bool = True, engine: str | None = None):
         self.e = Crab("siu")
         self.e.send("siu")
         self.handshake = self.e.read_until(lambda l: l == "siuok")
         if macondo:
             for name, value in [("Threads", "4"), ("EndgameHash", "256"), ("FullRacks", "true")]:
                 self.e.send(f"setoption name {name} value {value}")
+        if engine:
+            self.e.send(f"setoption name X-Crab-Engine value {engine}")
         self.e.send(f"setoption name Lexicon value {LEXICON}")
         self.e.send("isready")
         self.setup = self.e.read_until(lambda l: l == "readyok")
@@ -163,6 +165,18 @@ class Handshake(unittest.TestCase):
             prov = next(l for l in got if l.startswith("info string provenance "))
             self.assertIn(f"x-crab-rackmodel={model}", prov.split())
         s.close()
+
+    def test_the_engine_is_said_when_it_is_used(self):
+        # siu.md, Options: one line on stderr says what `best` is, and none
+        # where the program names an engine.
+        for engine, lines in [("best", 1), ("crab-deep-v2", 0)]:
+            with self.subTest(engine=engine):
+                s = Session(macondo=False, engine=engine)
+                s.position(PINNED)
+                self.assertTrue(is_bestmove(s.go("auto movetime 300")[-1]))
+                s.close()
+                said = [l for l in s.e.stderr if l.startswith("crab: the engine is ")]
+                self.assertEqual(len(said), lines, s.e.stderr)
 
     def test_unknown_option_is_bad_option(self):
         s = Session(macondo=False)
@@ -284,10 +298,12 @@ class Searches(unittest.TestCase):
             self.assertEqual(pairs["x-crab-field"], "all")
             self.assertEqual(pairs["exact"], "1")
         # Macondo looks at every word, not every second one, and keeps what
-        # follows the last `exact`: a reason of that name must come before it.
+        # follows the last `exact` or `depth`: the reason, which may be either
+        # word, must come before both keys.
         words = [l for l in got if l.startswith("info endgame ")][-1].split(" line ")[0].split()
         after = [b for a, b in zip(words, words[1:]) if a == "exact"]
         self.assertEqual(after[-1], pairs["exact"], words)
+        self.assertLess(words.index("x-crab-stop"), words.index("depth"), words)
 
     def test_no_worlds_at_an_empty_bag(self):
         self.s.position(ENDGAME)

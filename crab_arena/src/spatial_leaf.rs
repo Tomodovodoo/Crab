@@ -331,7 +331,9 @@ fn second_net(batch: usize) -> Option<Slots<LeafSlots>> {
             None => crab_arena::weights::Store::from_env()?.find("crab-net-2")?,
         };
         let Some(path) = path else {
-            crab_arena::weights::fetch_quietly("crab-net-2");
+            if crate::cli::MAY_FETCH.load(Relaxed) {
+                crab_arena::weights::fetch_quietly("crab-net-2");
+            }
             return Ok(None);
         };
         let model = crab_arena::weights::load_model(&path, "the second net", |p| LeafCritic::load(p, Precision::F16).map_err(anyhow::Error::msg))?;

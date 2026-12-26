@@ -26,6 +26,12 @@ The full descriptions of the protocols and formats are in
 | **Quackle 1.1** | No. Its engine is built in (no external engine plugin) | GCG (`crab review game.gcg`) |
 | **cross-tables.com** | No. It is a web site | GCG (`crab review game.gcg`) |
 
+**If you play a match with Crab, name the engine**: `--engine v2` or `--engine hybrid` on the
+command line, `X-Crab-Engine` in SIU, `"engine"` in JSON. Started by hand, Crab takes the best engine
+it can run; a program that names none gets the engine its protocol promises: the best one in SIU,
+`crab-deep-v2` in JSON. The best one may change from the CPU engine to the GPU engine during the
+first turns.
+
 ## Macondo 1.0
 
 [Macondo](https://github.com/domino14/macondo) is a Scrabble program with a
@@ -80,16 +86,24 @@ quotes). To go back: `setconfig zig-engine ""` and unset `MACONDO_ZIG_ENGINE`.
 ### Use the GPU engine in Macondo
 
 With the `-cuda` download and the [CUDA libraries](cli.md#cuda-runtime-libraries)
-(`crab setup gpu`), run:
+(`crab setup gpu`), Crab plays its moves in Macondo with the GPU engine by itself, if the
+word list is NWL23. Simulations stay with the CPU engine, because only that one has the table for
+each ply, the heat map, and the tile and play counts.
+
+You can also have the GPU engine simulate:
 
 ```sh
 crab setup macondo --gpu
 ```
 
+This has a price: a simulation for which Macondo sends no number of plies, such as a plain `sim` in
+its shell, then goes to the GPU engine, and the table for each ply, the heat map and the counts are
+missing. With a number of plies (`sim -plies 2`) the CPU engine still simulates, with all of them.
+
 (Or `setup macondo gpu` in the console.) That creates a small launcher script in
 Crab's data folder running `crab siu --engine hybrid` and points Macondo's
 `zig-engine` at it. Restart Macondo to switch; `crab setup macondo --cpu`
-switches back to Crab's CPU engine, and `crab setup macondo --undo` returns to
+does the same for Crab's CPU engine, and `crab setup macondo --undo` returns to
 Macondo's own engine. If something is missing at run time, Crab says so on
 stderr and plays its CPU engine.
 
@@ -108,7 +122,7 @@ are in [api/siu.md](api/siu.md#options).
 | --- | --- |
 | Load a CGP or GCG, list moves (`gen`) | Works |
 | Simulate (`sim`), with win chance, equity and iterations | Works |
-| Details of a simulation: table for each ply, heat map, tile and play counts | Works |
+| Details of a simulation: table for each ply, heat map, tile and play counts | Works. After `crab setup macondo --gpu` only if you give a number of plies |
 | Guess the opponent's tiles (`infer`), and simulate with that guess | Works |
 | Pre-endgame (`peg`), 1 to 7 tiles in the bag | Works. It says how many tile orders it looked at, and for how many the result is proved |
 | Endgame (`endgame`), empty bag | Works |
@@ -233,7 +247,7 @@ with Crab(lexicon="NWL23", threads=6) as crab:
 ```
 
 - `Crab(...)` also takes `exe="/path/to/crab"`, `data`, `engine` (`"v2"` or
-  `"hybrid"`) and `timeout`, the longest wait for a message in seconds (120).
+  `"hybrid"`; the default is `"best"`, the best engine this computer can run) and `timeout`, the longest wait for a message in seconds (120).
 - An error from Crab raises `CrabError`. If Crab stops, the client raises
   `TransportError`. The last lines that Crab wrote to stderr are in
   `crab.stderr`.

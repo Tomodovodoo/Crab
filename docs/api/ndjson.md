@@ -44,7 +44,7 @@ silently ignored it.
 When it starts, Crab writes `hello` before it reads anything:
 
 ```json
-{"type":"hello","protocol_version":1,"engine":"crab","version":"0.2.2","champion":"crab-deep-v2","lexicon":"NWL23","engines":["crab-deep-v2","crab-deep-hybrid"],"commands":["isready","set","position","gen","go","play","stop","quit"]}
+{"type":"hello","protocol_version":1,"engine":"crab","version":"0.2.3","champion":"crab-deep-v2","lexicon":"NWL23","engines":["crab-deep-v2","crab-deep-hybrid"],"commands":["isready","set","position","gen","go","play","stop","quit"]}
 ```
 
 `crab json` loads no word lists before `hello`. A lexicon is loaded the first
@@ -65,7 +65,9 @@ are served and any other command gets `busy`.
 `{"cmd":"isready"}` → `{"type":"readyok"}`, after every earlier line has
 been processed. While a search runs it is answered at once. Otherwise it
 first loads the game player the settings need (keyed by `engine`, leave file
-and `threads`), as UCI engines load on `isready`; sent before any
+and `threads`), as UCI engines load on `isready`. It does not wait for a GPU engine
+that `best` chose: `crab-deep-v2` plays until that one has loaded, and `turn` names who
+played. Sent before any
 `position`, it also reads the session's word lists, and fetches them if need be. A host should send
 it after the first `position` of a game, and after changing `engine`, before
 a clocked `play`: a `play` whose time runs out while the player is
@@ -93,7 +95,7 @@ Every field is optional. The reply is `settings`, the full current settings:
 | --- | --- |
 | `threads` | integer 1–256 |
 | `rack_model` | `bayesian` (the default) or `bayesian:<T>` with T > 0 (3 when it is left out), `racknet`, `uniform`. T is a plain decimal (`3`, `0.5`, `.5`), never `1e2`, `+3` or `3.` |
-| `engine` | `crab-deep-v2` (the default) or `crab-deep-hybrid` |
+| `engine` | `crab-deep-v2` (the default), `crab-deep-hybrid` or, since 0.2.3, `best`: the best engine this computer can run ([cli.md](../cli.md#the-two-engines)), which is `crab-deep-v2` for every word list but NWL23. `engine` in `settings` names the one it is. `crab json --engine best` asks for it from the start |
 | `lexicon` | a lexicon code whose `.kwg` and `.klv2` Crab can find or fetch ([cli.md](cli.md#word-lists)) |
 
 An invalid value gets `bad-option`, and nothing is changed. `racknet` is in
@@ -210,7 +212,7 @@ line is exact.
 | `complete_field` | boolean | Every legal move is among the moves ranked (not only a shortlist) |
 | `best_proved` | boolean | `best` is proved the best of all legal moves. With `complete_field` it is true whenever `done` is. At an empty bag it comes sooner, and the search goes on for the values of the other moves. Otherwise `best` is only the best of the moves valued so far |
 | `rack_approximate` | boolean | The worlds come from pinned rack-model splits, and at least one split's mass was estimated by importance sampling or fell back instead of being summed exactly. False without pins |
-| `stop` | string or null | `null` in `info`. In `bestmove`, why it ended: `movetime`, `iterations`, `threshold`, `stop`, `exact` (proved; at bags 1–4 perhaps only for the read of the opponent's last move, when `best_proved` is false), `depth` (a search held to `max_level` finished its last level; at an empty bag its `pv` is that level's line, not a proof unless `best_proved`), or `error` (the search failed: the one line is the best static move, unvalued, and no `error` message is written). New values may be added |
+| `stop` | string or null | `null` in `info`. In `bestmove`, why it ended: `movetime`, `iterations`, `threshold`, `stop`, `exact` (proved; at bags 1–4 perhaps only for the read of the opponent's last move, when `best_proved` is false), `depth` (a search held to `max_level` finished its last level; at an empty bag its `pv` is that level's line, not a proof unless `best_proved`), `unsettled` (bags 1–4: every other move is proved lost, and the search could not settle whether the best one is), or `error` (the search failed: the one line is the best static move, unvalued, and no `error` message is written). New values may be added |
 | `best` | SIU move | `lines[0].move` |
 | `lines` | array | The best `top` moves, best first, then any `also` moves not among them |
 
@@ -310,6 +312,11 @@ and plays until Crab is restarted: `engine` is `crab-deep-v2` on every later
 turn, and the first `turn` or `bestmove` after the failure carries a
 `"notice"` starting `x-crab-gpu-failed`. This is not a failed turn.
 
+Where `best` chose the GPU engine and `crab-deep-v2` played until it had loaded, the first
+`turn` or `bestmove` that the GPU engine works out carries a notice starting
+`x-crab-gpu-ready`. If it could not be loaded, the next one carries a notice starting
+`x-crab-gpu-not-loaded`, and `crab-deep-v2` goes on.
+
 If the turn search fails, Crab writes an `error` with code `turn-failed`,
 then a `turn` with the search's leader so far or, before there is one, with
 `"engine":"static-fallback"` and `"fallback":true` holding the best static
@@ -379,8 +386,8 @@ After an error the session goes on: no error ends it.
 - add fields to any message it writes;
 - add message types;
 - add error codes, `phase` values and `stop` values;
-- add optional request fields and commands. A client must check `hello`
-  (`version`, `commands`) before it uses one.
+- add optional request fields, values that a request field takes, and commands. A client
+  must check `hello` (`version`, `commands`) before it uses one.
 
 Any other change raises the version: removing or renaming a field, message,
 command or code; changing a field's type, unit or meaning; changing a
@@ -388,7 +395,8 @@ default; or making an optional request field required.
 
 Clients must ignore fields and message types they do not know, treat an
 unknown error code as a failure of the request that caused it, and treat an
-unknown `phase` or `stop` as an opaque string. A Crab release that speaks a
+unknown `phase` as an opaque string. New `stop` reasons can appear: treat one you do
+not know as "stopped before the end". A Crab release that speaks a
 new version keeps version 1 available for at least one minor release behind
 `crab json --protocol-version 1`. That flag arrives with version 2. Version 1
 is the only version today.

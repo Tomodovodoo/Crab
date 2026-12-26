@@ -57,7 +57,7 @@ impl<'a> Deeper<'a> {
     /// rollouts with static replies, or a better value of the same.
     pub fn new(kwg: &'a Kwg, klv: &'a Klv, view: &'a View, moves: &[(Action, i32)], deals: Deals<'a>, seed: u64) -> Self {
         let settings = Settings {
-            moves: moves.to_vec(), widen: false, multipv: 1, seed, sampler: deals.sampler, weigher: deals.weigher, gate: deals.gate, ..Settings::default()
+            moves: moves.to_vec(), turn: true, widen: false, multipv: 1, seed, sampler: deals.sampler, weigher: deals.weigher, gate: deals.gate, ..Settings::default()
         };
         let field = super::field(kwg, klv, view, &settings);
         Self { run: Run::new(kwg, klv, view, settings, field, false, Instant::now()) }

@@ -1,6 +1,6 @@
 [package]
 name = "crab-core"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -46,3 +46,7 @@ required-features = ["joint-leaf"]
 [[example]]
 name = "control_worlds"
 required-features = ["joint-leaf"]
+
+# The tests search whole positions: without this they take half an hour on a hosted runner.
+[profile.dev]
+opt-level = 2

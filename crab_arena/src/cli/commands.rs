@@ -153,7 +153,7 @@ of the console's `new` command. With a position, Crab's move is printed:
   --movetime TIME           time for each move: 10s, 1m (1s)
   --seed N                  the tiles of the first game; the next has N+1 (from the clock)
   --out PATH                a .gcg file for one game, or a folder (this one)
-  --engine v2|hybrid, --vs v2|hybrid
+  --engine ENGINE, --vs ENGINE
                             who plays first and second in the first game; they take turns
 @shared",
         example: "crab selfplay --seed 1 --out game.gcg",
@@ -193,8 +193,8 @@ Exit code 3: a word list could not be had; 4: a network file.",
     Page { name: "doctor", line: "what is installed, what is missing, and what repairs it", usage: "crab doctor [--json]", options: "", example: "crab doctor" },
     Page {
         name: "setup", line: "set up NVIDIA libraries (setup gpu) or Macondo 1.0 integration (setup macondo)",
-        usage: "crab setup gpu [--yes] [--from DIR]\n       crab setup macondo [--cpu | --gpu | --engine v2|hybrid] [--rack-model MODEL] [--undo | --status] [--config FILE]",
-        options: "setup gpu:\n  --yes                 accept NVIDIA's terms without being asked, for scripts\n  --from DIR            take NVIDIA's packages from a folder instead of the network\nsetup macondo:\n  --cpu, --gpu          use Crab's CPU (default) or GPU engine in Macondo 1.0\n  --engine v2|hybrid    choose the engine explicitly\n  --rack-model MODEL    override the rack model (bayesian[:T], racknet, uniform)\n  --undo                switch Macondo back to its own built-in engine\n  --status              show which engine Macondo is configured to use\n  --config FILE         use another Macondo config.yaml path",
+        usage: "crab setup gpu [--yes] [--from DIR]\n       crab setup macondo [--cpu | --gpu | --engine best|v2|hybrid] [--rack-model MODEL] [--undo | --status] [--config FILE]",
+        options: "setup gpu:\n  --yes                 accept NVIDIA's terms without being asked, for scripts\n  --from DIR            take NVIDIA's packages from a folder instead of the network\nsetup macondo:\n  --cpu, --gpu          always use Crab's CPU or GPU engine in Macondo 1.0\n  --engine best|v2|hybrid\n                        the same by name; best, the best one this computer\n                        can run, is what you get unless you choose\n  --rack-model MODEL    override the rack model (bayesian[:T], racknet, uniform)\n  --undo                switch Macondo back to its own built-in engine\n  --status              show which engine Macondo is configured to use\n  --config FILE         use another Macondo config.yaml path",
         example: "crab setup macondo",
     },
     Page { name: "", line: "For other programs", usage: "", options: "", example: "" },
@@ -238,7 +238,9 @@ crab help COMMAND shows its options and an example, for instance: crab help revi
 Options of every command and of the console:
   --lexicon NAME            the word list: NWL23 unless given
   --threads N               one a core unless given
-  --engine v2|hybrid        hybrid: the neural engine, on an NVIDIA GPU
+  --engine best|v2|hybrid   best: hybrid, the neural engine on an NVIDIA GPU, where it
+                            runs and the word list is NWL23, else v2 on the processor
+                            (best unless given; `crab json`: v2)
   --rack-model bayesian[:T]|racknet|uniform
                             how the opponent's tiles are guessed: bayesian also weighs
                             their last move
@@ -452,7 +454,7 @@ pub fn run(args: &[String]) -> bool {
     let out: Sink = Arc::new(std::sync::Mutex::new(Box::new(std::io::stdout())));
     super::allow_fallback(first);
     let ran = super::options(&args[1..], true).and_then(|o| {
-        if o.player != super::CHAMPION && o.lexicon != "NWL23" {
+        if o.player == super::HYBRID && o.lexicon != "NWL23" {
             eprintln!("note: the hybrid's neural weights were trained on NWL23 only");
         }
         // Only a lexicon given here wins over the position's own.
@@ -693,7 +695,7 @@ fn analysis(name: &'static str, opts: &Options, args: &[String], out: &Sink) -> 
     let data = e.data()?;
     let also = req.also.iter().map(|m| pos.find_move(m, &data.kwg).map(|x| x.0)).collect::<Result<Vec<_>>>()?;
     // Everything is loaded before the clock starts.
-    e.warm();
+    e.warm_analysis(&req);
     e.resolve_racknet();
     on_interrupt();
     req.start = Instant::now();
@@ -1002,7 +1004,7 @@ fn play_command(opts: &Options, args: &[String], out: &Sink) -> Result<i32> {
     load(&mut e, &line)?;
     let pos = e.position()?.clone();
     pos.whole_rack()?;
-    e.warm();
+    e.warm_all();
     e.resolve_racknet();
     on_interrupt();
     let turn = TurnRequest { time, default_ms: 5_000, arrived: Instant::now(), seed, threads: None, rack_model: None, conditional: true };
@@ -1053,16 +1055,16 @@ fn selfplay_command(opts: &Options, args: &[String], out: &Sink) -> Result<i32> 
     }
     let mut engines = vec![Engine::new(opts)];
     if let Some(rival) = line.text("--vs") {
-        let rival = super::options(&["--engine".into(), rival.into()], false).map_err(|_| anyhow!("usage --vs takes v2 or hybrid, not {rival}"))?;
+        let rival = super::options(&["--engine".into(), rival.into()], false).map_err(|_| anyhow!("usage --vs takes best, v2 or hybrid, not {rival}"))?;
         engines.push(Engine::new(&Options { player: rival.player, ..opts.clone() }));
     }
     let json = line.has("--json");
     for e in &mut engines {
         e.use_lexicon(&opts.lexicon)?;
-        e.warm();
+        e.warm_all();
         e.resolve_racknet();
     }
-    let label = |i: usize| engines[i % engines.len()].player.clone();
+    let label = |i: usize| engines[i % engines.len()].engine().to_string();
     let players = [label(0), label(1)];
     // Match points of the first and the second engine.
     let mut points = [0f64; 2];
@@ -1333,7 +1335,7 @@ pub fn review(e: &mut Engine, r: &Review, out: &Sink, stop: &AtomicBool) -> Resu
     }
     // Loaded before the first turn's clock starts.
     e.position = Some(game[wanted[0]].before.clone());
-    e.warm();
+    e.warm_all();
     e.resolve_racknet();
     let mut done: Vec<Judged> = Vec::new();
     let mut finished = true;

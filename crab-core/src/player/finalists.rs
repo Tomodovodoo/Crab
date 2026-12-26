@@ -434,6 +434,23 @@ mod tests {
         assert!(from.elapsed() > time - Duration::from_millis(100), "{:?}, {lines:?}", from.elapsed());
     }
 
+    /// Two bingos with 18 to 21 tiles in the bag: both leave fourteen or
+    /// fewer, so the first searched reply is never due and that level has
+    /// nothing to do. It once cost nothing, was the best buy for ever, and
+    /// only the leader got more worlds.
+    #[test]
+    #[ignore = "requires CRAB_KWG and CRAB_KLV"]
+    fn a_level_with_nothing_to_do_does_not_starve_the_rival() {
+        let (kwg, klv) = data();
+        let (view, seed) = roots("mid").remove(3);
+        let (field, mut candidates, standing) = handed(&kwg, &klv, &view, 2);
+        let bag = count(&view.unseen) - view.opponent_rack_size;
+        assert!((18..=21).contains(&bag) && field[..2].iter().all(|a| bag - count(&a.consumed()) <= 14), "{bag} tiles");
+        let far = Instant::now() + Duration::from_secs(3600);
+        let worlds: Vec<u64> = finish(&kwg, &klv, &view, &field, &mut candidates, &standing, None, seed, 4, far, Some(18)).iter().map(|l| l.worlds).collect();
+        assert!(2 * worlds[1] > worlds[0], "{worlds:?}");
+    }
+
     /// The system may stop the thread that brings the news anywhere: here one
     /// that does nothing else, faster than the caller reads. As in the crew's
     /// own test, a round in which the caller is still inside the allocator

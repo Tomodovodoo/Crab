@@ -85,15 +85,15 @@ pub fn siu(r: &Report, pos: &Position, pick: &dyn Fn(&Line, usize) -> bool) -> S
     s
 }
 
-/// `info endgame [rank <k>] depth <d> [x-crab-stop <reason>] move <m> spread <n> exact <0|1> nodes <n> time <ms> x-crab-field <all|partial> x-crab-ranking <proved|partial> line ...`.
+/// `info endgame [rank <k>] [x-crab-stop <reason>] depth <d> move <m> spread <n> exact <0|1> nodes <n> time <ms> x-crab-field <all|partial> x-crab-ranking <proved|partial> line ...`.
 /// `spread` is the change in the mover's spread from now to the game's end
 /// and `depth` the plies this move's deepest finished search reached (0:
 /// none finished, and `spread` is the static fallback). `exact 1` says this
 /// move's own value is proved. `x-crab-field all` says every legal move is
 /// in the list and was searched; `x-crab-ranking proved` that the first line
 /// is the best of all legal moves, whether or not the others are solved.
-/// The reason may be the word `exact`, and Macondo takes the last `exact` for
-/// the key, so the key comes after it.
+/// The reason may be the word `exact` or `depth`, and Macondo takes the last
+/// such word for the key, so both keys come after it.
 fn endgame_line(l: &Line, r: &Report, pos: &Position, rank: Option<usize>) -> String {
     let mut line = siu_move(l.action, &pos.board);
     let rest = pv_text(l, pos);
@@ -102,9 +102,9 @@ fn endgame_line(l: &Line, r: &Report, pos: &Position, rank: Option<usize>) -> St
     }
     let all = r.complete_field && r.lines.iter().all(|l| l.worlds > 0);
     format!(
-        "info endgame {}depth {}{} move {} spread {} exact {} nodes {} time {} x-crab-field {} x-crab-ranking {}{} line {}\n",
+        "info endgame {}{}depth {} move {} spread {} exact {} nodes {} time {} x-crab-field {} x-crab-ranking {}{} line {}\n",
         rank.map_or(String::new(), |k| format!("rank {k} ")),
-        depth(l), r.stop.map_or(String::new(), |why| format!(" x-crab-stop {why}")), siu_move(l.action, &pos.board), (l.spread - spread_now(pos)).round() as i64, u8::from(l.exact), r.nodes,
+        r.stop.map_or(String::new(), |why| format!("x-crab-stop {why} ")), depth(l), siu_move(l.action, &pos.board), (l.spread - spread_now(pos)).round() as i64, u8::from(l.exact), r.nodes,
         r.elapsed.as_millis(), if all { "all" } else { "partial" }, if ranking_proved(r) { "proved" } else { "partial" },
         marks(l), line
     )

@@ -24,9 +24,10 @@ pub(super) fn run_on(lines: Lines, opts: &Options, out: Sink) -> Result<()> {
     e.use_lexicon(&opts.lexicon)?;
     // The bot has no handshake and its runner times every row: RackNet V2,
     // when the rack model uses it, resolves before the first request, and
-    // the player is built.
+    // the player is built: also a GPU engine that Crab chose by itself, since
+    // a reply here cannot say that another engine worked it out.
     e.resolve_racknet();
-    e.warm();
+    e.warm_all();
     if let Some(who) = e.ready() {
         eprintln!("crab: ready: {who}");
     }

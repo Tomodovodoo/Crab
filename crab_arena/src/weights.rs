@@ -187,6 +187,15 @@ impl Store {
         Ok(None)
     }
 
+    /// Whether a copy of the right size is here. Its hash is checked when it is
+    /// loaded ([`Self::find`]).
+    pub fn here(&self, name: &str) -> bool {
+        self.manifest.published(name).is_ok_and(|p| {
+            let whole = |path: PathBuf| fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == p.bytes);
+            self.dirs().any(|d| whole(d.join(p.file)) || legacy_names(name).any(|old| whole(d.join(old))))
+        })
+    }
+
     /// Copies under an earlier name that are not the listed file, each with
     /// what to do about it.
     fn stale(&self, name: &str) -> Result<Vec<String>> {

@@ -262,6 +262,32 @@ def engine_copy(tmp: Path) -> str:
     return str(dst)
 
 
+# Crab with another word where a search says why it ended, as a later Crab may
+# have one: Macondo has to read the lines all the same.
+LATER_CRAB = """#!{python}
+import re, subprocess, sys
+p = subprocess.Popen([{crab!r}, *sys.argv[1:]], stdout=subprocess.PIPE)
+for line in p.stdout:
+    sys.stdout.buffer.write(re.sub(rb"(x-crab-stop |info sim status )[a-z]+", rb"\\1unsettled", line))
+    sys.stdout.buffer.flush()
+sys.exit(p.wait())
+"""
+
+
+def later_crab(tmp: Path, crab: str) -> str:
+    """That Crab as a program without arguments: the script itself, or on
+    Windows a command file that starts it, as `crab setup macondo` writes one."""
+    path = tmp / "later" / "crab"
+    path.parent.mkdir()
+    path.write_text(LATER_CRAB.format(python=sys.executable, crab=crab), encoding="utf-8")
+    if os.name == "nt":
+        start = path.with_suffix(".cmd")
+        start.write_text(f'@echo off\n"{sys.executable}" "{path}"\n', encoding="utf-8")
+        return str(start)
+    path.chmod(0o755)
+    return str(path)
+
+
 def data_dir(macondo: Path, tmp: Path) -> Path:
     """Macondo's own data folder with the test lexicon's files added."""
     d = tmp / "data"
@@ -601,14 +627,19 @@ def run_all(a, fails: list) -> None:
         remember_secrets(env)
         script = tmp / "e2e.lua"
         script.write_text(lua(LEXICON))
-        proc = subprocess.Popen([str(shell), "script", str(script)], cwd=tmp, env=env, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", **GROUP)
-        try:
-            text, _ = proc.communicate(timeout=a.timeout)
-        except subprocess.TimeoutExpired:
-            kill_tree(proc)
-            text, _ = proc.communicate(timeout=30)
-            fails.append(f"shell: no result within {a.timeout} s (a search that never ends?)")
+
+        def run_shell(env: dict, what: str) -> tuple[str, int]:
+            proc = subprocess.Popen([str(shell), "script", str(script)], cwd=tmp, env=env, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", **GROUP)
+            try:
+                text, _ = proc.communicate(timeout=a.timeout)
+            except subprocess.TimeoutExpired:
+                kill_tree(proc)
+                text, _ = proc.communicate(timeout=30)
+                fails.append(f"{what}: no result within {a.timeout} s (a search that never ends?)")
+            return text, proc.returncode
+
+        text, code = run_shell(env, "shell")
         if a.keep:
             log = tmp / "siu.log"
             trace = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
@@ -616,13 +647,26 @@ def run_all(a, fails: list) -> None:
         text = sanitize(text)  # before sections() and every cut below
         out = sections(text)
         fails += [f"shell: {f}" for f in check_shell(out)]
-        if proc.returncode != 0:
-            fails.append(f"shell: exit {proc.returncode}")
+        if code != 0:
+            fails.append(f"shell: exit {code}")
         # The engine Macondo ran was this crab.
         log = tmp / "siu.log"
         trace = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
         if not re.search(r"< id name Crab \S+", trace):
             fails.append("shell: the SIU trace has no 'id name Crab' (another engine ran?)")
+        what = "shell, an unknown stop reason"
+        seen = tmp / "siu-later.log"
+        later = later_crab(tmp, env["MACONDO_ZIG_ENGINE"])
+        failed = len(fails)
+        text, code = run_shell(dict(env, MACONDO_ZIG_ENGINE=later, MACONDO_SIU_LOG=str(seen)), what)
+        fails += [f"{what}: {f}" for f in check_shell(sections(sanitize(text)))]
+        trace = seen.read_text(encoding="utf-8", errors="replace") if seen.exists() else ""
+        for said in ["x-crab-stop unsettled depth", "info sim status unsettled"]:
+            if said not in trace:
+                fails.append(f"{what}: Macondo was never sent {said!r}")
+        if code != 0:
+            fails.append(f"{what}: exit {code}")
+        print(f"{what}: {'ok' if len(fails) == failed else 'FAILED'}")
         for name, body in out.items():
             print(f"---- {name}\n{head(body.strip(), 1500)}")
         if a.nats_server:

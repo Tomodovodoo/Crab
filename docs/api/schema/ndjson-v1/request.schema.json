@@ -215,6 +215,7 @@
         },
         "engine": {
           "enum": [
+            "best",
             "crab-deep-v2",
             "crab-deep-hybrid"
           ]
