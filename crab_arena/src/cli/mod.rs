@@ -31,7 +31,7 @@ use crab_core::{
     movegen::{Action, Kwg},
     player::{
         Rng, View,
-        analysis::{self, Limits, Report, Settings},
+        analysis::{self, Limits, Report, Settings, Summaries},
         clock::Deadline,
         published::{self, Leader},
     },
@@ -130,7 +130,7 @@ pub fn rack_model(text: &str) -> Result<RackBelief> {
 /// (whose proposal is RackNet), start resolving the V2 weights in the
 /// background: a turn that starts before they are ready deals from the
 /// fallback and says so, and `isready` waits for them. Which model then runs depends
-/// on the lexicon (V2, V1 on NWL23, else uniform), and the first racknet
+/// on the file and the lexicon (V2, else V1 on NWL23, else uniform), and the first racknet
 /// root says so once on stderr.
 pub fn select_rack_model(model: RackBelief) -> RackBelief {
     if uses_racknet(model) {
@@ -302,19 +302,22 @@ pub struct Request {
     /// Moves are in SIU notation, read strictly.
     pub strict: bool,
     pub max_level: Option<usize>,
-    /// Replies after the root move in every rollout (SIU `depth`).
+    /// Replies after the root move in every rollout.
     pub plies: Option<usize>,
+    /// SIU's `depth`: the same in the classical analyser. The hybrid looks as
+    /// far ahead as it needs, and gives its ply figures so far.
+    pub depth: Option<usize>,
     pub seed: u64,
     pub interval_ms: u64,
     /// This search's threads and rack model, when they differ from the
-    /// session's.
+    /// session's. The hybrid's rollouts keep to the session's threads.
     pub threads: Option<usize>,
     pub rack_model: Option<RackBelief>,
     /// When the request arrived: every clock runs from here, and loading a
     /// player counts against it.
     pub start: Instant,
-    /// Keep the final report's ply summaries for `result` queries (SIU).
-    pub summaries: bool,
+    /// Keep the ply summaries for `result` queries (SIU).
+    pub summaries: Summaries,
     /// End once the best move is proved: for a turn, not for a list.
     pub best_only: bool,
 }
@@ -323,9 +326,9 @@ impl Default for Request {
     fn default() -> Self {
         Self {
             movetime: None, worlds: None, threshold_z: None, multipv: 5, width: None, moves: Vec::new(), also: Vec::new(), actions: Vec::new(),
-            strict: false, max_level: None, plies: None, seed: 1, interval_ms: 400, threads: None, rack_model: None,
+            strict: false, max_level: None, plies: None, depth: None, seed: 1, interval_ms: 400, threads: None, rack_model: None,
             start: Instant::now(),
-            summaries: false,
+            summaries: Summaries::None,
             best_only: false,
         }
     }
@@ -347,6 +350,12 @@ impl Request {
     /// rollout depth, or an answer too soon for the net to add anything.
     pub fn classical_only(&self) -> bool {
         self.max_level.is_some() || self.plies.is_some() || self.movetime.is_some_and(|ms| ms < hybrid::SHORTEST_MS)
+    }
+
+    /// The moves the user adds. They are compared with the best on as many
+    /// worlds.
+    fn matched(&self, pos: &Position, data: &Data) -> Result<Vec<Action>> {
+        self.also.iter().map(|m| Ok(if self.strict { pos.find_siu(m, &data.kwg)? } else { pos.find_move(m, &data.kwg)? }.0)).collect()
     }
 }
 
@@ -716,6 +725,14 @@ type Built = (Arc<Mutex<crate::crab::Crab>>, (String, String));
 /// A job's player: built, or the builder and key to wait for.
 pub(super) type Source = std::result::Result<Built, (Arc<Builder>, PlayerKey)>;
 
+/// Where an analysis goes.
+enum Route {
+    /// To the hybrid's player, built or still building.
+    Gpu(Source),
+    /// To the classical analyser (crab-deep-v2's), which answers by this name.
+    Cpu((String, String)),
+}
+
 /// What a player is built for: the engine, the lexicon's leaves (which also
 /// name the data directory), its word graph and the thread count. Any change
 /// is another player: a player's endgame table keeps move lists of one word
@@ -946,9 +963,9 @@ impl Builder {
         self.shared.0.lock().expect("builds").built(key)
     }
 
-    /// The engine that stands in for the one still loading is used.
-    fn rely(&self, key: &PlayerKey, built: &Built) {
-        if built.1.1 == LOADING {
+    /// `who` answers for `key`, perhaps standing in for the one still loading.
+    fn rely(&self, key: &PlayerKey, who: &(String, String)) {
+        if who.1 == LOADING {
             let mut b = self.shared.0.lock().expect("builds");
             b.relied = true;
             // Unless that load has ended this moment.
@@ -972,8 +989,8 @@ impl Builder {
     /// The same for whoever can play a turn for `key` first.
     fn wait_to_play(&self, key: &PlayerKey, deadline: Option<Instant>, stop: Option<&AtomicBool>, precise: bool) -> Option<Result<Built>> {
         let built = self.wait_for(Builds::plays, key, deadline, stop, precise);
-        if let Some(Ok(built)) = &built {
-            self.rely(key, built);
+        if let Some(Ok((_, who))) = &built {
+            self.rely(key, who);
         }
         built
     }
@@ -1339,7 +1356,7 @@ fn classical(
     use crab_core::belief::late;
     let bag = pos.bag()?;
     let time = until.map(|u| u.saturating_duration_since(start));
-    let whole = req.worlds.is_none() && req.threshold_z.is_none() && req.max_level.is_none() && req.plies.is_none()
+    let whole = req.worlds.is_none() && req.threshold_z.is_none() && req.max_level.is_none() && req.plies.is_none() && req.depth.is_none()
         && analysis::plays_to_the_end(bag, threads, time);
     let racks = ((1..=7).contains(&bag) || (8..=late::MOST_BAG).contains(&bag) && whole)
         .then(|| weighed(data, &view, model, &pos.opponent_pins(), deadline.saturating_duration_since(now) / 4, threads));
@@ -1356,20 +1373,16 @@ fn classical(
     // A weighted belief's worlds are scored for their likelihood as the
     // analysis runs; every mean, gap and SE applies the weights.
     let weigher = deals.weigher(data);
-    // What the user adds is compared with the best on as many worlds.
-    let matched = req.also.iter()
-        .map(|m| Ok(if req.strict { pos.find_siu(m, &data.kwg)? } else { pos.find_move(m, &data.kwg)? }.0))
-        .collect::<Result<Vec<_>>>()?;
     let settings = Settings {
         width,
         moves,
-        matched,
+        matched: req.matched(pos, data)?,
         multipv: req.multipv,
         threads,
         seed: req.seed,
         interval: Duration::from_millis(req.interval_ms.clamp(50, 60_000)),
         max_level: req.max_level,
-        plies: req.plies,
+        plies: req.plies.or(req.depth),
         sampler: deals.informed().then_some(&sampler as &analysis::RackSampler),
         weigher: weigher.as_ref(),
         racks: racks.as_ref(),
@@ -1890,28 +1903,33 @@ impl Engine {
         Ok(self.builder.wait(&key, None, None, false).context("x-crab-internal the player build was replaced")??.0)
     }
 
-    /// Where an analysis goes, without waiting: `None` for the classical
-    /// analyser (crab-deep-v2's), else the hybrid's player, built or still
-    /// building. The hybrid takes bags 8 and up unless the request is
-    /// `classical_only`, or may ask for ply figures and result tables (SIU's),
-    /// which the hybrid has none of: there it has to be named. Its job waits
-    /// for a build itself, analysing
-    /// classically meanwhile, and goes on so if the player turns out to be
-    /// crab-deep-v2 (no usable GPU).
-    fn route(&mut self, req: &Request) -> Result<Option<Source>> {
+    /// Where an analysis goes, without waiting. The hybrid takes bags 8 and
+    /// up unless the request is `classical_only`. Its job waits for a build
+    /// itself, analysing classically meanwhile, and goes on so if the player
+    /// turns out to be crab-deep-v2 (no usable GPU). Only an amount of work or
+    /// a threshold would make somebody wait for the build. Unless the hybrid
+    /// was asked for by name, such a request is then the classical analyser's.
+    fn route(&mut self, req: &Request) -> Result<Route> {
+        let cpu = |tag: &str| Route::Cpu((CHAMPION.into(), tag.into()));
         let pos = self.position()?;
-        if pos.bag()? < 8 || req.classical_only() || (req.summaries && self.player == BEST) || self.engine() == CHAMPION {
-            return Ok(None);
+        if pos.bag()? < 8 || req.classical_only() || self.engine() == CHAMPION {
+            return Ok(cpu(""));
         }
-        let key = self.key(req.threads.unwrap_or(self.threads))?;
+        // The session's player, whatever `threads` the request has: only one
+        // is kept, and the next position would load that one again.
+        let key = self.key(self.threads)?;
         if let Some(e) = self.builder.take_failure(&key) {
             bail!(e);
         }
         self.builder.request(&key);
         Ok(match self.builder.ready(&key) {
-            Some(built) if !runs_hybrid(&built.1) => None,
-            Some(built) => Some(Ok(built)),
-            None => Some(Err((self.builder.clone(), key))),
+            Some(built) if !runs_hybrid(&built.1) => cpu(""),
+            Some(built) => Route::Gpu(Ok(built)),
+            None if (req.worlds.is_some() || req.threshold_z.is_some()) && !key.named => {
+                self.builder.rely(&key, &(CHAMPION.into(), LOADING.into()));
+                cpu(LOADING)
+            }
+            None => Route::Gpu(Err((self.builder.clone(), key))),
         })
     }
 
@@ -1920,9 +1938,9 @@ impl Engine {
     /// still building (the job names it when it ends).
     pub fn analyser(&mut self, req: &Request) -> Result<Option<(String, String)>> {
         Ok(match self.route(req)? {
-            None => Some((CHAMPION.into(), String::new())),
-            Some(Ok(built)) => Some(built.1),
-            Some(Err(_)) => None,
+            Route::Cpu(who) => Some(who),
+            Route::Gpu(Ok(built)) => Some(built.1),
+            Route::Gpu(Err(_)) => None,
         })
     }
 
@@ -1967,8 +1985,8 @@ impl Engine {
             }
             self.builder.request(&key);
             let built = self.builder.ready_to_play(&key);
-            if let Some(built) = &built {
-                self.builder.rely(&key, built);
+            if let Some((_, who)) = &built {
+                self.builder.rely(&key, who);
             }
             Some(built.ok_or_else(|| (self.builder.clone(), key)))
         };
@@ -2219,7 +2237,7 @@ impl Engine {
             bag > 0 || (req.worlds.is_none() && req.threshold_z.is_none()),
             "bad-go iterations and stopcondition need tiles in the bag: an endgame ends on its time, its level or its proof"
         );
-        let source = self.route(&req)?;
+        let route = self.route(&req)?;
         let data = self.data()?;
         let find = |m: &str| if req.strict { pos.find_siu(m, &data.kwg) } else { pos.find_move(m, &data.kwg) };
         let mut moves: Vec<(Action, i32)> = Vec::new();
@@ -2260,10 +2278,10 @@ impl Engine {
                 moves = field;
             }
         }
-        if let Some(source) = source {
-            return hybrid::start(self, req, moves, source, sink);
-        }
-        let classical_analyser = (CHAMPION.to_string(), String::new());
+        let classical_analyser = match route {
+            Route::Gpu(source) => return hybrid::start(self, req, moves, source, sink),
+            Route::Cpu(who) => who,
+        };
         let mut sink = sink;
         let sink = move |r: &Report, p: &Position| sink(r, p, &classical_analyser);
         let model = req.rack_model.unwrap_or(self.rack_model);

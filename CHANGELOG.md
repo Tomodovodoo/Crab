@@ -1,5 +1,70 @@
 # Changelog
 
+## 0.2.4
+
+### Playing and analysing
+
+- **In Macondo and other SIU programs, analyses use the best engine too.** With 8 or more tiles in the
+  bag, a simulation now runs on the GPU engine where Crab plays with it, with NWL23. The win chances
+  are that engine's. The table for each ply, the heat map and the other counts come from simulations
+  that the CPU runs beside it. For the CPU engine alone, as before, run `crab setup macondo --cpu`.
+- **Macondo's Equity column shows other figures for the same moves, and Iters is much smaller.** The
+  number of plies you give Macondo no longer sets how far such a simulation looks. Equity is now the
+  change you can expect in the score difference after as many moves by your opponent as by you. With 2
+  plies it counted your next move and not the answer to it. So one move had 36.48 there and has -4.71
+  now, and all the others went down like it. Compare the moves with each other, as before.
+- **While the GPU engine loads, an analysis is a full one.** Until now it showed only its first quick
+  look with 8 or more tiles in the bag, and that was the answer if the time ended before the engine
+  was there. A simulation that starts during the load goes on with the GPU engine when that is ready.
+  One with a number of iterations or a stopping condition, as Macondo's usually have, stays on the CPU
+  engine and ends as soon as it used to, unless you named the GPU engine.
+- **A turn that was stopped at once, or met a stall of the computer, no longer keeps the GPU engine
+  out of the turns after it.** With 8 to 14 tiles in the bag, its few simulations were taken for the
+  speed of your card, and many of the next turns went to the CPU engine.
+
+- **RackNet guesses the opponent's tiles with Collins and other word lists too.** Crab switched it off
+  for every list but NWL23. It learned from NWL23 games, but it uses the leave values of the list you
+  play with. How much better Crab plays Collins with it has not been measured.
+- **The first move of a game goes across.** Crab usually played it down (`H7 QAT`). That is allowed and
+  worth the same, but some programs only take a first move across (`8G QAT`).
+
+### For programs that read Crab's analysis
+
+- **`depth` in `go sim`** no longer sends an analysis to the CPU engine. The GPU engine looks as far
+  ahead as it needs, says `info string ignored depth`, and gives the `ply<k>` figures as far as
+  `depth`. With `X-Crab-Engine crab-deep-v2` it is the length of every simulation, as before. So `eq`
+  is another figure than before for a `go sim` with a `depth`.
+- **`threads` in an analysis** no longer loads the GPU engine again. It is the number of the CPU's part
+  there. The simulations with the network use the threads of the session (`Threads`).
+- **`x-crab-fallback=gpu-loading`** can now be in the provenance of an analysis too: of one with
+  `iterations`, `cap` or `stopcondition` that began while a GPU engine loaded that nobody named.
+- **The GPU engine's lines have figures for each ply**, in SIU and in JSON (`plies`, empty until now),
+  and `result` answers after its analyses. `ply<k>iters` counts the CPU's simulations there, not the
+  worlds in `iters`.
+- **A move added with `also` gets as many worlds as the leader** from the GPU engine too, and in a long
+  analysis from the CPU engine, where it fell behind once the search went deeper. Macondo's desktop
+  app uses it for the move that was played.
+
+### Known limits
+
+- With 5 to 7 tiles in the bag, a move that leaves one tile can be shown too high, in one case 41.5%
+  where 27.5% was true.
+- With 5 to 7 tiles in the bag the win chance is too high on average. Over 850 games of 0.2.0 to 0.2.2
+  Crab said 54.6% there and won 48.8%. With more tiles, and with the bag empty, it was right within
+  the error. This version does not change that.
+- Nobody has measured the GPU engine with another word list than NWL23. Crab takes the CPU engine
+  there unless you name the other.
+- In Macondo's desktop app a simulation on the GPU engine can take longer than before. Nobody has
+  measured how much.
+- An analysis of less than 0.4 seconds runs on the CPU engine, also when you name the GPU engine, and
+  its answer does not say so. Nobody has compared the two engines in an analysis of less than a second.
+- If you name the GPU engine and start a simulation with a number of iterations or a stopping
+  condition while it loads, that simulation waits for it.
+- If you change the threads or the word list while it loads, Crab may be ready only when the load
+  has ended. Set them before the first `isready`.
+- A game turn (`go auto`) with another number of `threads` than the session's loads the GPU engine
+  again. Set `Threads` for the session instead.
+
 ## 0.2.3
 
 ### Playing and analysing

@@ -547,9 +547,6 @@ clock starts. `endgame`, `peg`, and an analysis that the CPU engine does in any 
 with fewer than 8 tiles in the bag, with `--plies` or `--max-level`, or in less than 0.4 seconds. A
 script that starts Crab many times names `--engine v2`.
 
-In SIU an analysis (`go sim`) is the CPU engine's unless you name the GPU engine, because only the
-CPU engine has the figures for each ply and the result tables. The turns are the best engine's.
-
 ### `v2` or `crab-deep-v2`
 
 This engine runs on the CPU.
@@ -600,15 +597,21 @@ many worlds the CPU had seen it (`cpu-worlds`). `deeper-worlds` counts the bette
 the last few moves got.
 
 When it analyses with 8 or more tiles in the bag, the CPU analysis opens and
-answers while the network loads. Then one search with the network goes on until
+answers while the network loads. If Crab chose the engine itself, an analysis with a number of
+worlds or a threshold that begins during the load is the CPU's alone. Then one search with the network goes on until
 its time, `stop`, a number of worlds or a threshold ends it. Its figures mean the
 same as those of the CPU analysis, and it takes a list of moves, a width and the
 opponent's known tiles too. The output names the search:
 `x-crab-search=crab-deep-hybrid` in SIU, `"search"` in JSON, and a line
 `searched by` in the tables.
 
-These requests run on the CPU analysis instead: a time under 400 ms, `depth` and
-`--max-level`. In SIU, Crab then says `info string ignored X-Crab-Engine`.
+The network's own lines are not counted ply by ply. The mean score and the share of bingos at
+each ply, and SIU's heat map and other tables, come from simulations that the CPU runs beside it.
+
+These requests run on the CPU analysis instead: a time under 400 ms, `--plies` and
+`--max-level`. In SIU, Crab then says `info string ignored X-Crab-Engine`. SIU's `depth` does not:
+the GPU engine looks as far ahead as it needs, and `depth` says how many plies the figures go.
+The expected spread is therefore that of the engine's own simulations, whatever `depth` says.
 
 ## Opponent rack models (`--rack-model`)
 
@@ -623,24 +626,24 @@ moves that Macondo sends.
 | `racknet` | RackNet draws the tiles that the opponent kept. One world in twenty is an ordinary random draw, in case RackNet is wrong |
 | `bayesian` or `bayesian:T` (default) | Draws in the same way, corrects for that one in twenty, and gives more weight to racks for which the opponent's move was a good one. How strict it is, is fitted for each size of the bag to recorded games. The default `T`, 3, leaves that as it is. A lower number is stricter, and 6 trusts the move half as much |
 
-RackNet learned from NWL23 games. It works with the NWL23 files that Crab downloads, and
-with those of Macondo and MAGPIE, also when you mix them:
+RackNet learned from NWL23 games. It reads the leave values of the word list you use, so it works
+with other lists too. How good its guesses are there, nobody has measured:
 
 | Word lists | RackNet v2 file | `crab` uses | Match commands of `crab-arena` |
 | --- | --- | --- | --- |
 | NWL23, as Crab downloads it or from Macondo or MAGPIE | found | RackNet v2 | run |
 | The same | not found | RackNet v1, a small model inside `crab` | stop with exit code `4`, unless you pass `--allow-racknet-v1` or `--allow-cpu-fallback` |
-| Any other, such as CSW24 or your own list | either | equally likely tiles, in place of RackNet | the same |
+| Any other, such as CSW24 or your own list | found | RackNet v2 | run |
+| The same | not found | equally likely tiles, in place of RackNet | stop with exit code 4, unless you pass `--allow-racknet-v1` or `--allow-cpu-fallback` |
 
-In the last two cases Crab prints one of these lines on stderr, once. Neither
+Without the file Crab prints one of these lines on stderr, once. Neither
 is an error:
 
 - `crab: the RackNet file is not here; the smaller RackNet inside crab guesses the opponent's tiles`
-- `crab: RackNet knows only the published NWL23 files; with this word list crab guesses the opponent's tiles from their last move alone`
+- `crab: the RackNet file is not here, and the smaller RackNet inside crab knows only NWL23; crab guesses the opponent's tiles from their last move alone`
 
-With other word lists, `bayesian` starts from racks that are all equally likely,
-and an exchange tells it nothing. `racknet` then deals random racks. We have not measured how much strength that
-costs.
+With another word list and no RackNet file, `bayesian` starts from racks that are all equally
+likely, and an exchange tells it nothing. `racknet` then deals random racks.
 
 ### How `bayesian` works
 
@@ -817,7 +820,7 @@ missing:
   `x-crab-fallback=no-cuda`, `x-crab-fallback=weights-unavailable`,
   `x-crab-fallback=gpu-failed` or, in the first seconds of a session,
   `x-crab-fallback=gpu-loading`, and JSON names the engine that played. An
-  analysis in SIU does not always carry that tag, but
+  analysis in SIU does not always carry such a tag, but
   `x-crab-player=anytime-analysis` shows that it ran on the CPU.
 
 Crab does not fall back in these cases:

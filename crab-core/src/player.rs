@@ -555,7 +555,7 @@ pub fn shortlist(kwg: &Kwg, klv: &Klv, view: &View, n: usize) -> Vec<Candidate> 
 
 /// `shortlist`'s field without waiting for the word map: while the map is
 /// not yet built (a session's first moments, when it builds on another
-/// thread), the same ranking (equity, then the smallest action) from the
+/// thread), the same ranking (equity, then the smallest action; a first play only across) from the
 /// GADDAG alone, so a static answer never waits for it.
 pub fn static_field(kwg: &Kwg, klv: &Klv, view: &View, n: usize) -> Vec<Candidate> {
     if kwg.cached_word_map().is_some() {
@@ -565,6 +565,9 @@ pub fn static_field(kwg: &Kwg, klv: &Klv, view: &View, n: usize) -> Vec<Candidat
     let opponent = (bag == 0).then_some(&view.unseen);
     let mut all = Vec::new();
     evaluate(kwg, klv, &view.board, &view.rack, bag, opponent, |action, score, equity| all.push((action, score, equity)));
+    if view.board == [0; 225] {
+        all.retain(|r| !crate::movegen::words::first_play_down(r.0));
+    }
     all.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
     all.truncate(n.max(1));
     all.into_iter()

@@ -44,7 +44,7 @@ silently ignored it.
 When it starts, Crab writes `hello` before it reads anything:
 
 ```json
-{"type":"hello","protocol_version":1,"engine":"crab","version":"0.2.3","champion":"crab-deep-v2","lexicon":"NWL23","engines":["crab-deep-v2","crab-deep-hybrid"],"commands":["isready","set","position","gen","go","play","stop","quit"]}
+{"type":"hello","protocol_version":1,"engine":"crab","version":"0.2.4","champion":"crab-deep-v2","lexicon":"NWL23","engines":["crab-deep-v2","crab-deep-hybrid"],"commands":["isready","set","position","gen","go","play","stop","quit"]}
 ```
 
 `crab json` loads no word lists before `hello`. A lexicon is loaded the first
@@ -242,7 +242,7 @@ Each line:
 | `spread_exact` | boolean | `final_spread` is solved. With tiles in the bag it is always false. Added in 0.2.2: absent in older output |
 | `no_better` | boolean | Phase `endgame`: the move is proved to be no better than `best`, while its own value is still an estimate (`exact` is false). It may appear from the first report with `best_proved` on, and goes when the line becomes `exact`. The order of such lines among themselves is only an estimate |
 | `pv` | array of SIU moves | Phase `endgame`: the solved line after this move, else `[]` |
-| `plies` | array of objects | Sampled bag: for each ply after this move (1 is the opponent's reply) that a rollout reached, up to ply 8, `{ply, iters, score, sd, bingo}`: how many rollouts reached it, the mean score made there, its sample standard deviation, and the share of bingos in %. The same figures as SIU's `ply<k>` keys ([siu.md](siu.md#output)). `[]` at an empty bag and on `crab-deep-hybrid` lines |
+| `plies` | array of objects | Sampled bag: for each ply after this move (1 is the opponent's reply) that a rollout reached, up to ply 8, `{ply, iters, score, sd, bingo}`: how many rollouts reached it, the mean score made there, its sample standard deviation, and the share of bingos in %. The same figures as SIU's `ply<k>` keys ([siu.md](siu.md#output)). On `crab-deep-hybrid` lines they come from the CPU's lines beside the network. `[]` at an empty bag; up to 0.2.3 also on `crab-deep-hybrid` lines |
 
 The five `null`-able fields are `null` when a search did not measure them. No
 search leaves them out today. Unvalued lines (`valued` false) carry the static

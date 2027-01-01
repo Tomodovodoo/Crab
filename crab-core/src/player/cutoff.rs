@@ -1973,8 +1973,14 @@ mod tests {
         let v = View::of(&game.observation(Seat::First));
         let all = ranked_roots(&lex, &klv, &v, usize::MAX);
         let opening = all.iter().find(|c| matches!(c.action, crate::movegen::Action::Place(_))).unwrap();
-        let mirror = all.iter().find(|c| c.action != opening.action
-            && opening_key(c.action) == opening_key(opening.action)).unwrap();
+        // The same play down, which the ranking leaves out.
+        let crate::movegen::Action::Place(mut slots) = opening.action else { unreachable!() };
+        for s in slots.iter_mut().take_while(|s| **s != 0) {
+            let q = (*s >> 6) - 1;
+            *s = ((q % 15 * 15 + q / 15 + 1) << 6) | (*s & 63);
+        }
+        let mirror = &Candidate { action: crate::movegen::Action::Place(slots), ..opening.clone() };
+        assert!(opening_key(mirror.action) == opening_key(opening.action) && !all.iter().any(|c| c.action == mirror.action));
         let supplied = vec![mirror.clone(), opening.clone(),
             all.iter().find(|c| c.action == crate::movegen::Action::Pass).unwrap().clone()];
         let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
@@ -1988,6 +1994,9 @@ mod tests {
         let mut expected = all;
         retain_distinct_openings(&mut expected);
         let field = deep_candidates(&lex, &klv, &v);
+        assert!(!field.iter().any(|c| crate::movegen::words::first_play_down(c.action)), "a first play goes across");
+        let listed = crate::player::static_field(&lex, &klv, &v, 64);
+        assert!(listed.iter().map(|c| c.action).eq(ranked_roots(&lex, &klv, &v, 64).iter().map(|c| c.action)));
         assert_eq!(field.len(), expected.len().min(64));
         for (a, b) in field.iter().zip(expected) {
             assert_eq!((a.action, a.score, a.prior), (b.action, b.score, b.prior));

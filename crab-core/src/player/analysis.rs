@@ -262,6 +262,20 @@ pub struct Reach {
     pub deals: usize,
 }
 
+/// Which reports carry each candidate's ply summaries (`Report::summary`).
+/// The copy takes some milliseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Summaries {
+    /// None of them: a game turn would only pay for it at its deadline.
+    #[default]
+    None,
+    /// The final one, for a caller that waits for it.
+    Final,
+    /// The final one, and others so far apart: for a caller that answers with
+    /// the latest it has.
+    Every(Duration),
+}
+
 /// Draws the opponent's rack for one world, or `None` for a uniform deal.
 /// It sees only what the root mover may know.
 /// Draws world `w`'s opponent rack from `rng`.
@@ -278,8 +292,8 @@ pub struct Settings<'a> {
     /// The user's candidate list, each a legal (action, score). Replaces the
     /// static field when not empty.
     pub moves: Vec<(Action, i32)>,
-    /// Moves of the field that get as many worlds of the first level as the
-    /// move with the most, whatever they seem worth.
+    /// Moves of the field that get as many worlds of every level as the move
+    /// with the most, whatever they seem worth.
     pub matched: Vec<Action>,
     /// Rows that keep getting worlds at every level and are always reported.
     pub multipv: usize,
@@ -297,10 +311,7 @@ pub struct Settings<'a> {
     /// What the opponent may hold at bags 1 to 14, a weight for every rack.
     /// It takes the place of `sampler` there.
     pub racks: Option<&'a crate::belief::late::RackWeights>,
-    /// Keep each candidate's ply summaries on the final report
-    /// (`Report::summary`), for `result` queries. Off for a game turn, which
-    /// would only pay for the copy at its deadline.
-    pub summaries: bool,
+    pub summaries: Summaries,
     /// Scores the sampler's leaves when its belief is weighted.
     pub weigher: Option<&'a crate::belief::snis::Weigher<'a>>,
     /// Called by a thread before each world it plays. It may wait there, to
@@ -333,7 +344,7 @@ impl Default for Settings<'_> {
             plies: None,
             sampler: None,
             racks: None,
-            summaries: false,
+            summaries: Summaries::None,
             weigher: None,
             gate: None,
             behind: false,
@@ -436,9 +447,9 @@ pub struct Report {
     /// The rack model found no drawn rack that could have played the last
     /// move (`snis::IMPOSSIBLE_LAST_MOVE`): its worlds were the proposal's.
     pub belief_impossible: bool,
-    /// The final report of a sampled run: each candidate's ply summaries,
-    /// for `result` queries. `None` on progress reports, at an empty bag,
-    /// and from searches that keep none.
+    /// Each candidate's ply summaries, for `result` queries, on the reports
+    /// that [`Summaries`] names. `None` at an empty bag and from searches
+    /// that keep none.
     pub summary: Option<std::sync::Arc<Summary>>,
 }
 
@@ -801,11 +812,12 @@ pub(super) mod tests {
         // Two moves far behind the best, one of them matched.
         let field: Vec<_> = shortlist(&kwg, &klv, &view, 64).iter().map(|c| (c.action, c.score)).collect();
         let [matched, other] = [field[63].0, field[62].0];
-        for by in [Some(4096), None] {
-            let until = by.is_none().then(|| Instant::now() + Duration::from_millis(1500));
+        for (by, plies) in [(Some(4096), Some(2)), (None, Some(2)), (None, None)] {
+            let until = by.is_none().then(|| Instant::now() + Duration::from_millis(if plies.is_some() { 1500 } else { 4000 }));
             let limits = Limits { stop: &stop, until, leader_worlds: by, threshold_z: None };
-            let settings = Settings { moves: field.clone(), matched: vec![matched], threads: 4, plies: Some(2), ..Settings::default() };
+            let settings = Settings { moves: field.clone(), matched: vec![matched], threads: 4, plies, ..Settings::default() };
             let r = analyze(&kwg, &klv, &view, &settings, &limits, |_| {});
+            assert!(plies.is_some() || r.level > 0, "no deeper level was tried");
             let worlds = |a: Action| r.lines.iter().find(|l| l.action == a).expect("a line for each move").worlds;
             let most = r.lines.iter().map(|l| l.worlds).max().unwrap();
             assert_eq!(worlds(matched), most, "limit {by:?}");

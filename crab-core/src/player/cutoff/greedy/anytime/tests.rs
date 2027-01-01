@@ -60,6 +60,20 @@ fn a_late_riser_takes_the_lead_and_work_goes_to_open_moves() {
     assert!(n[0] == 4000 && far < 700, "{n:?}");
 }
 
+/// A matched move has as many worlds as the one with the most, after every
+/// wave and however far behind it is; its neighbour has few.
+#[test]
+fn a_matched_move_keeps_up_with_the_leader() {
+    let toy = Toy { truth: vec![0.5, 0.49, 0.48, 0.3, 0.3], shared: 0.3, own: 0.1 };
+    let mut table = toy.table(|a| toy.truth[a]);
+    table.matched = vec![4];
+    for leader in [16, 100, 700, 4000] {
+        toy.run(&mut table, 5, leader, 1);
+        let n: Vec<u64> = table.plain().iter().map(|a| a.n).collect();
+        assert!(Some(&n[4]) == n.iter().max() && (leader < 700 || n[3] < n[4] / 4), "{n:?}");
+    }
+}
+
 /// The stated errors are right: over many runs the gap misses the truth by
 /// one standard error as often as a normal error does, with blocks of one
 /// world and of many, and with uneven weights.
@@ -243,7 +257,7 @@ fn a_move_left_behind_catches_up_on_the_same_worlds() {
         let view = root(&kwg, &klv, bags, |_| true);
         let opening = open(&kwg, &klv, &view, 6, 8);
         let (depth, reply) = policy(count(&view.unseen) - view.opponent_rack_size);
-        let settings = Settings { opening: &opening, multipv: 1, seed: 1, depth, reply, batch: 128, valuation: Valuation::ModelWithEmptyLeaves, start: Instant::now() };
+        let settings = Settings { opening: &opening, multipv: 1, matched: &[], seed: 1, depth, reply, batch: 128, valuation: Valuation::ModelWithEmptyLeaves, start: Instant::now() };
         let deals = Deals { draw: None, weigher: None, refill: false };
         let field: Vec<Candidate> = opening.lines.iter().map(|l| Candidate { action: l.action, score: l.score, prior: 0., samples: 0, mean: 0. }).collect();
         let play = |threads: usize, arms: &[Candidate], from, worlds| {
@@ -278,7 +292,7 @@ fn six_ply_values_agree_with_the_classical_analysis() {
     let opening = open(&kwg, &klv, &view, 8, 32);
     let check = open(&kwg, &klv, &view, 8, 4096);
     let (depth, reply) = policy(10);
-    let settings = Settings { opening: &opening, multipv: 8, seed: 3, depth, reply, batch: 128, valuation: Valuation::ModelWithEmptyLeaves, start: Instant::now() };
+    let settings = Settings { opening: &opening, multipv: 8, matched: &[], seed: 3, depth, reply, batch: 128, valuation: Valuation::ModelWithEmptyLeaves, start: Instant::now() };
     let stop = AtomicBool::new(false);
     let workers = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
     let mut slots = Slots::with_slots(super::super::sim_device::SimDevice::new(0), 2, true).unwrap();
@@ -385,7 +399,7 @@ fn there_is_always_work_and_it_finds_what_the_plain_way_misses() {
         reach: Reach::default(), complete_field: false, stop: None, rack_approximate: false, belief_impossible: false, summary: None,
     };
     let settings = Settings {
-        opening: &opening, multipv: 2, seed: 1, depth: 4, reply: policy(40).1, batch: 128, valuation: Valuation::ModelWithEmptyLeaves, start: Instant::now(),
+        opening: &opening, multipv: 2, matched: &[], seed: 1, depth: 4, reply: policy(40).1, batch: 128, valuation: Valuation::ModelWithEmptyLeaves, start: Instant::now(),
     };
     let mut known = Known {
         table: Table::new(Vec::new(), true, 40), settings: &settings, lines: Vec::new(), field: Vec::new(), at: HashMap::new(), cpu: None,
@@ -460,7 +474,7 @@ fn every_way_moves_the_plain_value_by_what_it_should() {
         let bag = count(&view.unseen) - view.opponent_rack_size;
         let (depth, reply) = policy(bag);
         let (opening, deals) = (open(&kwg, &klv, &view, 5, 8), Deals { draw: None, weigher: None, refill: false });
-        let settings = |depth: usize| Settings { opening: &opening, multipv: 1, seed: 1, depth, reply, batch: 128, valuation: Valuation::ModelWithEmptyLeaves, start: Instant::now() };
+        let settings = |depth: usize| Settings { opening: &opening, multipv: 1, matched: &[], seed: 1, depth, reply, batch: 128, valuation: Valuation::ModelWithEmptyLeaves, start: Instant::now() };
         let field: Vec<Candidate> = opening.lines.iter().map(|l| Candidate { action: l.action, score: l.score, prior: 0., samples: 0, mean: 0. }).collect();
         let dealt: Vec<_> = (5..45).map(|w| deals.world(&view, 77, 0, w, 1).deals[0]).collect();
         let stop = AtomicBool::new(false);

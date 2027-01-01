@@ -105,17 +105,6 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install jsonschema==4.26.0
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache: false
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: go-${{ runner.os }}-${{ env.GO_VERSION }}-magpie-${{ env.MAGPIE_COMMIT }}
-          restore-keys: go-${{ runner.os }}-${{ env.GO_VERSION }}-
       - name: Fetch pinned open-protocols
         run: |
           git init -q "$RUNNER_TEMP/open-protocols"
@@ -127,7 +116,7 @@ jobs:
           path: |
             ci-cache/magpie
             ci-cache/data
-          key: conformance-magpie-${{ env.MAGPIE_COMMIT }}-${{ env.GO_VERSION }}-${{ hashFiles('tools/conformance/ci_lexicon.py') }}
+          key: conformance-magpie-${{ env.MAGPIE_COMMIT }}-${{ hashFiles('tools/conformance/ci_lexicon.py') }}
       - name: Fetch and build MAGPIE's converter
         if: steps.magpie-cache.outputs.cache-hit != 'true'
         run: |

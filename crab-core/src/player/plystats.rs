@@ -367,13 +367,11 @@ impl ArmStats {
     }
 }
 
-/// A finished analysis's summaries, for `result` queries: each candidate's
-/// stats at the level its report shows.
+/// An analysis's summaries, for `result` queries: each candidate's stats at
+/// the level its report shows.
 #[derive(Clone, Debug, Default)]
 pub struct Summary {
     pub arms: Vec<(Action, ArmStats)>,
-    /// The candidate whose rollouts `result tiles` reads: the leader.
-    pub leader: usize,
 }
 
 impl Summary {

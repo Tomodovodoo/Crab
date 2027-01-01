@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use crab_core::{
     Observation,
     klv::Klv,
-    movegen::Kwg,
+    movegen::{Action, Kwg},
     player::{
         Choice, View,
         clock::Deadline,
@@ -80,6 +80,11 @@ struct Pace {
 const LEAST_WAVES: f64 = 10.;
 /// A hundred worlds of the whole field.
 const LEAST_ROLLOUTS: f64 = 6400.;
+/// Fewer rollouts than this do not measure their rate: the first deal goes to
+/// the device alone and waits for it. It is a third of what a turn of the net
+/// is to have, so that one with fewer was stopped or met a slow device. In 537
+/// such turns of a match at 60 seconds the fewest were 3,072.
+const COUNTED: u64 = 2048;
 
 /// Twelve threads and a 3070 Ti, until the first turn is measured.
 impl Default for Pace {
@@ -113,17 +118,25 @@ impl Pace {
         Some("short")
     }
 
-    /// Meet a new measurement halfway: one turn can be unlucky.
-    fn learn(old: &mut f64, seconds: f64) {
-        *old = 0.5 * (*old + seconds);
+    /// Meet a new measurement halfway: one turn can be unlucky. Work that was
+    /// cut short says only that the whole of it takes at least this long.
+    fn learn(old: &mut f64, seconds: f64, whole: bool) {
+        if whole || seconds > *old {
+            *old = 0.5 * (*old + seconds);
+        }
     }
 
-    /// Learn a controlled search's costs. A screen or a wave the clock cut
-    /// short took at least the time it was given.
+    /// Learn the cost of a rollout at bags 8 to 14 from a turn's.
+    fn learn_rollouts(&mut self, rollouts: u64, seconds: f64) {
+        Self::learn(&mut self.rollout, seconds / rollouts.max(COUNTED) as f64, rollouts >= COUNTED);
+    }
+
+    /// Learn a controlled search's costs. The clock or a stop can cut its
+    /// screen short, or end it before the first wave is back.
     fn learn_controlled(&mut self, c: &greedy::ControlStats) {
         let whole = greedy::ControlStats::SCREEN as f64 / c.screen.max(32) as f64;
-        Self::learn(&mut self.screen, c.screen_us as f64 * 1e-6 * whole);
-        Self::learn(&mut self.wave, c.waves_us as f64 * 1e-6 / f64::from(c.waves.max(1)));
+        Self::learn(&mut self.screen, c.screen_us as f64 * 1e-6 * whole, c.screen >= greedy::ControlStats::SCREEN);
+        Self::learn(&mut self.wave, c.waves_us as f64 * 1e-6 / f64::from(c.waves.max(1)), c.waves > 0);
     }
 }
 
@@ -352,11 +365,12 @@ fn second_net(batch: usize) -> Option<Slots<LeafSlots>> {
 impl Actor {
     /// Analyse with the hybrid's replies and depth for this bag, one
     /// accumulating search (`greedy::anytime`) that `limits` end. `ask` is the
-    /// rows shown, the seed and when the request came; `beside` the CPU's side
+    /// rows shown, the seed, when the request came and the moves that keep up
+    /// with the leader; `beside` the CPU's side
     /// of a run without an end, if this may become one.
     #[allow(clippy::too_many_arguments)]
     pub fn analyze(&mut self, lex: &Kwg, klv: &Klv, v: &View, public: &Public, opening: &crab_core::player::analysis::Report,
-        ask: (usize, u64, Instant), beside: Option<greedy::anytime::Beside>, deals: &greedy::anytime::Deals,
+        ask: (usize, u64, Instant, &[Action]), beside: Option<greedy::anytime::Beside>, deals: &greedy::anytime::Deals,
         limits: &crab_core::player::analysis::Limits, workers: &rayon::ThreadPool,
         report: &mut dyn FnMut(&crab_core::player::analysis::Report))
         -> Result<crab_core::player::analysis::Report> {
@@ -365,7 +379,7 @@ impl Actor {
         self.slots.scorer_mut().begin_turn_timing();
         let batch = self.batch;
         let settings = greedy::anytime::Settings {
-            opening, multipv: ask.0, seed: ask.1, start: ask.2, depth, reply, batch,
+            opening, multipv: ask.0, seed: ask.1, start: ask.2, matched: ask.3, depth, reply, batch,
             valuation: if self.score_empty_leaves { greedy::Valuation::ModelWithEmptyLeaves } else { greedy::Valuation::Model { empty_nodes: 0 } },
         };
         let (mirror, load) = (|leaf: greedy::Leaf<'_, '_>| LeafCriticInput::mirrored(lex, leaf), || second_net(batch));
@@ -746,8 +760,7 @@ impl<S: greedy::Scorer<LeafCriticInput>> Actor<S> {
             if root_bag(v) >= 15 {
                 self.pace.learn_controlled(&self.slots.control);
             } else {
-                let rollouts: u64 = t.choice.candidates.iter().map(|c| c.samples).sum();
-                Pace::learn(&mut self.pace.rollout, searched.elapsed().as_secs_f64() / rollouts.max(1) as f64);
+                self.pace.learn_rollouts(t.choice.candidates.iter().map(|c| c.samples).sum(), searched.elapsed().as_secs_f64());
             }
         }
         let mut trace = format!(
@@ -838,6 +851,43 @@ mod tests {
         pace.learn_controlled(&greedy::ControlStats { screen: 0, screen_us: 330_000, waves: 0, waves_us: 670_000, ..Default::default() });
         let passed = (0..100).take_while(|_| pace.hands_over(40, ms(1500)).is_some()).count();
         assert!((1..20).contains(&passed), "{passed}");
+    }
+
+    /// A stop, or a stall, before the device has given much back is no price
+    /// for a rollout: taken for one, it kept the net out of the next turns.
+    /// A device that is slow in earnest is still found out.
+    #[test]
+    fn a_turn_cut_short_does_not_shut_the_net_out() {
+        let passed = |pace: Pace, ms| {
+            let mut pace = pace;
+            (0..200).take_while(|_| pace.hands_over(11, Some(Duration::from_millis(ms))).is_some()).count()
+        };
+        // Rollouts, seconds, and the turns of 1.5, 2.5 and 10 s passed over after them.
+        for (rollouts, seconds, want) in [
+            (0, 0.01, [0, 0, 0]),
+            (0, 0.2, [0, 0, 0]),
+            (0, 2., [8, 3, 0]),
+            (300, 1.5, [5, 1, 0]),
+            (30_000, 1.5, [0, 0, 0]),
+            // Ten times as slow as the default, measured.
+            (3_000, 1.5, [2, 0, 0]),
+        ] {
+            let mut pace = Pace::default();
+            pace.learn_rollouts(rollouts, seconds);
+            assert_eq!([1500, 2500, 10_000].map(|ms| passed(pace, ms)), want, "{rollouts} rollouts in {seconds} s: {pace:?}");
+        }
+    }
+
+    /// A screen cut short, or a search that ended before its first wave, says
+    /// how long they take at least, never that they take less.
+    #[test]
+    fn a_turn_cut_short_never_makes_screen_or_waves_cheaper() {
+        let ended = |screen, us| greedy::ControlStats { screen, screen_us: us, waves: 0, waves_us: us, ..Default::default() };
+        let (fresh, mut pace) = (Pace::default(), Pace::default());
+        for screen in [0, 32, 160] { pace.learn_controlled(&ended(screen, 5_000)); }
+        assert_eq!((pace.screen, pace.wave), (fresh.screen, fresh.wave));
+        pace.learn_controlled(&ended(32, 670_000));
+        assert!(pace.screen > fresh.screen && pace.wave > fresh.wave, "{pace:?}");
     }
 
     /// Exercise the actual producers without constructing a CUDA device. A

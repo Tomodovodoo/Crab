@@ -264,7 +264,7 @@
         },
         "plies": {
           "type": "array",
-          "description": "sampled bag: what the rollouts did at each ply after the move, from ply 1 (the opponent's reply) to the last ply any rollout reached (at most 8); empty at an empty bag and from the hybrid",
+          "description": "sampled bag: what the rollouts did at each ply after the move, from ply 1 (the opponent's reply) to the last ply any rollout reached (at most 8); empty at an empty bag",
           "items": {
             "type": "object",
             "properties": {

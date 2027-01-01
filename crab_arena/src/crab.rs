@@ -324,7 +324,7 @@ impl Crab {
     #[cfg(feature="spatial")]
     #[allow(clippy::too_many_arguments)]
     pub fn spatial_analysis(&self, lexicon: &Kwg, view: &View, public: &Public, opening: &crab_core::player::analysis::Report,
-        ask: (usize, u64, Instant), beside: Option<crab_core::player::cutoff::greedy::anytime::Beside>,
+        ask: (usize, u64, Instant, &[Action]), beside: Option<crab_core::player::cutoff::greedy::anytime::Beside>,
         deals: &crab_core::player::cutoff::greedy::anytime::Deals, limits: &crab_core::player::analysis::Limits, report: &mut dyn FnMut(&crab_core::player::analysis::Report))
         -> Result<crab_core::player::analysis::Report> {
         let mut actor = self.spatial_leaf.as_ref().ok_or_else(|| anyhow!("x-crab-internal not a neural player"))?.lock().expect("spatial leaf actor");

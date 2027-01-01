@@ -251,14 +251,15 @@ first turns, down to 30% at 1 to 4 tiles, where a move says less about the leave
 
 After an exchange or a pass, there is no such weighing. Then the default is RackNet alone.
 
-**RackNet and the word lists.** RackNet learned from NWL23 games. It runs with the NWL23
-files that Crab downloads, with those of Macondo and MAGPIE, and with no others:
+**RackNet and the word lists.** RackNet learned from NWL23 games. It reads the leave
+values of the word list in use, so it runs with other lists too, where nobody has measured it:
 
 | Word lists | RackNet v2 file | Play and analysis | Match commands of `crab-arena` |
 | --- | --- | --- | --- |
 | NWL23, as Crab downloads it or from Macondo or MAGPIE | found | RackNet v2 | run |
 | The same | not found | RackNet v1, a much smaller model inside `crab` | stop with exit code 4 unless you pass `--allow-racknet-v1` or `--allow-cpu-fallback` |
-| Any other, such as CSW24 or your own list | either | no RackNet: racks start equally likely | the same |
+| Any other, such as CSW24 or your own list | found | RackNet v2 | run |
+| The same | not found | equally likely tiles, in place of RackNet | stop with exit code 4, unless you pass `--allow-racknet-v1` or `--allow-cpu-fallback` |
 
 [benchmarks.md](benchmarks.md#guessing-the-opponents-tiles) shows how good these guesses are.
 
@@ -303,7 +304,7 @@ analysis (`crab analyze`, or `sim` and `infinite` in the console) works differen
 - **It stops at once.** `stop` ends the search and prints the latest full result.
   [In one test](release/STOP-LATENCY.md) that took 3 to 4 milliseconds.
 
-With `--engine hybrid` and at least eight tiles in the bag, the CPU analysis opens and
+With the GPU engine and at least eight tiles in the bag, the CPU analysis opens and
 answers while the network loads. Then the network takes over with one search that goes on
 until its time, a limit or `stop` ends it. It drops no moves either, and reports the chance of
 winning and the expected score.
@@ -351,12 +352,7 @@ always gives the same result.
   because it was trained with it.
 - **CrabNet and RackNet know only NWL23.** Nobody has measured the GPU engine with another word
   list, so there Crab takes the CPU engine unless you name the other.
-- **An analysis over SIU, so also in Macondo, runs on the CPU engine** unless you name the GPU
-  engine. Only the CPU engine has the figures for each ply and the result tables.
 - **Crab does not think during the opponent's turn.**
-- **While the GPU engine loads, a long analysis stands still.** With 8 or more tiles in the bag, in
-  the console or in JSON, it shows only its first quick look until the engine is there. If its time
-  ends before that, the quick look is the answer. Turns are played in full by the CPU engine.
 - **A change during that load waits for its end.** Set the threads and the word list before the
   first `isready`: after a change Crab may be ready only when the load it began has ended.
 - **A very short endgame analysis can miss its search.** With a limit of less than a second on a

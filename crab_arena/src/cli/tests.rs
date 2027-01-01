@@ -122,6 +122,22 @@ impl Drop for Hold {
     }
 }
 
+/// The logical processors this process may run on. On Windows
+/// `available_parallelism` counts all of the machine's, so a test held to a
+/// few of them would load each many times over.
+fn processors() -> usize {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+        let (mut ours, mut all) = (0usize, 0usize);
+        // SAFETY: both numbers outlive the call that writes them.
+        if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut ours, &mut all) } != 0 && ours != 0 {
+            return ours.count_ones() as usize;
+        }
+    }
+    std::thread::available_parallelism().map_or(4, |n| n.get())
+}
+
 fn data_dir() -> Option<String> {
     std::env::var("CRAB_TEST_DATA").ok().filter(|d| Path::new(d).is_dir())
 }
@@ -809,7 +825,7 @@ fn turns_are_on_time_on_a_loaded_machine() {
     live.wait_for("readyok", 1, Duration::from_secs(60));
     let over = Arc::new(AtomicBool::new(false));
     let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let load: Vec<_> = (0..2 * std::thread::available_parallelism().map_or(4, |n| n.get()))
+    let load: Vec<_> = (0..2 * processors())
         .map(|_| {
             let (over, running) = (over.clone(), running.clone());
             std::thread::spawn(move || {
@@ -1621,8 +1637,56 @@ fn naming_the_engine_that_is_there_loads_nothing() {
     assert_eq!((e.ready().unwrap().split(',').next(), e.builder.started()), (Some(HYBRID), 1));
 }
 
-/// SIU's `go sim` has its ply figures and result tables as long as nobody names
-/// the GPU engine, which has none, also without a `depth`.
+/// Macondo sends its own number of threads with every simulation. That once
+/// loaded the GPU engine again, and the next position loaded it back.
+#[test]
+fn a_sim_with_threads_of_its_own_loads_nothing() {
+    let _serial = serial();
+    super::FORCE_HYBRID.store(true, Ordering::Relaxed);
+    let tiny = Tiny::new();
+    let mut e = Engine::new(&Options { lexicon: "TINY".into(), rack_model: RackBelief::Uniform, player: BEST.into(), ..opts(tiny.data()) });
+    e.set_cgp(&tiny_cgp(83)).unwrap();
+    assert!(e.warm_all().is_none());
+    for threads in [e.threads + 1, 1, e.threads + 2] {
+        let req = super::Request { threads: Some(threads), ..Default::default() };
+        assert_eq!(e.analyser(&req).unwrap().unwrap().0, HYBRID, "{threads} threads");
+        e.set_cgp(&tiny_cgp(83)).unwrap();
+        e.start_load();
+        assert_eq!((e.ready().unwrap().split(',').next(), e.builder.started()), (Some(HYBRID), 1), "{threads} threads");
+    }
+}
+
+/// A simulation that ends after so much work, or once its leader is clear,
+/// does not wait for a GPU engine that nobody named: it is crab-deep-v2's, the
+/// same work as if that one had been named. One that is named is waited for.
+#[test]
+fn a_sim_with_an_amount_of_work_does_not_wait_for_the_gpu_engine() {
+    let _serial = serial();
+    super::FORCE_HYBRID.store(true, Ordering::Relaxed);
+    let tiny = Tiny::new();
+    let auto = Options { lexicon: "TINY".into(), rack_model: RackBelief::Uniform, player: BEST.into(), ..opts(tiny.data()) };
+    let table = |text: &str| text.lines().filter(|l| l.starts_with("info sim ")).skip_while(|l| !l.starts_with("info sim status")).skip(1).map(str::to_string).collect::<Vec<_>>();
+    for (go, fixed) in [("go sim iterations 40 top 3", true), ("go sim depth 2 cap 40 stopcondition 99", true), ("go sim stopcondition 60", false), ("go sim movetime 20000 stopcondition 60", false)] {
+        let by_name = answer(&Live::on(Options { player: CHAMPION.into(), ..auto.clone() }), 83, go);
+        let live = Live::on(auto.clone());
+        let _hold = Hold::builds();
+        // It comes back with the answer, or fails after a minute.
+        let text = answer(&live, 83, go);
+        assert!(text.contains(&format!("x-crab-player={}{}", super::ANALYSER, super::LOADING)) && !text.contains("ignored depth"), "{go}:\n{text}");
+        assert!(!fixed || !table(&text).is_empty() && table(&text) == table(&by_name), "{go}:\n{text}\nby name:\n{by_name}");
+    }
+    let live = Live::on(Options { player: HYBRID.into(), ..auto });
+    let hold = Hold::builds();
+    live.send(&format!("position cgp {}", tiny_cgp(83)));
+    live.send("go sim iterations 40 top 3");
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(!live.buf.text().contains("bestmove"), "{}", live.buf.text());
+    drop(hold);
+    live.wait_for("bestmove", 1, Duration::from_secs(60));
+}
+
+/// SIU's `go sim` has its ply figures and result tables without a `depth`, also
+/// where the GPU engine takes it and then fails, as here for want of a net.
 #[test]
 fn a_sim_without_a_depth_keeps_its_tables() {
     let _serial = serial();
@@ -1630,7 +1694,7 @@ fn a_sim_without_a_depth_keeps_its_tables() {
     let tiny = Tiny::new();
     let live = Live::on(Options { lexicon: "TINY".into(), rack_model: RackBelief::Uniform, player: BEST.into(), ..opts(tiny.data()) });
     let text = answer(&live, 83, "go sim iterations 40 top 3 seed 4");
-    assert!(text.contains("x-crab-player=anytime-analysis") && !text.contains("x-crab-search=") && !text.contains("x-crab-fallback="), "{text}");
+    assert!(text.contains("x-crab-player=anytime-analysis") && !text.contains("x-crab-search="), "{text}");
     assert!(text.contains(" ply1score "), "{text}");
     let best = text.lines().rfind(|l| l.starts_with("bestmove ")).unwrap().split(' ').nth(1).unwrap().to_string();
     live.send(&format!("result heatmap {best} 1"));
@@ -1794,7 +1858,7 @@ fn a_turn_knows_at_once_that_its_player_is_there() {
     *ROOT.lock().unwrap() = Some(e.position().unwrap().view().unwrap());
     let hold = Hold::builds();
     let busy = Arc::new(AtomicBool::new(true));
-    let threads: Vec<_> = (0..2 * std::thread::available_parallelism().unwrap().get()).map(|_| {
+    let threads: Vec<_> = (0..2 * processors()).map(|_| {
         let busy = busy.clone();
         std::thread::spawn(move || while busy.load(Ordering::Relaxed) { std::hint::spin_loop() })
     }).collect();

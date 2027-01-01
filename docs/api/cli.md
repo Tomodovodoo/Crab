@@ -286,4 +286,5 @@ while a GPU engine chosen by `best` was loading, tagged `x-crab-fallback=gpu-loa
 ([../cli.md](../cli.md#fallback-behaviour)). An analysis is crab-deep-v2's classical analyser
 and reports `x-crab-player=anytime-analysis` without a fallback tag, except
 an analysis that started while the player was still building, which carries
-the tag at its end ([siu.md](siu.md#output)).
+the tag at its end, or from the start if it has a number of iterations or a
+stop condition and `best` chose the engine ([siu.md](siu.md#output)).

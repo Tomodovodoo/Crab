@@ -674,12 +674,12 @@ class Searches(unittest.TestCase):
                 self.assertTrue([l for l in got if l.startswith(f"info string error {want}")], got)
 
     def test_who_analyses(self):
-        # siu.md, Who analyses. With the hybrid selected, a request
-        # with a depth goes to the classical analyser and says so; nothing here needs the
+        # siu.md, Who analyses. With the hybrid selected, a request of less than
+        # 400 ms goes to the classical analyser and says so; nothing here needs the
         # hybrid's weights, so it runs on any build.
         self.s.e.send("setoption name X-Crab-Engine value crab-deep-hybrid")
         self.s.position(MIDGAME)
-        got = self.s.go("sim depth 4 iterations 2 top 2", timeout=30)
+        got = self.s.go("sim movetime 300 iterations 2 top 2", timeout=30)
         self.assertTrue(is_bestmove(got[-1]), got[-3:])
         self.assertIn("X-Crab-Engine", ignored(got))
         prov = next(l for l in got if l.startswith("info string provenance "))

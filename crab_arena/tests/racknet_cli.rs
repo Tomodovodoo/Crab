@@ -122,15 +122,12 @@ fn racknet_matches_and_replays_stop_or_record_which_model_ran() {
         .expect("a midgame turn of player 1");
     assert_eq!(c.replays("replay-none", &path, ply, None, false), [4, 4]);
     assert_eq!(c.replays("replay-allowed", &path, ply, None, true), [0, 0]);
-    // V2 weights for another lexicon: still not V2, so exit 4.
+    // V2 weights fitted on another lexicon are V2 here too.
     let other = c.weights("other.bin", [1; 32], [2; 32]);
     let (code, record, _) = c.run("other", Some(&other), None, false);
-    assert_eq!(code, 4);
-    assert!(record.is_none());
-    assert_eq!(c.replays("replay-other", &path, ply, Some(&other), false), [4, 4]);
-    let (code, record, _) = c.run("other-allowed", Some(&other), None, true);
     assert_eq!(code, 0);
-    assert_eq!(record.unwrap()["racknet"][0], "v1 built-in");
+    let seen = record.unwrap()["racknet"][0].as_str().unwrap().to_string();
+    assert!(seen.starts_with("v2 other.bin sha256:"), "{seen}");
     // V2 weights for this KWG and KLV2: V2 plays, named with its SHA-256.
     let matching = c.weights("matching.bin", Case::sha(&c.kwg), Case::sha(&c.klv));
     let (code, record, matched) = c.run("matching", Some(&matching), None, false);

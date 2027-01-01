@@ -163,6 +163,10 @@ fn check_ranked(lex: &Kwg, board: &[u8; 225], racks: &[Rack]) {
             Action::Place(slots) => points[slots.iter().filter(|&&s| s != 0).count()],
             _ => 0.,
         };
+        // A first play is ranked across only.
+        if *board == [0; 225] {
+            moves.retain(|m| !matches!(m.action, Action::Place(s) if s[1] != 0 && (s[1] >> 6) - (s[0] >> 6) == 15));
+        }
         moves.sort_unstable_by(|a, b| equity(b).total_cmp(&equity(a)).then(a.action.cmp(&b.action)));
         moves.truncate(4);
         let ranked = top_k(&prepared, lex.word_map(), rack, bag, |_| 0., 4);

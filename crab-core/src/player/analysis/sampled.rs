@@ -11,7 +11,7 @@
 use super::{
     Care, FEW, SEVEN, cap, deeper::Judged, Limits, Line, MIDGAME_PLIES, Phase, Reach, Report, Rule, Settings, Wake, Watch, doubt,
     evidence::{Apart, Estimate, RUNGS, combine},
-    Searched, leave_of, mix,
+    Searched, Summaries, leave_of, mix,
     playout::{self, Afterboard, Guess, Outcome, Table, Until},
     schedule,
     sums::{self, MP, Moments, SPREAD, Sums},
@@ -30,6 +30,7 @@ use crate::{
     },
 };
 use std::{
+    cell::Cell,
     collections::VecDeque,
     sync::{Arc, OnceLock, atomic::{AtomicBool, AtomicU64, Ordering}, mpsc},
     time::{Duration, Instant},
@@ -476,6 +477,8 @@ pub(super) struct Run<'a, 'k> {
     /// Values summed up.
     values: u64,
     start: Instant,
+    /// When a report last carried the summaries.
+    summed: Cell<Option<Instant>>,
 }
 
 impl<'a, 'k> Run<'a, 'k> {
@@ -536,6 +539,7 @@ impl<'a, 'k> Run<'a, 'k> {
             long: 0,
             values: 0,
             start,
+            summed: Cell::new(None),
         };
         run.tell_read();
         run.admit(candidates);
@@ -836,12 +840,12 @@ impl<'a, 'k> Run<'a, 'k> {
     }
 
     /// Adds the worlds that take the matched moves as far as any other move
-    /// goes at the first level, in the same piece.
+    /// goes at this level, in the same piece.
     fn keep_up(&self, plan: &mut Plan) {
-        if plan.level > 0 || self.settings.matched.is_empty() {
+        if self.settings.matched.is_empty() {
             return;
         }
-        let asked = self.levels[0].arms.iter().map(|a| a.asked);
+        let asked = self.levels[plan.level].arms.iter().map(|a| a.asked);
         let top = asked.chain(plan.targets.iter().map(|t| t.1)).max().unwrap_or(0);
         for a in (0..self.sides.len()).filter(|&a| self.settings.matched.contains(&self.sides[a].row.action)) {
             match plan.targets.iter_mut().find(|t| t.0 == a) {
@@ -861,10 +865,12 @@ impl<'a, 'k> Run<'a, 'k> {
         let rows: Vec<(usize, u64, u64)> = plan.targets.iter().map(|&(a, n)| (a, level.arms[a].asked, n)).filter(|r| r.1 < r.2).collect();
         let low = rows.iter().map(|r| r.1).min().unwrap_or(0);
         let high = rows.iter().map(|r| r.2).max().unwrap_or(0);
-        // A searched game is a task of its own. The first worlds come in small
-        // tasks, so that the shortest search on the busiest machine still
-        // values its leading moves.
-        let together = if !matches!(level.rule, Rule::Plies(_)) { 1 } else if low == 0 { 8 } else { 64 };
+        // A searched game is a task of its own, but with a move that keeps up
+        // a whole world is one, so that a stop cuts all its moves short alike.
+        // The first worlds come in small tasks, so that the shortest search on
+        // the busiest machine still values its leading moves.
+        let alone = if self.settings.matched.is_empty() { 1 } else { rows.len().max(1) };
+        let together = if !matches!(level.rule, Rule::Plies(_)) { alone } else if low == 0 { 8 } else { 64 };
         self.pieces += 1;
         let long = !self.fixed && level.cost() > LONG;
         let mut answers = Vec::new();
@@ -1089,6 +1095,19 @@ impl<'a, 'k> Run<'a, 'k> {
         r
     }
 
+    /// Whether the report now made carries the summaries.
+    fn summarize(&self, last: bool) -> bool {
+        let due = match self.settings.summaries {
+            Summaries::None => false,
+            Summaries::Final => last,
+            Summaries::Every(apart) => last || self.values > 0 && self.summed.get().is_none_or(|t| t.elapsed() >= apart),
+        };
+        if due {
+            self.summed.set(Some(Instant::now()));
+        }
+        due
+    }
+
     fn report(&self, v: &Verdict, stop: Option<&'static str>) -> Report {
         let view = self.work.view;
         let now = f64::from(view.scores[0] - view.scores[1]);
@@ -1164,14 +1183,10 @@ impl<'a, 'k> Run<'a, 'k> {
             stop,
             rack_approximate: false,
             belief_impossible: false,
-            // The final report keeps the summaries the `result` queries read.
-            summary: stop.filter(|_| self.settings.summaries).map(|_| {
-                let kept: Vec<usize> = (0..self.sides.len()).filter(|&a| a < FIGURES || a == lead).collect();
-                Arc::new(Summary {
-                    leader: kept.iter().position(|&a| a == lead).expect("the leader is kept"),
-                    arms: kept.into_iter().map(|a| (self.sides[a].row.action, self.stats.get(a).cloned().unwrap_or_default())).collect(),
-                })
-            }),
+            summary: self.summarize(stop.is_some()).then(|| Arc::new(Summary {
+                arms: (0..self.sides.len()).filter(|&a| a < FIGURES || a == lead)
+                    .map(|a| (self.sides[a].row.action, self.stats.get(a).cloned().unwrap_or_default())).collect(),
+            })),
         }
     }
 }

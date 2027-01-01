@@ -156,6 +156,9 @@ pub struct Settings<'a> {
     /// Rows the caller shows. The first few get a quarter of the leader's
     /// worlds even when they are far behind.
     pub multipv: usize,
+    /// Moves of the field that get as many worlds as the move with the most,
+    /// whatever they seem worth.
+    pub matched: &'a [Action],
     pub seed: u64,
     /// The playing hybrid's plies, the root move included, and its replies.
     pub depth: usize,
@@ -409,6 +412,8 @@ struct Table {
     /// Tempered and exact weights are the same.
     untempered: bool,
     lead: usize,
+    /// Moves that go as far as any other (`Settings::matched`).
+    matched: Vec<usize>,
     /// Worlds the open moves are going to.
     top: u64,
     /// Rollouts done.
@@ -438,7 +443,7 @@ impl Table {
         let share = net_share(bag);
         let layers = vec![Layer::new(Way::Plain, prior.len(), 0., TYPICAL_SD)];
         Self {
-            prior, layers, seen: 0, exact: [0.; 2], untempered, lead: 0, top: 0, work: 0, spread_known: true,
+            prior, layers, seen: 0, exact: [0.; 2], untempered, lead: 0, matched: Vec::new(), top: 0, work: 0, spread_known: true,
             doubt: analysis::doubt(bag, 0.5) * ((1. - share) / share).sqrt(), endless: false, sizes: endless::Sizes::default(),
             bag, scale: 1.,
         }
@@ -594,7 +599,8 @@ impl Table {
     /// The next wave, of about `size` rollouts, for these standings. `limit`
     /// caps a move's worlds; the leader has fewer, so there always is one.
     fn next(&mut self, order: &[Standing], size: usize, multipv: usize, limit: u64) -> Job {
-        let open = |rank: usize, s: &Standing| rank < 2 || s.gap.mean <= 2. * s.noise.sqrt();
+        let matched = self.matched.clone();
+        let open = |rank: usize, s: &Standing| rank < 2 || s.gap.mean <= 2. * s.noise.sqrt() || matched.contains(&s.arm);
         let contested = order.iter().enumerate().filter(|(r, s)| open(*r, s)).count();
         loop {
             let top = self.top.min(limit);
@@ -1035,6 +1041,7 @@ pub fn analyze<T: Clone + Send, S: Scorer<T>>(
     for l in &settings.opening.lines {
         known.hear(l.clone());
     }
+    known.table.matched = settings.matched.iter().filter_map(|m| known.at.get(m).copied()).collect();
     let rollouts = Rollouts { kwg, klv, view, settings, deals, control: Control::of(bag, settings.depth, settings.reply), salt, workers };
     let whole = if settings.reply.k > 1 { SEARCHED_WAVE } else { GREEDY_WAVE };
     let fixed = limits.leader_worlds.is_some() && limits.until.is_none();

@@ -319,26 +319,21 @@ pub fn meta() -> Option<Meta> {
 /// What `--rack-model racknet` runs on a lexicon.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Choice {
-    /// V2 weights trained on this KWG and KLV2, or on another pair of
-    /// published NWL23 files when these are such a pair too.
+    /// The V2 weights. They learned from NWL23 games, and read the leave
+    /// values of the KLV2 that is loaded, so they serve other lists too.
     V2,
     /// No matching V2, on published NWL23 files.
     V1,
-    /// Neither model was fitted on this lexicon: uniform worlds.
+    /// No V2 weights, and another lexicon than V1's: uniform worlds.
     Uniform,
 }
 
-/// The single rule: V2 when its file names this KWG and KLV2, where the
-/// published NWL23 files (`racknet::published_nwl23`) count as one lexicon;
-/// else V1 on published NWL23 files; else uniform.
+/// The single rule: V2 wherever its weights are there, else V1 on published
+/// NWL23 files (`racknet::published_nwl23`), else uniform.
 pub fn decide(v2: Option<&Meta>, kwg: &[u8; 32], klv: &[u8; 32]) -> Choice {
-    let published = racknet::published_nwl23(kwg, klv);
-    if v2.is_some_and(|m| {
-        &m.kwg_sha256 == kwg && &m.klv_sha256 == klv
-            || published && racknet::published_nwl23(&m.kwg_sha256, &m.klv_sha256)
-    }) {
+    if v2.is_some() {
         Choice::V2
-    } else if published {
+    } else if racknet::published_nwl23(kwg, klv) {
         Choice::V1
     } else {
         Choice::Uniform
@@ -362,12 +357,12 @@ pub fn choose_hex(kwg: &str, klv: &str) -> Choice {
 }
 
 /// How a run reports `choice`: `v2 <file> sha256:<12> alpha <a>`,
-/// `v1 built-in` or `uniform (racknet lexicon mismatch)`.
+/// `v1 built-in` or `uniform (no RackNet for this lexicon)`.
 pub fn describe(choice: Choice) -> String {
     match choice {
         Choice::V2 => provenance(),
         Choice::V1 => "v1 built-in".into(),
-        Choice::Uniform => "uniform (racknet lexicon mismatch)".into(),
+        Choice::Uniform => "uniform (no RackNet for this lexicon)".into(),
     }
 }
 
@@ -388,7 +383,7 @@ pub fn provenance_for(kwg: &[u8; 32], klv: &[u8; 32]) -> String {
     describe(choose_model(kwg, klv))
 }
 
-/// The installed V2 weights, when they match this lexicon.
+/// The installed V2 weights, when they run on this lexicon.
 fn weights_for(kwg: &[u8; 32], klv: &[u8; 32]) -> Option<(&'static [f32], Meta)> {
     let i = loaded().ok()?;
     (decide(Some(&i.meta), kwg, klv) == Choice::V2).then_some((i.w, i.meta))
@@ -963,33 +958,22 @@ mod tests {
         let (nwl_kwg, nwl_klv) = (racknet::NWL23_KWG_SHA256[0], racknet::NWL23_KLV_SHA256[0]);
         let other = [9u8; 32];
         let v2_nwl = Meta { alpha: 1., kwg_sha256: nwl_kwg, klv_sha256: nwl_klv };
-        let v2_other = Meta { alpha: 1., kwg_sha256: other, klv_sha256: other };
-        // NWL23: V2 when its weights match, else V1.
-        assert_eq!(decide(Some(&v2_nwl), &nwl_kwg, &nwl_klv), Choice::V2);
-        assert_eq!(decide(None, &nwl_kwg, &nwl_klv), Choice::V1);
-        assert_eq!(decide(Some(&v2_other), &nwl_kwg, &nwl_klv), Choice::V1);
-        // Another lexicon: V2 only if trained on it, never V1.
-        assert_eq!(decide(Some(&v2_other), &other, &other), Choice::V2);
-        assert_eq!(decide(None, &other, &other), Choice::Uniform);
-        assert_eq!(decide(Some(&v2_nwl), &other, &other), Choice::Uniform);
-        // A KLV2 or KWG alone does not match.
-        assert_eq!(decide(None, &nwl_kwg, &other), Choice::Uniform);
-        assert_eq!(decide(Some(&v2_nwl), &nwl_kwg, &other), Choice::Uniform);
-        // Macondo's and MAGPIE's NWL23 files work in every combination.
+        // V2 wherever it is there, whatever the lexicon.
+        for (kwg, klv) in [(&nwl_kwg, &nwl_klv), (&other, &other), (&nwl_kwg, &other), (&other, &nwl_klv)] {
+            assert_eq!(decide(Some(&v2_nwl), kwg, klv), Choice::V2);
+        }
+        // Without it V1, on published NWL23 files in every combination only.
         for kwg in &racknet::NWL23_KWG_SHA256 {
             for klv in &racknet::NWL23_KLV_SHA256 {
-                assert_eq!(decide(Some(&v2_nwl), kwg, klv), Choice::V2);
                 assert_eq!(decide(None, kwg, klv), Choice::V1);
-                assert_eq!(decide(Some(&v2_other), kwg, klv), Choice::V1);
-                // One published file beside another lexicon's does not.
-                assert_eq!(decide(Some(&v2_nwl), kwg, &other), Choice::Uniform);
-                assert_eq!(decide(Some(&v2_nwl), &other, klv), Choice::Uniform);
-                // The word graph's hash is not a leave table's.
-                assert_eq!(decide(Some(&v2_nwl), klv, kwg), Choice::Uniform);
+                assert_eq!(decide(None, kwg, &other), Choice::Uniform);
+                assert_eq!(decide(None, &other, klv), Choice::Uniform);
+                assert_eq!(decide(None, klv, kwg), Choice::Uniform);
             }
         }
+        assert_eq!(decide(None, &other, &other), Choice::Uniform);
         assert_eq!(describe(Choice::V1), "v1 built-in");
-        assert_eq!(describe(Choice::Uniform), "uniform (racknet lexicon mismatch)");
+        assert_eq!(describe(Choice::Uniform), "uniform (no RackNet for this lexicon)");
     }
     #[test]
     fn canonical_order_is_a_permutation() {

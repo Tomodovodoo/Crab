@@ -87,18 +87,29 @@ quotes). To go back: `setconfig zig-engine ""` and unset `MACONDO_ZIG_ENGINE`.
 
 With the `-cuda` download and the [CUDA libraries](cli.md#cuda-runtime-libraries)
 (`crab setup gpu`), Crab plays its moves in Macondo with the GPU engine by itself, if the
-word list is NWL23. Simulations stay with the CPU engine, because only that one has the table for
-each ply, the heat map, and the tile and play counts.
+word list is NWL23. It simulates with it too, with 8 or more tiles in the bag. The table for each
+ply, the heat map, and the tile and play counts come from simulations that the CPU runs beside it.
 
-You can also have the GPU engine simulate:
+The GPU engine looks as far ahead as it needs. The number of plies that you give Macondo
+(`sim -plies 2`) says how far the table goes. With `crab setup macondo --cpu` the CPU engine
+simulates exactly that many.
+
+So the Equity column is not what it is with that number of plies. It is the change you can expect in
+the score difference after as many moves by your opponent as by you. With 2 plies it would count
+your next move and not the answer to it, which makes it some 40 points higher for every move. Compare
+the moves with each other, not with a simulation by another engine. Iters is smaller too: one
+simulation by the GPU engine is worth many of the CPU's.
+
+In the first five to fifteen seconds the GPU engine loads. Until then the CPU engine plays. A
+simulation that begins then with a stopping condition or a number of iterations is the CPU engine's
+to its end, with the number of plies that you gave. Any other goes on with the GPU engine when it is
+ready.
+
+With another word list you have to name the GPU engine:
 
 ```sh
 crab setup macondo --gpu
 ```
-
-This has a price: a simulation for which Macondo sends no number of plies, such as a plain `sim` in
-its shell, then goes to the GPU engine, and the table for each ply, the heat map and the counts are
-missing. With a number of plies (`sim -plies 2`) the CPU engine still simulates, with all of them.
 
 (Or `setup macondo gpu` in the console.) That creates a small launcher script in
 Crab's data folder running `crab siu --engine hybrid` and points Macondo's
@@ -122,7 +133,7 @@ are in [api/siu.md](api/siu.md#options).
 | --- | --- |
 | Load a CGP or GCG, list moves (`gen`) | Works |
 | Simulate (`sim`), with win chance, equity and iterations | Works |
-| Details of a simulation: table for each ply, heat map, tile and play counts | Works. After `crab setup macondo --gpu` only if you give a number of plies |
+| Details of a simulation: table for each ply, heat map, tile and play counts | Works |
 | Guess the opponent's tiles (`infer`), and simulate with that guess | Works |
 | Pre-endgame (`peg`), 1 to 7 tiles in the bag | Works. It says how many tile orders it looked at, and for how many the result is proved |
 | Endgame (`endgame`), empty bag | Works |

@@ -2,7 +2,7 @@
 //! `go infer`), from the same rack models the search deals worlds from.
 //!
 //! The proposal is `racknet`'s model for the lexicon (`multiset::choose_model`):
-//! RackNet V2 where its weights match the lexicon, the built-in V1 on NWL23,
+//! RackNet V2 where its file is there, else the built-in V1 on NWL23,
 //! and the physical prior elsewhere, always mixed with the uniform share
 //! `snis::EPSILON`, exactly as worlds are dealt. A read draws leaves from it
 //! and scores each distinct leave exactly:

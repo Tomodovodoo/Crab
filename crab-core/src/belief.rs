@@ -165,10 +165,10 @@ pub(crate) fn racknet_choice(lex: &Kwg, klv: &Klv) -> multiset::Choice {
             static NOTICE: std::sync::Once = std::sync::Once::new();
             NOTICE.call_once(|| eprintln!("crab: the RackNet file is not here; the smaller RackNet inside crab guesses the opponent's tiles"));
         }
-        // Neither model was fitted on this lexicon.
+        // No V2, and V1 was not fitted on this lexicon.
         multiset::Choice::Uniform => {
             static NOTICE: std::sync::Once = std::sync::Once::new();
-            NOTICE.call_once(|| eprintln!("crab: RackNet knows only the published NWL23 files; with this word list crab guesses the opponent's tiles from their last move alone"));
+            NOTICE.call_once(|| eprintln!("crab: the RackNet file is not here, and the smaller RackNet inside crab knows only NWL23; crab guesses the opponent's tiles from their last move alone"));
         }
     }
     choice
@@ -216,7 +216,7 @@ impl RootBelief {
             }
             RackBelief::BayesianSnis(_) | RackBelief::SnisUnit => {
                 // The proposal is racknet's own model for this lexicon: V2
-                // where its weights match, V1 on NWL23. Elsewhere SNIS
+                // where its file is there, else V1 on NWL23. Elsewhere SNIS
                 // weighs the physical prior, and snis-unit deals uniform
                 // worlds as racknet does.
                 let choice = racknet_choice(lex, klv);

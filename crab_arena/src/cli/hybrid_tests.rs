@@ -58,7 +58,7 @@ impl Scorer<f32> for Simulated {
 /// failure of a test's stand-in for the whole GPU.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::cli) fn mocked(
-    data: &Data, view: &View, opening: &Report, req: &Request, beside: Option<anytime::Beside>, deals: &anytime::Deals, limits: &Limits,
+    data: &Data, view: &View, opening: &Report, req: &Request, matched: &[crab_core::movegen::Action], beside: Option<anytime::Beside>, deals: &anytime::Deals, limits: &Limits,
     report: &mut dyn FnMut(&Report),
 ) -> Option<Result<Report>> {
     let device = *DEVICE.lock().unwrap_or_else(|p| p.into_inner());
@@ -76,7 +76,7 @@ pub(in crate::cli) fn mocked(
         (6, ReplySearch::default())
     };
     let settings = anytime::Settings {
-        opening, multipv: req.multipv, seed: req.seed, start: req.start, depth, reply, batch: 128, valuation: Valuation::ModelWithEmptyLeaves,
+        opening, multipv: req.multipv, matched, seed: req.seed, start: req.start, depth, reply, batch: 128, valuation: Valuation::ModelWithEmptyLeaves,
     };
     let workers = rayon::ThreadPoolBuilder::new().num_threads(req.threads.unwrap_or(2)).build().unwrap();
     let encode = |leaf: Leaf<'_, '_>| leaf.native_mp;
@@ -317,18 +317,84 @@ fn the_gpu_analysis_takes_every_request_it_can_honour() {
         let (text, _) = go(&live, "go sim iterations 20");
         assert!(gpu(&text) && text.contains("x-crab-known-opponent-tiles conditioned"), "{text}");
     }
-    // What only the classical analyser does goes there, and says so.
+    // Too short for the net: the classical analyser does it, and says so.
     live.send(&format!("position cgp {T7}"));
-    for go_line in ["go sim depth 2 iterations 20", "go sim movetime 50"] {
-        let (text, _) = go(&live, go_line);
-        assert!(text.contains("info string ignored X-Crab-Engine") && !gpu(&text), "{text}");
-    }
+    let (text, _) = go(&live, "go sim movetime 50");
+    assert!(text.contains("info string ignored X-Crab-Engine") && !gpu(&text), "{text}");
     live.send(&format!("position cgp {}", &BAG3_CGP));
     let (text, _) = go(&live, "go sim movetime 600");
     assert!(!text.contains("x-crab-search=crab-deep-hybrid") && text.contains("bestmove"), "{text}");
 }
 
 pub(super) const BAG3_CGP: &str = "5PLEWS4C/9CHINTZ/9R4A/9I1G2R/9M1E3/7MOP1O3/6FEU1GI3/5TATTlED3/6Q2AR1A2/2V2YIN1XU1UH1/F1INJERA2NORIA/A1TOONS3DEETS/D1A1E7I1K/GULLY9O/E13I BBEEIOW/ 344/327 0 -lex NWL23";
+
+/// The net's answer has the ply figures and the tables for `result`, from the
+/// CPU's lines beside it: with every limit, after a stop at any moment, for the
+/// plies that `depth` names, and by default where nobody named an engine. A
+/// fixed amount of work gives the same ones on any number of threads.
+#[test]
+#[ignore = "needs CRAB_TEST_DATA"]
+fn the_gpu_analysis_has_ply_figures_and_tables() {
+    let _serial = serial();
+    let Some(dir) = data_dir() else { return };
+    let plies = |row: &str| (1..=8).take_while(|k| row.contains(&format!(" ply{k}score "))).count();
+    // What `result` says of the last search's leader, and of the reply to it.
+    let results = |live: &Live, text: &str| {
+        let leader = text.split("bestmove ").nth(1).unwrap().split_whitespace().next().unwrap().to_string();
+        let from = live.buf.len();
+        for ask in ["tiles".to_string(), format!("scores {leader} 1"), format!("heatmap {leader} 2"), format!("followups {leader} 1")] {
+            live.send(&format!("result {ask}"));
+        }
+        live.send("isready");
+        while !live.buf.has_since(from, b"readyok") {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let said = live.buf.text()[from..].to_string();
+        assert!(!said.contains("error") && said.contains("info tiles racks ") && said.contains("info followups move "), "{text}\n{said}");
+        said
+    };
+    for player in ["crab-deep-hybrid", "best"] {
+        let live = ready(Options { player: player.into(), ..session(&dir, FAST) }, T7);
+        for (line, reach) in [("go sim movetime 900", 5), ("go sim depth 2 movetime 900", 2), ("go sim depth 7 iterations 210", 7)] {
+            let (text, _) = go(&live, line);
+            assert!(text.contains("x-crab-search=crab-deep-hybrid"), "{text}");
+            assert_eq!(text.contains("info string ignored depth"), line.contains("depth"), "{text}");
+            let rows = table(&text);
+            assert!(rows.len() == 64 && rows.iter().all(|r| plies(r) == reach), "{line}:\n{text}");
+            assert!(number(rows[0], "ply1iters") > 16., "{}", rows[0]);
+            results(&live, &text);
+        }
+        for wait in [60, 300, 1500] {
+            let from = live.buf.len();
+            live.send("go sim");
+            std::thread::sleep(Duration::from_millis(wait));
+            live.send("stop");
+            let text = answered(&live, from);
+            // On a full machine nothing may have been valued by the first stop.
+            if number(table(&text)[0], "iters") > 0. {
+                results(&live, &text);
+            }
+        }
+    }
+    // A move the user adds has as many worlds as any other, also in the part
+    // without an end, where several waves are under way at a time.
+    let live = ready(session(&dir, FAST), T7);
+    let long = |t: &str| t.lines().any(|l| l.starts_with("info progress") && l.contains("x-crab-level") && number(l, "x-crab-level") >= 2.);
+    for text in [go(&live, "go sim movetime 900 also pass").0, go_until(&live, &format!("{SETTLED} also pass"), long)] {
+        assert!(text.contains("x-crab-search=crab-deep-hybrid"), "{text}");
+        let rows = table(&text);
+        let most = rows.iter().map(|r| number(r, "iters")).fold(0., f64::max);
+        let added = number(rows.iter().find(|r| r.starts_with("info sim move pass ")).expect("the pass"), "iters");
+        assert!(added >= 0.8 * most, "{added} of {most}:\n{text}");
+    }
+    let fixed = |threads: usize| {
+        let live = ready(session(&dir, FAST), T7);
+        live.send(&format!("setoption name Threads value {threads}"));
+        let (text, _) = go(&live, "go sim iterations 240 seed 9 also pass");
+        (table(&text).join("\n"), results(&live, &text))
+    };
+    assert_eq!(fixed(1), fixed(3));
+}
 
 /// A GPU that fails after a while: its table stays the answer until the
 /// classical analysis has more to say, the clock is kept, and the session
@@ -483,24 +549,36 @@ fn a_gpu_that_fails_in_a_long_analysis_leaves_the_cpus() {
 }
 
 /// While the player loads, the classical analysis answers; the net takes over
-/// when it is there.
+/// when it is there. So too in a simulation of a minute with an engine that
+/// nobody named.
 #[test]
 #[ignore = "needs CRAB_TEST_DATA"]
 fn an_analysis_works_while_its_player_loads() {
     let _serial = serial();
     let Some(dir) = data_dir() else { return };
-    let o = session(&dir, FAST);
+    for (player, go) in [(super::super::HYBRID, "go sim x-crab-interval 50"), (super::super::BEST, "go sim movetime 60000 x-crab-interval 50")] {
+        the_net_takes_over(Options { player: player.into(), ..session(&dir, FAST) }, go);
+    }
+}
+
+fn the_net_takes_over(o: Options, go: &str) {
     let hold = Hold::builds();
     let live = Live::on(o);
     live.send(&format!("position cgp {T7}"));
-    let text = go_until(&live, "go sim x-crab-interval 50", |t| t.lines().any(|l| l.starts_with("info progress") && number(l, "iters") > 0.));
-    assert!(text.contains("x-crab-player=anytime-analysis") && !text.contains("x-crab-search="), "{text}");
+    let text = go_until(&live, go, |t| t.lines().any(|l| l.starts_with("info progress") && number(l, "iters") > 0.));
+    assert!(text.contains("x-crab-player=anytime-analysis") && !text.contains("x-crab-search=") && !text.contains(super::super::LOADING), "{text}");
     assert!(number(table(&text)[0], "iters") > 0. && !table(&text)[0].contains("x-crab-unvalued"), "{text}");
     let from = live.buf.len();
-    live.send("go sim x-crab-interval 50");
+    live.send(go);
     std::thread::sleep(Duration::from_millis(500));
     drop(hold);
-    live.wait_for("x-crab-level 1", 1, Duration::from_secs(60));
+    // The net counts its own worlds, and begins with a few.
+    let began = Instant::now();
+    let worlds = || live.buf.text()[from..].lines().filter(|l| l.starts_with("info progress")).map(|l| number(l, "iters")).collect::<Vec<_>>();
+    while !worlds().windows(2).any(|w| w[1] < w[0] / 2.) {
+        assert!(began.elapsed() < Duration::from_secs(60), "the net never took over:\n{}", live.buf.text());
+        std::thread::sleep(Duration::from_millis(5));
+    }
     live.send("stop");
     assert!(answered(&live, from).contains("x-crab-search=crab-deep-hybrid"));
 }
@@ -514,16 +592,20 @@ fn waiting_for_the_device_costs_no_cpu() {
     let _serial = serial();
     let Some(dir) = data_dir() else { return };
     let live = ready(session(&dir, Device { packet: Duration::from_secs(8), ..FAST }), T7);
-    let from = live.buf.len();
-    live.send("go sim x-crab-interval 50");
-    std::thread::sleep(Duration::from_millis(2500));
-    let (cpu0, wall0) = (process_cpu(), Instant::now());
-    std::thread::sleep(Duration::from_secs(2));
-    let (cpu, wall) = (process_cpu() - cpu0, wall0.elapsed());
+    let (from, sent) = (live.buf.len(), Instant::now());
+    live.send(SETTLED);
+    // The lines for the ply figures of two moves are soon done.
+    let share = loop {
+        let (cpu, wall) = (process_cpu(), Instant::now());
+        std::thread::sleep(Duration::from_secs(2));
+        let share = (process_cpu() - cpu).as_secs_f64() / wall.elapsed().as_secs_f64();
+        eprintln!("{:.1}% of a core after {:?}", share * 100., sent.elapsed());
+        if share < 0.08 || sent.elapsed() > Duration::from_secs(15) {
+            break share;
+        }
+    };
     live.send("stop");
     let text = answered(&live, from);
-    let share = cpu.as_secs_f64() / wall.as_secs_f64();
-    eprintln!("{:.1}% of a core over {wall:?}", share * 100.);
     assert!(text.matches("info progress").count() >= 5, "{text}");
     assert!(share < 0.08, "{:.1}% of a core", share * 100.);
     given_up();

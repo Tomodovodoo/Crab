@@ -564,12 +564,25 @@ fn ranked(prepared: &Prepared<'_>, map: &WordMap, subsets: &Subsets, bag: usize,
     if k == 0 {
         return Vec::new();
     }
+    // A first play is worth the same across and down. Only across is listed,
+    // as people and other engines write it.
+    let opening = prepared.cells[0].iter().all(|c| c.tile == 0);
     let mut ranked = Ranked {
-        k,
+        k: if opening { usize::MAX } else { k },
         rows: vec![subsets.pass()],
     };
     subsets.exchanges(bag, |action, equity| ranked.offer(action, 0, equity));
-    search(prepared, map, subsets, tiles_left::by_played(bag), ranked).done()
+    let mut rows = search(prepared, map, subsets, tiles_left::by_played(bag), ranked).done();
+    if opening {
+        rows.retain(|r| !first_play_down(r.action));
+        rows.truncate(k);
+    }
+    rows
+}
+
+/// Whether a play on an empty board goes down.
+pub(crate) fn first_play_down(action: Action) -> bool {
+    matches!(action, Action::Place(s) if s[1] != 0 && (s[1] >> 6) - (s[0] >> 6) == 15)
 }
 
 fn search<W: Winners>(prepared: &Prepared<'_>, map: &WordMap, subsets: &Subsets, placed: [f32; 8], best: W) -> W {

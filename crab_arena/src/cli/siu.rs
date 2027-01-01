@@ -10,7 +10,7 @@ use super::{Engine, Options, Request, Sink, emit, format, position::{rack_text, 
 use anyhow::{Result, anyhow, bail, ensure};
 use crab_core::{
     belief::read::Read,
-    player::{analysis::Phase, plystats::Summary},
+    player::{analysis::{Phase, Summaries}, plystats::Summary},
 };
 
 pub type Lines = Box<dyn Iterator<Item = String>>;
@@ -107,7 +107,8 @@ struct Session {
 /// What a finished search leaves for `result` queries.
 #[derive(Clone)]
 enum Kept {
-    Sim(std::sync::Arc<Summary>, super::position::Position, std::sync::Arc<super::Data>, Option<std::sync::Arc<Inferred>>),
+    /// With the move that led.
+    Sim(std::sync::Arc<Summary>, crab_core::movegen::Action, super::position::Position, std::sync::Arc<super::Data>, Option<std::sync::Arc<Inferred>>),
     Read(std::sync::Arc<Read>),
     Peg(std::sync::Arc<super::peg::Peg>, super::position::Position, std::sync::Arc<super::Data>),
 }
@@ -450,7 +451,7 @@ fn go(s: &mut Session, args: &str) -> Result<()> {
     }
     // SIU's progress comes about once a second; Macondo's desktop app expects
     // a sim's first report after one (gui TestSim).
-    let mut req = Request { multipv: usize::MAX, strict: true, start: arrived, interval_ms: 1000, summaries: true, ..Request::default() };
+    let mut req = Request { multipv: usize::MAX, strict: true, start: arrived, interval_ms: 1000, summaries: Summaries::Final, ..Request::default() };
     let mut top = None;
     let mut depth = None;
     let mut cap = None;
@@ -588,15 +589,19 @@ fn go(s: &mut Session, args: &str) -> Result<()> {
     );
     match (mode, depth) {
         (_, None) => {}
-        ("sim" | "auto", Some(d)) if !turn && bag > 0 => req.plies = Some(d),
+        ("sim" | "auto", Some(d)) if !turn && bag > 0 => req.depth = Some(d),
         _ => notes.push("info string ignored depth".into()),
     }
-    // The hybrid analyses bags 8 and up; a rollout depth and a time too
-    // short for the net go to the classical analyser.
+    // The hybrid analyses bags 8 and up; a time too short for the net goes to
+    // the classical analyser.
     let hybrid_set = e.player == super::HYBRID;
     let analyser = if mode == "gen" || turn { None } else { Some(e.analyser(&req)?) };
     if hybrid_set && bag >= 8 && mode != "gen" && (if turn { known } else { req.classical_only() }) {
         notes.push("info string ignored X-Crab-Engine".into());
+    }
+    // It looks as far ahead as it needs, whatever `depth` says.
+    if let Some(d) = req.depth && analyser.as_ref().is_some_and(|a| a.as_ref().is_none_or(super::runs_hybrid)) {
+        notes.push(format!("info string ignored depth\ninfo string x-crab-depth the GPU engine looks as far ahead as it needs: depth {d} is how far the figures for each ply go"));
     }
     // A game turn names its player when the turn ends, since the player may
     // still be loading when the turn starts; an analysis names it now.
@@ -750,7 +755,7 @@ fn go(s: &mut Session, args: &str) -> Result<()> {
                         (choice, pending_v2)
                     };
                     let inferred = Inferred::of(read_of.0, read_of.1, read_of.2, proposal).map(std::sync::Arc::new);
-                    *kept.lock().unwrap_or_else(|p| p.into_inner()) = Some(Kept::Sim(summary.clone(), pos.clone(), searched.clone(), inferred));
+                    *kept.lock().unwrap_or_else(|p| p.into_inner()) = Some(Kept::Sim(summary.clone(), r.lines[0].action, pos.clone(), searched.clone(), inferred));
                 }
                 let mut text = String::new();
                 // Named here if the head could not, or if a failed GPU has
@@ -807,7 +812,7 @@ fn result(s: &Session, args: &str) -> Result<String> {
     if matches!(kind, "leave" | "leaves" | "leavetiles") {
         let read = match kept {
             Some(Kept::Read(read)) => read,
-            Some(Kept::Sim(_, pos, data, Some(inferred))) => inferred.read(&pos, &data)?,
+            Some(Kept::Sim(_, _, pos, data, Some(inferred))) => inferred.read(&pos, &data)?,
             Some(Kept::Sim(..)) => bail!("no-result the last sim dealt uniformly, with no read of the last move: run go infer, or a sim with useinference"),
             Some(Kept::Peg(..)) | None => bail!("no-result no read is kept: run go infer first"),
         };
@@ -826,9 +831,9 @@ fn result(s: &Session, args: &str) -> Result<String> {
         return Ok(text.trim_end().to_string());
     }
     ensure!(matches!(kind, "heatmap" | "scores" | "lanes" | "followups" | "tiles"), "unsupported-result {kind}");
-    let Some(Kept::Sim(summary, pos, data, _)) = kept else { bail!("no-result no sim is kept: run a sim first") };
+    let Some(Kept::Sim(summary, leader, pos, data, _)) = kept else { bail!("no-result no sim is kept: run a sim first") };
     if kind == "tiles" {
-        let Some((_, arm)) = summary.arms.get(summary.leader) else { bail!("no-result no rollouts") };
+        let Some(arm) = summary.arm(leader) else { bail!("no-result no rollouts") };
         ensure!(arm.racks > 0, "no-result no rollouts");
         let mut out = String::new();
         for (t, (&present, &count)) in arm.present.iter().zip(&arm.count).enumerate() {
@@ -842,7 +847,7 @@ fn result(s: &Session, args: &str) -> Result<String> {
     }
     let m = *words.get(1).ok_or_else(|| anyhow!("bad-move result {kind} needs a move and a ply"))?;
     let (action, _) = pos.find_siu(m, &data.kwg).map_err(|e| anyhow!("bad-move {m}: {e:#}"))?;
-    let Some(arm) = summary.arm(action) else { bail!("bad-move {m} was not a candidate of the last sim") };
+    let Some(arm) = summary.arm(action) else { bail!("bad-move {m} was not a candidate of the last sim, or came in too late to have figures") };
     let ply: usize = words
         .get(2)
         .and_then(|v| v.parse().ok())

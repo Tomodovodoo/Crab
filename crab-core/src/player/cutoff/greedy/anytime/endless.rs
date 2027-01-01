@@ -324,10 +324,11 @@ impl<'a> Desk<'a> {
     }
 
     /// A piece, or the start of a long one, as waves the card likes. Moves
-    /// behind the others catch up on the worlds they miss.
+    /// behind the others catch up on the worlds they miss, and the matched ones
+    /// come along in every way.
     fn split(&mut self, (layer, to, arms): Piece) {
         let rows = self.rows(layer);
-        let mut behind: Vec<(u64, usize)> = arms.into_iter().map(|a| (self.held(layer, a), a)).filter(|b| b.0 < to).collect();
+        let mut behind: Vec<(u64, usize)> = arms.into_iter().chain(self.known.table.matched.iter().copied()).map(|a| (self.held(layer, a), a)).filter(|b| b.0 < to).collect();
         behind.sort_unstable();
         behind.dedup();
         for i in 0..behind.len() {
