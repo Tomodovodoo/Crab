@@ -10,14 +10,22 @@
 - **Crab uses up to 64 threads by itself.** It stopped at 32, so a processor with 64 cores ran at half.
   Nobody has measured how much stronger it plays with more than 32.
 
-### For programs that play with Crab
+### See what Crab thinks while it plays
 
-- **Crab can show its search while it plays.** Add `x-crab-live 1000` to `go auto`, and about once a second
-  it sends the best moves with their win chance, and its guess of what the opponent kept, which gets better
-  while it thinks. At the end come the win chance of the move it played and the time each search took.
-  `crab siu --live` does it for every
-  turn, for a program that you cannot change. Without it nothing changes. It took less than 1% of the search's time when we measured it.
-  [The lines](docs/api/siu.md#live-turns)
+Start Crab with:
+
+```
+crab siu --live
+```
+
+With every move it now sends, once a second, the best moves with their win chance and its guess of the
+opponent's tiles, which gets better while it thinks. At the end come the win chance of the move it played
+and the time each search took. `--live 500` makes it twice a second. Without `--live` nothing changes. It
+took less than 1% of the search's time when we measured it.
+
+`crab siu` is what you enter as the engine in another program, such as Macondo or a stream's own tool.
+That program has to show the new lines. For the people who write one: [the lines, and how to switch them
+on for one move](docs/api/siu.md#live-turns)
 
 ## 0.2.4
 
