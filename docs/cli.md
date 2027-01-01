@@ -902,8 +902,13 @@ for the Python client.
 SIU 0.3 on stdin and stdout, for programs that start an engine, such as Macondo. It supports `gen sim infer endgame peg auto stream stop seed top`, and
 these options: `Threads`, `DataPath`, `EndgameHash`, `Lexicon`,
 `LetterDistribution`, `FullRacks`, `X-Crab-RackModel`, `X-Crab-Engine`,
+`X-Crab-Info`, `X-Crab-Interval`,
 `X-Crab-Opp-Kept`, `X-Crab-Opp-Drawn` and `X-Crab-Opp-Known`. Crab answers
 options and parameters that it does not use with `info string ignored ...`.
+
+During a turn Crab sends its best move so far and its win chance about once a second. For a broadcast, start
+it with `crab siu --live` (or `--live 500` for twice a second): every turn then also shows its best moves, its
+guess of the opponent's tiles and the time each search took ([turn reports](api/siu.md#turn-reports)).
 
 The clock of a search starts when the command arrives. Send `isready` after
 `position` if you want everything loaded first. `go auto` also takes a game

@@ -1520,7 +1520,7 @@ mod tests {
         let paper = Paper::default();
         let opts = Options {
             data: Some(concat!(env!("CARGO_MANIFEST_DIR"), "/../data").into()), lexicon: "ENABLE".into(), threads: 1,
-            rack_model: super::super::RackBelief::Uniform, player: super::super::CHAMPION.into(), named: true, interval: 0, live: false, rest: Vec::new(),
+            rack_model: super::super::RackBelief::Uniform, player: super::super::CHAMPION.into(), named: true, interval: 0, info: super::super::siu::Info::Quiet, rest: Vec::new(),
         };
         let lines: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
         serve(Box::new(lines.into_iter()), &opts, Arc::new(Mutex::new(Box::new(paper.clone()))), false).unwrap();

@@ -320,43 +320,73 @@ class Searches(unittest.TestCase):
         self.assertTrue(is_bestmove(got[-1]), got[-3:])
         self.assertTrue(MOVE.match(got[-1].split()[1]), got[-1])
 
-    def test_a_turn_reports_as_an_analysis_does(self):
-        self.s.position(MIDGAME)
-        heads = ("info progress ", "info sim move ", "info infer leave ", "info x-crab-stage ")
-        got = self.s.go("auto movetime 2500 x-crab-interval 500", timeout=20)
+    def reports(self, go, option=None):
+        """The lines of a turn by kind: progress, moves, leaves, stages."""
+        if option:
+            self.s.e.send("setoption name " + option)
+        got = self.s.go("auto movetime 1200 " + go, timeout=20)
         self.assertTrue(is_bestmove(got[-1]), got[-3:])
-        progress = [l.split() for l in got if l.startswith("info progress ")]
-        self.assertGreaterEqual(len(progress), 3, got)
-        last = dict(zip(progress[-1][2::2], progress[-1][3::2]))
-        self.assertEqual(last["best"], got[-1].split()[1], got)
-        moves = [l.split() for l in got if l.startswith("info sim move ")]
-        self.assertTrue(moves, got)
-        for m in moves:
-            keys = dict(zip(m[4::2], m[5::2]))
-            self.assertTrue(MOVE.match(m[3]), m)
-            self.assertTrue(0 <= float(keys["wp"]) <= 100 and int(keys["iters"]) > 0 and keys["leave"], m)
-        self.assertTrue([l for l in got if l.startswith("info x-crab-stage name ")], got)
         # The protocol's own rules: who searches comes before any result, and
         # an info line is a kind and then pairs.
         who = [i for i, l in enumerate(got) if l.startswith("info string provenance ")]
-        first = next(i for i, l in enumerate(got) if l.startswith(("info sim ", "info infer ")))
-        self.assertLess(who[0], first, got)
+        first = [i for i, l in enumerate(got) if l.startswith(("info sim ", "info infer "))]
+        self.assertTrue(who and (not first or who[0] < first[0]), got)
         for l in got:
             if l.startswith("info ") and not l.startswith("info string "):
                 keys = l.split()[2::2]
                 self.assertTrue(len(l.split()) % 2 == 0 and all(re.match(r"[a-z][a-z0-9_-]*$", k) for k in keys), l)
-        # By default too, and never when told not to.
-        got = self.s.go("auto movetime 1000", timeout=20)
-        self.assertTrue([l for l in got if l.startswith("info progress ")], got)
-        for quiet in ["go", "option"]:
-            if quiet == "option":
-                self.s.e.send("setoption name X-Crab-Interval value 0")
-            got = self.s.go("auto movetime 500" + (" x-crab-interval 0" if quiet == "go" else ""), timeout=20)
-            self.assertFalse([l for l in got if l.startswith(heads)], got)
+        heads = ("info progress ", "info sim move ", "info infer leave ", "info x-crab-stage name ")
+        return got, [[l for l in got if l.startswith(h)] for h in heads]
+
+    def test_a_turn_reports_what_it_is_asked_for(self):
+        self.s.position(MIDGAME)
+        # By default the progress line alone.
+        got, (progress, moves, leaves, stages) = self.reports("x-crab-interval 300")
+        self.assertGreaterEqual(len(progress), 3, got)
+        self.assertFalse(moves or leaves or stages, got)
+        last = progress[-1].split()
+        last = dict(zip(last[2::2], last[3::2]))
+        self.assertEqual(last["best"], got[-1].split()[1], got)
+        self.assertTrue(0 <= float(last["wp"]) <= 100, last)
+        # `top` adds that many moves to each set; the last follows a status
+        # line, where a reader of a sim looks for it.
+        got, (progress, moves, leaves, stages) = self.reports("x-crab-interval 300 top 2")
+        self.assertTrue(moves and not leaves and not stages, got)
+        status = [i for i, l in enumerate(got) if l.startswith("info sim status ")]
+        self.assertEqual(len(status), 1, got)
+        final = [l.split() for l in got[status[0]:] if l.startswith("info sim move ")]
+        self.assertEqual(len(final), 2, got)
+        self.assertEqual(final[0][3], got[-1].split()[1], got)
+        value = dict(zip(progress[-1].split()[2::2], progress[-1].split()[3::2]))["wp"]
+        self.assertEqual(dict(zip(final[0][4::2], final[0][5::2]))["wp"], value, "one value for one move")
+        size = 0
+        for l in got:
+            size = 0 if l.startswith("info progress ") else size + l.startswith("info sim move ")
+            self.assertLessEqual(size, 2, got)
+        # All of it, for one turn and for the session.
+        got, (_, moves, _, stages) = self.reports("x-crab-info full")
+        self.assertTrue(moves and stages, got)
+        for m in moves:
+            keys = dict(zip(m.split()[4::2], m.split()[5::2]))
+            self.assertTrue(MOVE.match(m.split()[3]) and int(keys["iters"]) > 0 and keys["leave"], m)
+        got, (_, moves, _, stages) = self.reports("", option="X-Crab-Info value full")
+        self.assertTrue(moves and stages, got)
+        # Nothing, each way to say so. A `top` it has no use for is said.
+        got, kinds = self.reports("x-crab-info quiet top 3")
+        self.assertFalse(any(kinds), got)
+        self.assertIn("info string ignored top", got)
+        got, kinds = self.reports("x-crab-interval 0")
+        self.assertFalse(any(kinds), got)
+        got, kinds = self.reports("", option="X-Crab-Interval value 0")
+        self.assertFalse(any(kinds), got)
         # The names of 0.2.5.
-        got = self.s.go("auto movetime 500 x-crab-live 100", timeout=20)
-        self.assertTrue([l for l in got if l.startswith("info progress ")], got)
-        self.s.e.send("setoption name X-Crab-Live value 1000")
+        got, (_, moves, _, _) = self.reports("x-crab-live 100")
+        self.assertTrue(moves, got)
+        got, (_, moves, _, _) = self.reports("", option="X-Crab-Live value 1000")
+        self.assertTrue(moves, got)
+        self.s.e.send("setoption name X-Crab-Info value progress")
+        self.s.e.send("go auto x-crab-info loud")
+        self.assertTrue(self.s.e.read_until(lambda l: l.startswith("info string error bad-go x-crab-info"), timeout=5))
 
     def test_unknown_parameter_refuses_go(self):
         self.s.position(MIDGAME)

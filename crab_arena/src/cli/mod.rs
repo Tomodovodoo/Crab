@@ -2568,8 +2568,8 @@ pub struct Options {
     pub named: bool,
     /// How often a game turn over SIU reports its search, in ms; 0: never.
     pub interval: u64,
-    /// The command line says so, with `--live`.
-    pub live: bool,
+    /// What it reports. The command line's `--live` is `full`.
+    pub info: siu::Info,
     pub rest: Vec<String>,
 }
 
@@ -2579,7 +2579,7 @@ pub fn options(args: &[String], own_flags: bool) -> Result<Options> {
     let mut o = Options {
         data: None, lexicon: "NWL23".into(), threads: cores::default_threads(),
         rack_model: RackBelief::searched_default(),
-        player: BEST.into(), named: false, interval: siu::INTERVAL_MS, live: false, rest: Vec::new(),
+        player: BEST.into(), named: false, interval: siu::INTERVAL_MS, info: siu::Info::Progress, rest: Vec::new(),
     };
     let mut it = args.iter();
     let value = |it: &mut std::slice::Iter<String>, flag: &str| it.next().cloned().ok_or_else(|| anyhow!("usage {flag} needs a value"));
@@ -2595,7 +2595,7 @@ pub fn options(args: &[String], own_flags: bool) -> Result<Options> {
                 o.threads = v.parse().map_err(|_| anyhow!("usage --threads takes 1 to 256, not {v}"))?;
                 ensure!((1..=256).contains(&o.threads), "usage --threads takes 1 to 256, not {v}");
             }
-            // 0.2.5 needed it for what every turn does now.
+            // Every turn shows all it has: for broadcasts.
             "--live" => {
                 let ms = it.clone().next().filter(|v| v.starts_with(|c: char| c.is_ascii_digit()));
                 let ms = match ms {
@@ -2605,7 +2605,7 @@ pub fn options(args: &[String], own_flags: bool) -> Result<Options> {
                     }
                     None => siu::INTERVAL_MS,
                 };
-                (o.interval, o.live) = (ms, true);
+                (o.interval, o.info) = (ms, siu::Info::Full);
             }
             "--rack-model" => {
                 // Parsed only: the weights resolve after the handshake.
@@ -2733,7 +2733,7 @@ pub fn dispatch(args: &[String]) -> Result<bool> {
     }
     let (mode, rest) = if named { (args[0].as_str(), &args[1..]) } else { ("", args) };
     let opts = options(rest, matches!(mode, "analyze" | "fetch" | "lexica" | "import" | "leaves")).unwrap_or_else(|e| die(e));
-    if opts.live && !matches!(mode, "siu" | "") {
+    if opts.info == siu::Info::Full && !matches!(mode, "siu" | "") {
         die(anyhow!("usage --live is for crab siu"));
     }
     if opts.player == HYBRID && opts.lexicon != "NWL23" {

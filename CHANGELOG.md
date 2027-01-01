@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.7
+
+### For programs that play with Crab
+
+- **A turn now sends one short line a second, and more only if you ask.** The line has the best move so far,
+  its win chance and the time. 0.2.6 sent up to 31 lines each time.
+  - `go auto top 3` adds the 3 best moves.
+  - `go auto x-crab-info full` adds the 5 best moves, the 5 likeliest sets of tiles the opponent kept, and
+    the time each search took. `x-crab-info quiet` sends only the answer.
+  - `setoption name X-Crab-Info value full` does it for every turn, and so does starting with
+    `crab siu --live`, which suits a broadcast.
+  - [Turn reports](docs/api/siu.md#turn-reports)
+- **Fixed: `top` did nothing on a turn.** It now sets how many moves are shown.
+- **Fixed: Macondo's reader found no final moves in a turn's report.** The status line it looks for was missing.
+- **Changed from 0.2.6:** a move the search has dropped is marked `pruned 1`, as the SIU standard has it, and
+  no longer `x-crab-racing 0`.
+
 ## 0.2.6
 
 ### For programs that play with Crab
