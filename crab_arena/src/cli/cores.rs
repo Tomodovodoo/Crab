@@ -2,7 +2,8 @@
 
 /// One a core where two logical processors share each core: the second thread
 /// of a core adds little, and it leaves room for everything else that runs.
-/// Without such sharing, all cores but one. At most 32.
+/// Without such sharing, all cores but one. At most 64: nobody has
+/// measured more, and `--threads` takes it.
 pub(super) fn default_threads() -> usize {
     // What this process may use, which can be less than the machine has.
     let usable = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -17,7 +18,7 @@ fn threads(usable: usize, machine: Option<(usize, usize)>) -> usize {
         Some((cores, logical)) if 0 < cores && cores == logical => usable - 1,
         _ => usable / 2,
     };
-    threads.clamp(1, 32)
+    threads.clamp(1, 64)
 }
 
 #[cfg(windows)]
@@ -82,7 +83,8 @@ fn one_thread_a_core() {
     // Unknown, nonsense, and very many.
     assert_eq!(threads(8, None), 4);
     assert_eq!(threads(8, Some((0, 0))), 4);
-    assert_eq!(threads(128, Some((64, 128))), 32);
+    assert_eq!(threads(128, Some((64, 128))), 64);
+    assert_eq!(threads(256, Some((128, 256))), 64);
     if let Some((cores, logical)) = cores() {
         assert!(0 < cores && cores <= logical, "{cores} cores, {logical} logical processors");
         println!("{cores} cores, {logical} logical processors: {} threads", default_threads());

@@ -320,6 +320,36 @@ class Searches(unittest.TestCase):
         self.assertTrue(is_bestmove(got[-1]), got[-3:])
         self.assertTrue(MOVE.match(got[-1].split()[1]), got[-1])
 
+    def test_a_live_turn_shows_its_search(self):
+        self.s.position(MIDGAME)
+        head = "info x-crab-live "
+        quiet = self.s.go("auto movetime 1500", timeout=20)
+        self.assertFalse([l for l in quiet if l.startswith(head)], quiet)
+        got = self.s.go("auto movetime 2500 x-crab-live 500", timeout=20)
+        self.assertTrue(is_bestmove(got[-1]), got[-3:])
+        live = [l[len(head):].split() for l in got if l.startswith(head)]
+        status = [l for l in live if l[0] == "status"]
+        self.assertGreaterEqual(len(status), 3, got)
+        moves = [l for l in live if l[0] == "move"]
+        self.assertTrue(moves, got)
+        for m in moves:
+            keys = dict(zip(m[2::2], m[3::2]))
+            self.assertTrue(MOVE.match(m[1]), m)
+            self.assertTrue(0 <= float(keys["wp"]) <= 100 and int(keys["iters"]) > 0, m)
+        played = [l for l in live if l[0] == "played"]
+        self.assertEqual([l[1] for l in played], [got[-1].split()[1]], got)
+        self.assertTrue([l for l in live if l[0] == "stage"], got)
+        self.s.e.send("setoption name X-Crab-Live value 300")
+        got = self.s.go("auto movetime 1000", timeout=20)
+        self.assertTrue([l for l in got if l.startswith(head + "played ")], got)
+        self.s.e.send("setoption name X-Crab-Live value 0")
+        got = self.s.go("auto movetime 500", timeout=20)
+        self.assertFalse([l for l in got if l.startswith(head)], got)
+        refused = self.s.go("auto movetime 500 x-crab-live 5")
+        self.assertTrue(refused[-1].startswith("info string error bad-go x-crab-live"), refused)
+        analysis = self.s.go("sim movetime 500 x-crab-live 500", timeout=20)
+        self.assertIn("info string ignored x-crab-live", analysis)
+
     def test_unknown_parameter_refuses_go(self):
         self.s.position(MIDGAME)
         got = self.s.go("sim bogus 3")

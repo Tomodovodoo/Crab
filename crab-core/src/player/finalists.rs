@@ -322,6 +322,10 @@ pub(super) fn finish(
             published::post(view, published::Leader {
                 action: c.action, score: c.score, source: "finalists", rounds: lead.worlds, samples: c.samples, mean: lead.value, proven: false,
             });
+            let rounds = lead.worlds;
+            published::table(view, "finalists", rounds, || going.judged.iter().map(|j| published::Row {
+                action: raced[j.at].action, score: raced[j.at].score, win: j.value, samples: j.worlds, racing: true,
+            }).collect());
         }
     }
     let lines: Vec<Finalist> = going.judged().iter().map(|j| {

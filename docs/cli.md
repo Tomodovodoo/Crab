@@ -401,7 +401,8 @@ fetches anything.
 | Option | Values and default | Meaning |
 | --- | --- | --- |
 | `--lexicon NAME` | `NWL23` | The [word list](#word-lists). For `analyze`, `siu`, `json` and `bot`, the list that a position names goes first |
-| `--threads N` | `1` to `256`. Default: one a core, or all cores but one on processors that run one thread a core. At most 32 | Threads for the search |
+| `--live [MS]` | `100` to `60000`, `1000` when only `--live` | For `crab siu`: every game turn shows its moves, win chances and read of the opponent's tiles while it runs ([siu.md](api/siu.md#live-turns)) |
+| `--threads N` | `1` to `256`. Default: one a core, or all cores but one on processors that run one thread a core. At most 64 by itself | Threads for the search |
 | `--engine ENGINE` | `best` (default; `v2` in `crab json`), `v2` or `hybrid` | The [CPU engine or the GPU engine](#the-two-engines). `best` takes the best one this computer can run. The full names `crab-deep-v2` and `crab-deep-hybrid` work too |
 | `--rack-model MODEL` | `bayesian[:T]` (default, T = 3), `racknet`, `uniform` | How Crab [guesses the opponent's tiles](#opponent-rack-models---rack-model) |
 | `--data DIR` | One or more folders, separated by `;`, in quotes | Look for word lists [here first](#where-crab-looks-for-word-lists) |
@@ -689,6 +690,20 @@ blank.
 `crab-deep-hybrid` is a second engine, with a neural network. It needs an NVIDIA graphics
 card, a `-cuda` zip, and three NVIDIA libraries that `crab setup gpu` fetches. Once they are there,
 Crab plays with it by itself.
+
+### `crab setup best`
+
+Gets everything for Crab's best play on this computer: NWL23, RackNet, and, with an NVIDIA card and
+the `-cuda` zip, NVIDIA's libraries and both CrabNets, as `crab setup gpu` does. Then it says which
+engine and how many threads Crab will use, and how another program starts it.
+
+```sh
+crab setup best
+```
+
+There is nothing to set after that: Crab takes the best engine and a thread for each core by itself.
+`--yes` accepts NVIDIA's terms without a question. On a computer with an NVIDIA card, the version of
+Crab without the GPU engine fetches nothing and says which zip to get.
 
 ### `crab setup gpu`
 

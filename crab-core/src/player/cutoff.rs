@@ -1039,6 +1039,9 @@ fn race<T: Send>(
                     action: c.action, score: c.score, source: "race", rounds, samples: c.samples, mean: c.mean, proven: false,
                 });
             }
+            super::published::table(view, "race", rounds, || candidates.iter().enumerate().map(|(i, c)| super::published::Row {
+                action: c.action, score: c.score, win: c.mean, samples: c.samples, racing: i < k && active[i],
+            }).collect());
         }
         if last {
             break;

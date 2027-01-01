@@ -612,7 +612,11 @@ impl<'a> Weigher<'a> {
         // A deadline answer from the published leader says what the search
         // knows at this boundary.
         crate::player::published::note_impossible_here(self.likelihood.impossible());
-        if book.frozen() || self.likelihood.cached() < self.likelihood.cap {
+        let full = self.likelihood.cached() >= self.likelihood.cap;
+        if !book.frozen() && !self.likelihood.impossible() {
+            crate::player::published::leaves_here(full, || (book.leaves_weighed(), self.likelihood.cached()));
+        }
+        if book.frozen() || !full {
             return;
         }
         // A last move no scored leave could have played has no posterior
@@ -795,6 +799,11 @@ impl WorldBook {
     pub fn weight(&self, i: u32) -> f64 {
         let w = self.tilted(self.log_w[i as usize]);
         if self.unit { w } else { self.mixed(w) }
+    }
+
+    /// Every world's leave and its weight.
+    fn leaves_weighed(&self) -> Vec<(Rack, f64)> {
+        self.leaves.iter().enumerate().map(|(i, l)| (*l, self.weight(i as u32))).collect()
     }
 
     /// The same for a world this book does not hold, by its log W. Once the

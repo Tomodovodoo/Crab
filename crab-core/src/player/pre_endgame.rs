@@ -1247,6 +1247,9 @@ impl Search<'_> {
             mean: a.sum.win,
             proven: same || uniform && self.settled(best),
         });
+        published::table(&self.job.view, "pre-endgame", self.passes as u64, || self.arms.iter().map(|a| published::Row {
+            action: a.row.0, score: a.row.1, win: a.sum.win, samples: a.sum.cells as u64, racing: true,
+        }).collect());
     }
 
     /// Whether every move loses to nearly every rack. Better prices have

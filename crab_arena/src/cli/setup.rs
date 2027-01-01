@@ -23,7 +23,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const USAGE: &str = "usage crab setup <gpu|macondo> ...";
+const USAGE: &str = "usage crab setup <best|gpu|macondo> ...";
+const USAGE_BEST: &str = "usage crab setup best [--yes]";
 const USAGE_GPU: &str = "usage crab setup gpu [--yes] [--from DIR]";
 const USAGE_MACONDO: &str = "usage crab setup macondo [--cpu | --gpu | --engine best|v2|hybrid] [--rack-model MODEL] [--undo | --status] [--config FILE]";
 const RELEASES: &str = "https://github.com/Tomodovodoo/Crab/releases/download";
@@ -45,8 +46,9 @@ pub const HELP: &[(&str, &str, &str)] = &[
     ("doctor", "check this installation and say how to repair it", "doctor          one line for everything Crab needs, and a command for what is wrong"),
     (
         "setup",
-        "setup gpu or setup macondo: GPU libraries or Macondo 1.0 integration",
-        "setup gpu               say what is fetched, from where and under which terms\n\
+        "setup best: everything for the best play; or setup gpu, setup macondo",
+        "setup best [yes]        fetch all that the best play needs here, and say how it runs\n\
+         setup gpu               say what is fetched, from where and under which terms\n\
          setup gpu yes           accept the terms and fetch NVIDIA's libraries\n\
          setup macondo [gpu]     configure Macondo 1.0 (desktop app & shell) to use Crab\n\
          setup macondo undo      switch Macondo back to its own engine\n\
@@ -243,11 +245,27 @@ pub fn console(_: &mut Engine, words: &[&str], out: &Sink) -> Option<Result<()>>
             Offer::Ready(text) => text,
         }))),
         ["setup", "gpu", "yes" | "--yes"] => Some(install(None).map(|text| emit(out, &text))),
+        ["setup", "best"] => Some((|| {
+            // The card's part asks for a yes, which is part of the command here.
+            if card_to_set_up()? && let Offer::Fetch(text) = offer(None)? {
+                emit(out, &format!("{text}\nType `setup best yes` to accept and fetch them, with all else that the best play needs."));
+                return Ok(());
+            }
+            emit(out, &the_rest()?);
+            Ok(())
+        })()),
+        ["setup", "best", "yes" | "--yes"] => Some((|| {
+            if card_to_set_up()? {
+                emit(out, &install(None)?);
+            }
+            emit(out, &the_rest()?);
+            Ok(())
+        })()),
         ["setup", "macondo", rest @ ..] => {
             let args: Vec<String> = rest.iter().map(|s| (*s).to_string()).collect();
             Some(run_macondo(&args).map(|text| emit(out, &text)))
         }
-        ["setup", ..] => Some(Err(anyhow!("usage setup gpu [yes] | setup macondo [cpu|gpu|undo|status]"))),
+        ["setup", ..] => Some(Err(anyhow!("usage setup best [yes] | setup gpu [yes] | setup macondo [cpu|gpu|undo|status]"))),
         _ => None,
     }
 }
@@ -255,6 +273,7 @@ pub fn console(_: &mut Engine, words: &[&str], out: &Sink) -> Option<Result<()>>
 /// `crab setup gpu ...` or `crab setup macondo ...`.
 pub fn run(args: &[String]) -> Result<()> {
     match args.first().map(String::as_str) {
+        Some("best") => run_best(&args[1..]),
         Some("gpu") => run_gpu(&args[1..]),
         Some("macondo") => {
             println!("{}", run_macondo(&args[1..])?);
@@ -262,6 +281,54 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         _ => bail!("{USAGE}"),
     }
+}
+
+/// Whether there is an NVIDIA card whose libraries this build can use and
+/// lacks. A build without the GPU engine stops here: it says which has it.
+fn card_to_set_up() -> Result<bool> {
+    if PLATFORM.is_none() || crab_inference::device_check::driver().is_err() && !nvidia_card() {
+        return Ok(false);
+    }
+    ensure!(GPU_BUILD, "x-crab-gpu-setup this computer has an NVIDIA card, and this is the CPU version of Crab. Its best play needs the other one: {}. Unzip it and run `crab setup best` there", cuda_download());
+    Ok(best_engine().0 != super::HYBRID)
+}
+
+/// What the best play needs beside the card's libraries, and how to start it.
+fn the_rest() -> Result<String> {
+    let mut names = vec![store::DEFAULT.to_string(), "racknet".into()];
+    // The test runs in a process of its own: on Linux this one cannot see
+    // libraries that were fetched since it started.
+    let card = (GPU_BUILD && crab_inference::device_check::driver().is_ok()).then(gpu_test);
+    if matches!(card, Some(Ok(_))) {
+        names.extend(["crab-net".into(), "crab-net-2".into()]);
+    }
+    lexica::fetch_command(&names)?;
+    let (title, engine) = match card {
+        Some(Ok(t)) => ("Ready for the best play.".to_string(), format!("crab-deep-hybrid, on the GPU ({}, tested)", t.card)),
+        Some(Err(why)) => (format!("Ready, but not for the best play: the GPU engine does not run, because {why}."), "crab-deep-v2, on the processor".into()),
+        None => ("Ready for the best play.".into(), "crab-deep-v2, on the processor".into()),
+    };
+    let exe = std::env::current_exe().map_or_else(|_| "crab".into(), |p| strip_verbatim(p).display().to_string());
+    Ok(format!("\
+{title}
+  Engine    {engine}
+  Threads   {}, by itself (--threads N for another number)
+  Play      {exe}
+  Macondo   {exe} setup macondo
+  Programs  {exe} siu
+            {exe} siu --live   also shows win chances and the opponent's likely tiles during a turn
+Give a move the time you like with `go auto movetime 60000`. Nothing else needs to be set.",
+        super::cores::default_threads()))
+}
+
+/// `crab setup best [--yes]`.
+fn run_best(args: &[String]) -> Result<()> {
+    ensure!(args.iter().all(|a| matches!(a.as_str(), "--yes" | "-y")), "{USAGE_BEST}");
+    if card_to_set_up()? {
+        run_gpu(args)?;
+    }
+    println!("{}", the_rest()?);
+    Ok(())
 }
 
 /// `crab setup gpu [--yes] [--from DIR]`.

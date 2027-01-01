@@ -1153,6 +1153,10 @@ impl Search<'_> {
                 action, score, source: "late-mid", rounds: self.passes as u64, samples, mean, proven: false,
             };
             if settled { published::settle(self.view, leader) } else { published::post(self.view, leader) }
+            published::table(self.view, "late-mid", self.passes as u64, || self.arms.iter().zip(&self.job.root.rows).map(|(a, row)| published::Row {
+                action: row.0, score: row.1, win: (self.chance - a.gap).clamp(0., 1.),
+                samples: a.cells().iter().sum::<usize>() as u64, racing: true,
+            }).collect());
         }
     }
 

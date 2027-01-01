@@ -506,6 +506,7 @@ pub fn search_reply_halving<T: Send, S: Scorer<T>>(
     // Live SNIS. Every world (the CPU's, the control's and the net's) enters
     // one book, whose weights reach all means at each wave boundary.
     let weigher = slots.root_belief.as_ref().and_then(|b| b.weigher(kwg, klv, snis::threads()));
+    let _reading = published::Reading::of(view);
     let mut worlds = Worlds {
         weigher: weigher.as_ref(),
         book: weigher.as_ref().map_or_else(WorldBook::default, |w| w.book()),
@@ -559,6 +560,9 @@ pub fn search_reply_halving<T: Send, S: Scorer<T>>(
                 published::post(view, published::Leader {
                     action: field[i].action, score: field[i].score, source: "screen", rounds: seen, samples: seen, mean: worlds.cpu[i].mean, proven: false,
                 });
+                published::table(view, "screen", seen, || field.iter().zip(&worlds.cpu).map(|(c, w)| published::Row {
+                    action: c.action, score: c.score, win: w.mean, samples: w.samples(), racing: true,
+                }).collect());
             }
         }
         if waves.is_some() && slots.control.screen != control::ControlStats::SCREEN {
@@ -926,6 +930,9 @@ pub fn search_reply_halving<T: Send, S: Scorer<T>>(
                     action: c.action, score: c.score, source: "reply-halving", rounds, samples: c.samples,
                     mean: worlds.both(bag, i, c).0, proven: false,
                 });
+                published::table(view, "reply-halving", rounds, || field.iter().enumerate().map(|(i, c)| published::Row {
+                    action: c.action, score: c.score, win: worlds.both(bag, i, c).0, samples: c.samples, racing: arms.contains(&i),
+                }).collect());
             }
             if crate::player::published::answered() {
                 break 'stages;

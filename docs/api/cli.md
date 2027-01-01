@@ -42,7 +42,7 @@ They apply to every mode, and may come in any order after the mode.
 | --- | --- | --- |
 | `--data DIR[;DIR...]` | | Word list folders, searched first ([Word lists](#word-lists)) |
 | `--lexicon LEX` | `NWL23` | The lexicon for positions that do not name one |
-| `--threads N` | one a core (all but one core where a core runs one thread), at most 32 | 1–256 |
+| `--threads N` | one a core (all but one core where a core runs one thread), at most 64 | 1–256 |
 | `--rack-model MODEL` | `bayesian` (temperature 3) | [Rack models](#rack-models) |
 | `--engine best\|v2\|hybrid` | `best`; `v2` in `crab json` | The player: `crab-deep-v2` (CPU), or `crab-deep-hybrid` (a CUDA build and its weights). `best` is the hybrid where it can run at once, without a download, and the word list is NWL23, and else `crab-deep-v2`; one line on stderr says which. The full names are accepted too. Before 0.2.3 the default was `v2` |
 | `--weights FILE` | | The hybrid's weights from this file instead of the store ([Weights](#weights)), as `CRAB_SPATIAL_LEAF_MODEL` names them. A file that is not there or not readable exits 4 at startup, in every mode and with either engine |

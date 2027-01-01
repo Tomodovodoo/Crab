@@ -145,7 +145,7 @@ fn data_dir() -> Option<String> {
 /// A session's options as the command line gives them by default, on two
 /// threads: the rack model is bayesian.
 fn opts(dir: &str) -> Options {
-    Options { data: Some(dir.into()), lexicon: "NWL23".into(), threads: 2, rack_model: RackBelief::searched_default(), player: CHAMPION.into(), named: true, rest: Vec::new() }
+    Options { data: Some(dir.into()), lexicon: "NWL23".into(), threads: 2, rack_model: RackBelief::searched_default(), player: CHAMPION.into(), named: true, live: None, rest: Vec::new() }
 }
 
 /// `siu`, for a test about the player that searched a timed turn rather than

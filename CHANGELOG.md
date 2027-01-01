@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.5
+
+### Playing and analysing
+
+- **One command for the best play: `crab setup best`.** It gets the word list, all network files and, for
+  an NVIDIA card, its libraries, tests the card, and says how to start Crab. After that nothing needs to
+  be set.
+- **Crab uses up to 64 threads by itself.** It stopped at 32, so a processor with 64 cores ran at half.
+  Nobody has measured how much stronger it plays with more than 32.
+
+### For programs that play with Crab
+
+- **Crab can show its search while it plays.** Add `x-crab-live 1000` to `go auto`, and about once a second
+  it sends the best moves with their win chance, and its guess of what the opponent kept, which gets better
+  while it thinks. At the end come the win chance of the move it played and the time each search took.
+  `crab siu --live` does it for every
+  turn, for a program that you cannot change. Without it nothing changes. It took less than 1% of the search's time when we measured it.
+  [The lines](docs/api/siu.md#live-turns)
+
 ## 0.2.4
 
 ### Playing and analysing

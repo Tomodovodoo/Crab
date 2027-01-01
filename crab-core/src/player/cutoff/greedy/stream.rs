@@ -389,6 +389,7 @@ impl<T: Send> InFlight<'_, T> {
             // are the weighted ones settled above.
             if rounds > 0 && let Some(i) = prior::best(arms.iter().copied(), value) {
                 crate::player::published::post_here("race", rounds, &field[i]);
+                crate::player::published::table_here("race", rounds, field, &arms);
             }
             timing.committed_neural.fetch_add(neural, Relaxed);
             timing.committed_terminal.fetch_add(terminal, Relaxed);

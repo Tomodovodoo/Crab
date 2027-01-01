@@ -127,6 +127,7 @@ option name LetterDistribution type string default english\n\
 option name FullRacks type check default true\n\
 option name X-Crab-RackModel type string default {rack}\n\
 option name X-Crab-Engine type combo default {engine} var best var crab-deep-v2 var crab-deep-hybrid\n\
+option name X-Crab-Live type spin default {live} min 0 max 60000\n\
 option name X-Crab-Opp-Kept type string default <empty>\n\
 option name X-Crab-Opp-Drawn type string default <empty>\n\
 option name X-Crab-Opp-Known type string default <empty>\n\
@@ -136,6 +137,7 @@ siuok",
         lex = opts.lexicon,
         rack = opts.rack_model,
         engine = opts.player,
+        live = opts.live.unwrap_or(0),
     ));
 }
 
@@ -159,7 +161,7 @@ fn fail(out: &Sink, e: &anyhow::Error) {
 }
 
 pub fn serve(lines: Lines, opts: &Options, out: Sink) -> Result<()> {
-    let opts = Options { data: opts.data.clone(), lexicon: opts.lexicon.clone(), threads: opts.threads, rack_model: opts.rack_model, player: opts.player.clone(), named: opts.named, rest: Vec::new() };
+    let opts = Options { data: opts.data.clone(), lexicon: opts.lexicon.clone(), threads: opts.threads, rack_model: opts.rack_model, player: opts.player.clone(), named: opts.named, live: opts.live, rest: Vec::new() };
     // Nothing is loaded before a position or `Lexicon` names what to load.
     let mut s = Session { engine: Engine::new(&opts), opts, out: out.clone(), kept: KeptSlot::default() };
     let _prompt = super::clock::Prompt::raise();
@@ -300,6 +302,11 @@ fn set_option(s: &mut Session, args: &str) -> Result<()> {
             s.opts.rack_model = super::select_rack_model(super::rack_model(&value)?);
             s.engine.rack_model = s.opts.rack_model;
         }
+        "x-crab-live" => {
+            let ms: u64 = value.parse().map_err(|_| anyhow!("bad-option x-crab-live {value}"))?;
+            ensure!(ms == 0 || LIVE_MS.contains(&ms), "bad-option x-crab-live {value}: 0 for off, or 100 to 60000 ms");
+            s.opts.live = (ms > 0).then_some(ms);
+        }
         // Tiles of the opponent's rack, for the current position only: a
         // new `position` clears them.
         "x-crab-opp-kept" | "x-crab-opp-drawn" | "x-crab-opp-known" => {
@@ -401,7 +408,7 @@ pub fn quantile(pct: f64) -> f64 {
 
 fn is_param(t: &str) -> bool {
     matches!(t, "depth" | "iterations" | "candidates" | "top" | "movetime" | "stopcondition" | "seed" | "threads"
-        | "firstwin" | "useinference" | "only" | "also" | "x-crab-interval" | "cap" | "x-crab-time" | "x-crab-inc" | "x-crab-basetime")
+        | "firstwin" | "useinference" | "only" | "also" | "x-crab-interval" | "cap" | "x-crab-live" | "x-crab-time" | "x-crab-inc" | "x-crab-basetime")
         || macondo_param(t).is_some()
 }
 
@@ -432,6 +439,8 @@ fn static_equity(data: &super::Data, view: &crab_core::player::View, action: cra
 
 /// The time a `go auto` takes, in ms, when none is stated.
 const TURN_MS: u64 = 10_000;
+/// How often a game turn can show its search.
+pub(super) const LIVE_MS: std::ops::RangeInclusive<u64> = 100..=60_000;
 
 fn go(s: &mut Session, args: &str) -> Result<()> {
     // A turn's clock runs from the line's arrival.
@@ -455,6 +464,7 @@ fn go(s: &mut Session, args: &str) -> Result<()> {
     let mut top = None;
     let mut depth = None;
     let mut cap = None;
+    let mut live = None;
     let mut clock = super::clock::Stated::default();
     let mut notes: Vec<String> = Vec::new();
     let mut i = 0;
@@ -522,6 +532,13 @@ fn go(s: &mut Session, args: &str) -> Result<()> {
             }
             // Crab's own: the time between progress lines.
             "x-crab-interval" => { req.interval_ms = num(i)?; i += 2; }
+            // Crab's own: a game turn shows its search while it runs.
+            "x-crab-live" => {
+                let ms = num(i)?;
+                ensure!(LIVE_MS.contains(&ms), "bad-go x-crab-live takes 100 to 60000 ms");
+                live = Some(std::time::Duration::from_millis(ms));
+                i += 2;
+            }
             // Macondo's rollout cap is an iteration limit when `iterations`
             // is not given, wherever either stands.
             "cap" => { cap = Some(num(i)?.max(1)); i += 2; }
@@ -578,6 +595,10 @@ fn go(s: &mut Session, args: &str) -> Result<()> {
     // A game turn takes only time. An iteration or threshold limit, with or
     // without movetime, is an analysis, which honours every limit given.
     let turn = mode == "auto" && !restricted && req.worlds.is_none() && req.threshold_z.is_none();
+    if live.is_some() && !turn {
+        notes.push("info string ignored x-crab-live".into());
+    }
+    let live = live.or(s.opts.live.map(std::time::Duration::from_millis));
     // An analysis on a game clock may take what a turn would.
     req.movetime = match clock.time {
         Some(_) => Some(clock.allot(arrived, TURN_MS, &view).search.target.saturating_duration_since(arrived).as_millis() as u64),
@@ -667,7 +688,17 @@ fn go(s: &mut Session, args: &str) -> Result<()> {
             let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (sink, opened) = (out.clone(), gate.clone());
             let turn = super::TurnRequest { time: clock, default_ms: TURN_MS, arrived, seed: req.seed, threads: req.threads, rack_model: Some(model), conditional: true };
-            e.start_turn(turn, move |played| {
+            let viewer = live.map(|every| {
+                let (sink, board, opened) = (out.clone(), pos.board, gate.clone());
+                let show = move |t: super::LiveTurn| {
+                    while !opened.load(std::sync::atomic::Ordering::Acquire) {
+                        super::clock::pause();
+                    }
+                    emit(&sink, &live_text(&t, &board));
+                };
+                (every, Box::new(show) as super::Viewer)
+            });
+            e.start_live_turn(turn, viewer, move |played| {
                 while !opened.load(std::sync::atomic::Ordering::Acquire) {
                     super::clock::pause();
                 }
@@ -1057,6 +1088,48 @@ fn peg_ignored(t: &str) -> Option<usize> {
         "nested" | "model" | "maxtilesleft" | "iterations" | "stopcondition" | "candidates" | "cap" | "x-crab-interval" => Some(1),
         _ => None,
     }
+}
+
+/// What a game turn shows while it runs (`x-crab-live`): a status line, the
+/// best moves, the likeliest leaves of the opponent, and at its end the move
+/// played and the searches that took part.
+fn live_text(t: &super::LiveTurn, board: &crab_core::referee::Board) -> String {
+    /// The moves shown.
+    const SHOWN: usize = 15;
+    let (live, head) = (&t.live, "info x-crab-live");
+    let mut text = format!("{head} status time {}", t.elapsed.as_millis());
+    if let Some(l) = &t.leader {
+        text += &format!(" search {} rounds {} best {}", l.source, l.rounds, siu_move(l.action, board));
+    }
+    if !live.rows.is_empty() {
+        text += &format!(" table {} nodes {}", live.source, live.rows.iter().map(|r| r.samples).sum::<u64>());
+    }
+    let mut rows: Vec<_> = live.rows.iter().collect();
+    rows.sort_by(|a, b| b.racing.cmp(&a.racing).then(b.win.total_cmp(&a.win)));
+    for r in rows.into_iter().take(SHOWN) {
+        text += &format!("\n{head} move {} score {} wp {:.2} iters {} racing {}", siu_move(r.action, board), r.score, r.win * 100., r.samples, u8::from(r.racing));
+    }
+    for (leave, share) in &live.leaves {
+        text += &format!("\n{head} leave {} chance {:.2} weighed {}", leave_text(leave), share * 100., live.weighed);
+    }
+    let Some((played, why)) = t.played else { return text };
+    // The leader's own value is the newest. The last searches count in other
+    // units: there only the table, if it has the move.
+    let chance = t.leader.filter(|l| l.searched() && l.action == played && matches!(l.source, "race" | "reply-halving" | "screen" | "finalists" | "late-mid" | "pre-endgame" | "analysis"))
+        .map(|l| l.mean).or_else(|| live.rows.iter().find(|r| r.action == played).map(|r| r.win));
+    text += &format!("\n{head} played {}", siu_move(played, board));
+    if let Some(p) = chance {
+        text += &format!(" wp {:.2}", p * 100.);
+    }
+    if let Some(l) = t.leader.filter(|l| l.action == played && l.proven) {
+        text += &format!(" proved-by {}", l.source);
+    }
+    text += &format!(" stop {why} cost {:.1}", live.cost.as_secs_f64() * 1000.);
+    for (i, (name, from)) in live.stages.iter().enumerate() {
+        let end = live.stages.get(i + 1).map_or(t.elapsed, |s| s.1.saturating_duration_since(t.arrived));
+        text += &format!("\n{head} stage {name} from {} to {}", from.saturating_duration_since(t.arrived).as_millis(), end.as_millis());
+    }
+    text
 }
 
 fn go_peg(s: &mut Session, params: &[&str], arrived: std::time::Instant) -> Result<()> {

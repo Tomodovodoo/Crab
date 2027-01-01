@@ -34,6 +34,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
+use std::time::{Duration, Instant};
 
 /// A search's best move for the root so far: the move, its score, which
 /// search posted it, how far it had got (`rounds`: worlds valued, or the
@@ -55,6 +56,42 @@ impl Leader {
     pub fn searched(&self) -> bool {
         self.proven || self.rounds > 0 || self.samples > 0
     }
+}
+
+/// One move in a running search's table: its value as the search itself
+/// counts it, and whether it is still in the race.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Row {
+    pub action: Action,
+    pub score: i32,
+    pub win: f64,
+    pub samples: u64,
+    pub racing: bool,
+}
+
+/// What a watched search ([`Board::watched`]) shows while it runs.
+#[derive(Clone, Debug, Default)]
+pub struct Live {
+    /// The search the table is from, and how far it was.
+    pub source: &'static str,
+    pub rounds: u64,
+    pub rows: Vec<Row>,
+    /// What the opponent may have kept, by the worlds weighed so far: the
+    /// likeliest first, as shares of one, and how many leaves were weighed.
+    pub leaves: Vec<(crate::Rack, f64)>,
+    pub weighed: usize,
+    /// The searches that led so far, and when each first did.
+    pub stages: Vec<(&'static str, Instant)>,
+    /// What all this took of the search's own thread.
+    pub cost: Duration,
+}
+
+#[derive(Debug)]
+struct Watch {
+    every: Duration,
+    live: Live,
+    table_at: Option<Instant>,
+    leaves_at: Option<Instant>,
 }
 
 /// A position as a search sees it: who holds what, the scores and the
@@ -90,12 +127,27 @@ pub struct Board {
     /// its belief drew could have played the last move
     /// (`belief::snis::IMPOSSIBLE_LAST_MOVE`).
     impossible: AtomicBool,
+    /// For a caller that wants to see more than the leader. The search fills
+    /// it at most once in `every`, and without it does nothing for it.
+    watch: Option<Mutex<Watch>>,
 }
 
 impl Board {
+    /// `for_root`, also taking the search's table and its read of the
+    /// opponent's leave, for a caller that looks once in `every`: eight
+    /// times as often, so that what it finds is fresh.
+    pub fn watched(root: &View, every: Duration) -> Self {
+        Self { watch: Some(Mutex::new(Watch { every: every / 8, live: Live::default(), table_at: None, leaves_at: None })), ..Self::for_root(root) }
+    }
+
+    /// What a watched search has shown so far.
+    pub fn live(&self) -> Option<Live> {
+        self.watch.as_ref().map(|w| w.lock().unwrap_or_else(|p| p.into_inner()).live.clone())
+    }
+
     /// A board for the moves of `root`'s player in `root`'s position.
     pub fn for_root(root: &View) -> Self {
-        Self { root: Key::of(root), latest: Mutex::default(), bar: AtomicU64::new(0), frozen: Arc::default(), impossible: Default::default() }
+        Self { root: Key::of(root), latest: Mutex::default(), bar: AtomicU64::new(0), frozen: Arc::default(), impossible: Default::default(), watch: None }
     }
 
     /// Whether a search of this root found its last move impossible, so an
@@ -129,6 +181,14 @@ impl Board {
         if !self.frozen.load(Ordering::Acquire) && !latest.is_some_and(worse) {
             *latest = Some(leader);
             self.bar.store(0, Ordering::Relaxed);
+            // Nobody who needs the leader waits for a reader of the rest.
+            drop(latest);
+            if let Some(w) = &self.watch {
+                let stages = &mut w.lock().unwrap_or_else(|p| p.into_inner()).live.stages;
+                if stages.last().is_none_or(|s| s.0 != leader.source) {
+                    stages.push((leader.source, Instant::now()));
+                }
+            }
         }
     }
 }
@@ -138,6 +198,8 @@ thread_local! {
     /// The positions of the searches running on this thread, innermost last,
     /// while a board is installed: for posts from code that has no view.
     static ROOTS: RefCell<Vec<Key>> = const { RefCell::new(Vec::new()) };
+    /// The root of a search that enters none, for [`leaves_here`] alone.
+    static READS: RefCell<Option<Key>> = const { RefCell::new(None) };
 }
 
 /// Run `f` with `board` receiving the leaders of the searches it runs on this
@@ -231,6 +293,103 @@ pub fn post(view: &View, leader: Leader) {
     }
 }
 
+fn watch_key(key: Key, f: impl FnOnce(&mut Watch)) {
+    CURRENT.with(|c| {
+        if let Some(board) = &*c.borrow()
+            && let Some(w) = &board.watch
+            && board.root == key
+            && !board.frozen.load(Ordering::Acquire)
+        {
+            let start = Instant::now();
+            let mut w = w.lock().unwrap_or_else(|p| p.into_inner());
+            f(&mut w);
+            w.live.cost += start.elapsed();
+        }
+    });
+}
+
+/// Whether this thread's board wants more than the leader.
+pub fn watching() -> bool {
+    CURRENT.with(|c| c.borrow().as_ref().is_some_and(|b| b.watch.is_some()))
+}
+
+fn table_key(key: Key, source: &'static str, rounds: u64, rows: impl FnOnce() -> Vec<Row>) {
+    watch_key(key, |w| {
+        if w.live.source == source && w.table_at.is_some_and(|t| t.elapsed() < w.every) {
+            return;
+        }
+        let rows: Vec<Row> = rows().into_iter().filter(|r| r.samples > 0).collect();
+        if !rows.is_empty() {
+            (w.live.source, w.live.rounds, w.live.rows) = (source, rounds, rows);
+            w.table_at = Some(Instant::now());
+        }
+    });
+}
+
+/// Show the moves of a search of `view`, if its board is watched and a new
+/// table is due. `rows` is not called otherwise.
+pub fn table(view: &View, source: &'static str, rounds: u64, rows: impl FnOnce() -> Vec<Row>) {
+    if watching() {
+        table_key(Key::of(view), source, rounds, rows);
+    }
+}
+
+/// `table` of `field` for the innermost entered root ([`Rooted`]).
+pub(crate) fn table_here(source: &'static str, rounds: u64, field: &[super::Candidate], arms: &[usize]) {
+    if watching() && let Some(key) = ROOTS.with(|r| r.borrow().last().copied()) {
+        table_key(key, source, rounds, || rows_of(field, arms));
+    }
+}
+
+fn rows_of(field: &[super::Candidate], arms: &[usize]) -> Vec<Row> {
+    field.iter().enumerate()
+        .map(|(i, c)| Row { action: c.action, score: c.score, win: c.mean, samples: c.samples, racing: arms.contains(&i) })
+        .collect()
+}
+
+/// While this lives, [`leaves_here`] on this thread shows the read of a search
+/// of `view` that does not enter its root. Nothing without a watched board.
+pub(crate) struct Reading(Option<Key>);
+
+impl Reading {
+    pub(crate) fn of(view: &View) -> Self {
+        Self(READS.with(|r| if watching() { r.borrow_mut().replace(Key::of(view)) } else { *r.borrow() }))
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        READS.with(|r| *r.borrow_mut() = self.0);
+    }
+}
+
+/// Show the read of the opponent's leave, for the innermost entered root:
+/// when it is due, or `now`. `read` gives the leaves with their weights, in
+/// any order and repeated, and how many were weighed.
+pub(crate) fn leaves_here(now: bool, read: impl FnOnce() -> (Vec<(crate::Rack, f64)>, usize)) {
+    /// The leaves kept for the caller.
+    const SHOWN: usize = 15;
+    if watching() && let Some(key) = ROOTS.with(|r| r.borrow().last().copied()).or_else(|| READS.with(|r| *r.borrow())) {
+        watch_key(key, |w| {
+            if !now && w.leaves_at.is_some_and(|t| t.elapsed() < w.every) {
+                return;
+            }
+            let (worlds, weighed) = read();
+            let mut by_leave: std::collections::HashMap<crate::Rack, f64> = Default::default();
+            for (leave, weight) in worlds {
+                *by_leave.entry(leave).or_default() += weight;
+            }
+            let all: f64 = by_leave.values().sum();
+            if all > 0. {
+                let mut leaves: Vec<_> = by_leave.into_iter().map(|(l, x)| (l, x / all)).collect();
+                leaves.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                leaves.truncate(SHOWN);
+                (w.live.leaves, w.live.weighed, w.leaves_at) = (leaves, weighed, Some(Instant::now()));
+            }
+        });
+    }
+}
+
 /// While this lives, [`post_best_here`] on this thread posts for `view`: a
 /// search enters its root so its inner loops can post. Nothing when no
 /// board is installed.
@@ -263,8 +422,12 @@ fn best_of(source: &'static str, rounds: u64, field: &[super::Candidate], arms: 
 
 /// Post the best of `arms` for `view`.
 pub(crate) fn post_best(view: &View, source: &'static str, rounds: u64, field: &[super::Candidate], arms: impl IntoIterator<Item = usize>) {
-    if wanted() && let Some(l) = best_of(source, rounds, field, arms) {
-        post_key(Key::of(view), l);
+    if wanted() {
+        let arms: Vec<usize> = arms.into_iter().collect();
+        if let Some(l) = best_of(source, rounds, field, arms.iter().copied()) {
+            post_key(Key::of(view), l);
+        }
+        table(view, source, rounds, || rows_of(field, &arms));
     }
 }
 

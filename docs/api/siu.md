@@ -14,7 +14,7 @@ adds starts with `x-crab-` (`X-Crab-` for options).
 
 ```
 > siu
-< id name Crab 0.2.4
+< id name Crab 0.2.5
 < id author Crab authors
 < id protocol siu 0.3
 < capability gen sim infer endgame peg auto stream stop seed top
@@ -121,6 +121,7 @@ pre-endgame ([Results](#results)).
 | `FullRacks` | `true`, `false` (also `1`/`0`, `on`/`off`, `yes`/`no`) | Macondo's option: the opponent holds a full rack of unknown tiles, which is always Crab's model. A false value gets `info string ignored option fullracks`; any other spelling gets `bad-option` |
 | `X-Crab-RackModel` | `uniform`, `bayesian`, `bayesian:<T>`, `racknet` | How sampled worlds deal the opponent's rack ([cli.md](cli.md#rack-models)). `<T>` is a plain decimal (`3`, `0.5`, `.5`); any other spelling, such as `1e2`, `+3` or `3.`, gets `bad-option` and leaves the setting unchanged. `racknet` is the learned rack model. Crab downloads its V2 file on first use and has a small V1 model built in. Both need NWL23 as Crab downloads it, or the NWL23 files of Macondo or MAGPIE |
 | `X-Crab-Engine` | `best` (the default), `crab-deep-v2`, `crab-deep-hybrid` (also `v2`/`cpu`, `hybrid`/`gpu`) | The player for `go auto`, and for analysis at bag 8 and above where the hybrid is named. `best` is the hybrid where it can run at once, without a download, and the word list is NWL23, and else crab-deep-v2; the provenance names it, and one line on stderr. Before 0.2.3 the default was `crab-deep-v2`: set that if your program needs it. Declared as a `combo` option for hosts with an engine-option UI. The hybrid needs a CUDA build and its verified weights |
+| `X-Crab-Live` | `0` (default) or 100–60000 | Ms between the reports of every game turn, as `x-crab-live` on a `go auto` ([Live turns](#live-turns)); `0` is off. `crab siu --live` starts with 1000. Added in 0.2.5 |
 | `X-Crab-Opp-Kept`, `X-Crab-Opp-Drawn`, `X-Crab-Opp-Known` | up to seven tiles, `A`–`Z` in any case and `?`, `.` or `_` for a blank | Pin tiles of the opponent's rack: kept through their last move, drawn after it, or held either way ([cli.md](cli.md#opponent-tiles)). They need a position (`no-position` otherwise) and apply to it; a new `position` clears all three. An empty value or `<empty>` unpins. Pins that do not fit get `bad-position opponent-pins: …` and change nothing. While the bag holds tiles, `go sim` and `go auto` on a position with known opponent tiles write `info string x-crab-opp-rack <display>` after `info string x-crab-known-opponent-tiles conditioned: …`. `go gen` writes neither line, `go infer` refuses the position with `cannot-infer opponent-tiles-known`, and `go endgame` (an empty bag) shows nothing |
 
 These options are accepted with `info string ignored option <name>`, so that
@@ -196,6 +197,7 @@ seven with tiles in the bag) is refused at `position`
 | `useinference` | sim | Deals the opponent's rack from Crab's last-move inference (`bayesian:3`) unless a Bayesian model is already set |
 | `firstwin` | endgame | `info string ignored firstwin` |
 | `x-crab-interval <ms>` | sim, endgame | Time between progress reports (default 1000, SIU's "about once a second"), clamped to 50–60000 |
+| `x-crab-live <ms>` | auto | A game turn shows its search while it runs, about once in this time (100–60000): [Live turns](#live-turns). Off unless given. Added in 0.2.5 |
 
 With no mode, `auto` is assumed. `go auto` with only `movetime` or a game
 clock, or with no limit at all, plays the engine's own turn as in a game
@@ -440,6 +442,37 @@ info x-crab-turn score <n> grant <ms> limit <ms> time <ms> loading <ms> waiting 
 | `loading` | Of that, how long until the word lists and the player were loaded |
 | `waiting` | Then, how long until an earlier, stopped search had ended |
 | `stop` | Why it ended: `time` (the search ran to its grant), `done` (the search ended by itself), `late` (the search had not returned at the limit), `stop`, `loading`, `busy` or `spent` (the time went on loading, on an earlier search, or before the turn began), `error`. New values may be added |
+
+### Live turns
+
+`go auto movetime 60000 x-crab-live 1000` plays the same turn and shows it as it goes. Each report is a
+`status` line and what there is of the others:
+
+```
+info x-crab-live status time <ms> [search <name> rounds <n> best <m>] [table <name> nodes <n>]
+info x-crab-live move <m> score <n> wp <x> iters <n> racing <0|1>
+info x-crab-live leave <tiles> chance <x> weighed <n>
+```
+
+Just before the end comes one more report, with the move that is played and the searches that took part:
+
+```
+info x-crab-live played <m> [wp <x>] [proved-by <name>] stop <reason> cost <ms>
+info x-crab-live stage <name> from <ms> to <ms>
+```
+
+| Line | Meaning |
+| --- | --- |
+| `status` | Ms since the `go`; the search that leads, how many rounds it has done and its best move; the search that the `move` lines are from, which can be the one before it, and the samples of all its moves together |
+| `move` | Up to 15 moves, those still in the race first. `wp` is the win chance in %, as the search counts it at that moment. `racing 0`: the search has dropped the move, so its `wp` is an old one |
+| `leave` | Up to 15 sets of tiles the opponent may have kept after their last move, with their chance in %, and how many sets were weighed so far. It changes while the search weighs more of them, and then stays. There is none after an exchange or a pass, without a last move, or with `uniform` and `racknet` |
+| `played` | `cost` is the time the reports took of the search's own thread |
+| `stage` | `screen`, `race`, `reply-halving`, `finalists`, `late-mid`, `peg`, `one-tile`, `pre-endgame`, `endgame`, `analysis`. New names may be added |
+
+A program that cannot change its `go` can set the option `X-Crab-Live`, or start `crab siu --live`.
+
+There is no expected spread: a turn decides by win chance and does not keep one. With few tiles in the bag
+the searches prove moves, and show fewer of them or none. For every figure of a position, use `go sim`.
 
 ### Partial answers
 
