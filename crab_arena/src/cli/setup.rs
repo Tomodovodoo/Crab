@@ -298,7 +298,12 @@ fn the_rest() -> Result<String> {
     let mut names = vec![store::DEFAULT.to_string(), "racknet".into()];
     // The test runs in a process of its own: on Linux this one cannot see
     // libraries that were fetched since it started.
-    let card = (GPU_BUILD && crab_inference::device_check::driver().is_ok()).then(gpu_test);
+    let card = match crab_inference::device_check::driver() {
+        _ if !GPU_BUILD => None,
+        Ok(()) => Some(gpu_test()),
+        // A card that only lacks its driver.
+        Err(why) => nvidia_card().then_some(Err(why)),
+    };
     if matches!(card, Some(Ok(_))) {
         names.extend(["crab-net".into(), "crab-net-2".into()]);
     }
@@ -316,7 +321,6 @@ fn the_rest() -> Result<String> {
   Play      {exe}
   Macondo   {exe} setup macondo
   Programs  {exe} siu
-            {exe} siu --live   also shows win chances and the opponent's likely tiles during a turn
 Give a move the time you like with `go auto movetime 60000`. Nothing else needs to be set.",
         super::cores::default_threads()))
 }

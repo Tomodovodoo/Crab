@@ -401,7 +401,6 @@ fetches anything.
 | Option | Values and default | Meaning |
 | --- | --- | --- |
 | `--lexicon NAME` | `NWL23` | The [word list](#word-lists). For `analyze`, `siu`, `json` and `bot`, the list that a position names goes first |
-| `--live [MS]` | `100` to `60000`, `1000` when only `--live` | For `crab siu`: every game turn shows its moves, win chances and read of the opponent's tiles while it runs ([siu.md](api/siu.md#live-turns)) |
 | `--threads N` | `1` to `256`. Default: one a core, or all cores but one on processors that run one thread a core. At most 64 by itself | Threads for the search |
 | `--engine ENGINE` | `best` (default; `v2` in `crab json`), `v2` or `hybrid` | The [CPU engine or the GPU engine](#the-two-engines). `best` takes the best one this computer can run. The full names `crab-deep-v2` and `crab-deep-hybrid` work too |
 | `--rack-model MODEL` | `bayesian[:T]` (default, T = 3), `racknet`, `uniform` | How Crab [guesses the opponent's tiles](#opponent-rack-models---rack-model) |

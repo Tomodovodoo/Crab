@@ -399,13 +399,16 @@ pub struct TurnRequest {
     pub conditional: bool,
 }
 
-/// What a turn shows while it runs, for a caller that asks (`go auto
-/// x-crab-live`).
+/// What a turn shows while it runs, for a caller that asks.
 pub struct LiveTurn<'a> {
     pub elapsed: Duration,
     pub arrived: Instant,
     pub leader: Option<Leader>,
     pub live: published::Live,
+    /// Who searches, or at the end who answers, and what its worlds were
+    /// dealt from.
+    pub player: (String, String),
+    pub rack_model: RackBelief,
     /// The move played, at the turn's end.
     pub played: Option<(Action, &'a str)>,
 }
@@ -416,49 +419,65 @@ pub type Viewer = Box<dyn FnMut(LiveTurn) + Send>;
 /// A viewer, shared by the thread that calls it during a turn and the turn.
 struct Shown {
     show: Mutex<Viewer>,
-    ending: AtomicBool,
+    ending: Mutex<bool>,
+    ended: std::sync::Condvar,
+}
+
+impl Shown {
+    /// Whether the turn ends before `at`; waits until either.
+    fn ends_by(&self, at: Instant) -> bool {
+        let ending = self.ending.lock().unwrap_or_else(|p| p.into_inner());
+        *self.ended.wait_timeout_while(ending, at.saturating_duration_since(Instant::now()), |ending| !*ending).unwrap_or_else(|p| p.into_inner()).0
+    }
 }
 
 /// The turn's hold on it: once `ending`, or when the turn is over however it
-/// ends, the other thread stops.
+/// ends, the other thread stops at once.
 struct Showing(Arc<Shown>);
 
 impl Drop for Showing {
     fn drop(&mut self) {
-        self.0.ending.store(true, Ordering::Release);
+        *self.0.ending.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.0.ended.notify_all();
     }
 }
 
 impl Showing {
-    fn start(every: Duration, show: Viewer, board: Arc<published::Board>, arrived: Instant) -> Self {
-        let shown = Arc::new(Shown { show: Mutex::new(show), ending: AtomicBool::new(false) });
-        let theirs = shown.clone();
-        // Raised, as the search is: it must not be put aside while the
-        // search needs what it reads.
-        clock::Prompt::spawn(move || {
-            let mut next = arrived + every;
-            while !theirs.ending.load(Ordering::Acquire) {
-                if Instant::now() < next {
-                    std::thread::sleep(next.saturating_duration_since(Instant::now()).min(Duration::from_millis(50)));
-                    continue;
+    /// A turn that is `due` before its first report has only the last one.
+    fn start(every: Duration, show: Viewer, board: Arc<published::Board>, arrived: Instant, due: Instant, progress: Arc<Mutex<Progress>>, rack_model: RackBelief) -> Self {
+        let shown = Arc::new(Shown { show: Mutex::new(show), ending: Mutex::new(false), ended: Default::default() });
+        let mut next = arrived + every;
+        if next < due {
+            let theirs = shown.clone();
+            // Raised, as the search is: it must not be put aside while the
+            // search needs what it reads.
+            clock::Prompt::spawn(move || {
+                while !theirs.ends_by(next) {
+                    let live = board.live().unwrap_or_default();
+                    let mut show = theirs.show.lock().unwrap_or_else(|p| p.into_inner());
+                    if !theirs.ends_by(Instant::now()) {
+                        let leader = board.latest();
+                        let player = if leader.is_some_and(|l| l.source == "analysis") {
+                            (ANALYSER.into(), String::new())
+                        } else {
+                            runs_as(progress.lock().unwrap_or_else(|p| p.into_inner()).searcher.clone())
+                        };
+                        show(LiveTurn { elapsed: arrived.elapsed(), arrived, leader, live, player, rack_model, played: None });
+                    }
+                    drop(show);
+                    // From now: a slow reader gets fewer reports, not a queue.
+                    next = Instant::now() + every;
                 }
-                let live = board.live().unwrap_or_default();
-                let mut show = theirs.show.lock().unwrap_or_else(|p| p.into_inner());
-                if !theirs.ending.load(Ordering::Acquire) {
-                    show(LiveTurn { elapsed: arrived.elapsed(), arrived, leader: board.latest(), live, played: None });
-                }
-                drop(show);
-                // From now: a slow reader gets fewer reports, not a queue.
-                next = Instant::now() + every;
-            }
-        });
+            });
+        }
         Self(shown)
     }
 
     /// The last report.
     fn end(self, turn: LiveTurn) {
-        self.0.ending.store(true, Ordering::Release);
-        (self.0.show.lock().unwrap_or_else(|p| p.into_inner()))(turn);
+        let shown = self.0.clone();
+        drop(self);
+        (shown.show.lock().unwrap_or_else(|p| p.into_inner()))(turn);
     }
 }
 
@@ -2087,8 +2106,8 @@ impl Engine {
                 Some((every, _)) => published::Board::watched(&view, *every),
                 None => published::Board::for_root(&view),
             });
-            let viewer = viewer.map(|(every, show)| Showing::start(every, show, board.clone(), turn.arrived));
             let progress = Arc::new(Mutex::new(progress));
+            let viewer = viewer.map(|(every, show)| Showing::start(every, show, board.clone(), turn.arrived, allotted.due, progress.clone(), used));
             let (tx, rx) = std::sync::mpsc::channel();
             let worker = if Instant::now() >= allotted.search.hard {
                 let _ = tx.send(Got::Spent);
@@ -2200,7 +2219,7 @@ impl Engine {
                 steps::tell(turn.arrived);
             }
             if let Some(viewer) = viewer {
-                viewer.end(LiveTurn { elapsed: turn.arrived.elapsed(), arrived: turn.arrived, leader, live: board.live().unwrap_or_default(), played: Some((action, reason)) });
+                viewer.end(LiveTurn { elapsed: turn.arrived.elapsed(), arrived: turn.arrived, leader, live: board.live().unwrap_or_default(), player: player.clone(), rack_model, played: Some((action, reason)) });
             }
             finished.store(true, Ordering::Release);
             end(Played { action, score, fallback, trace, error, player, rack_model, clock });
@@ -2494,6 +2513,9 @@ fn posted_analysis(data: &Data, pos: &Position, until: Instant, seed: u64, threa
             }
             published::note_impossible(&view, r.belief_impossible);
             published::post(&view, Leader { action: l.action, score: l.score, source: "analysis", rounds: r.level as u64, samples: l.worlds, mean: l.win, proven: false });
+            published::table(&view, "analysis", r.level as u64, || {
+                r.lines.iter().map(|l| published::Row { action: l.action, score: l.score, win: l.win, samples: l.worlds, racing: true }).collect()
+            });
         }
     };
     classical(data, pos, &req, Vec::new(), width, model, threads, over, Instant::now(), Some(until), behind, &mut post)
@@ -2544,8 +2566,10 @@ pub struct Options {
     pub player: String,
     /// The command line says which.
     pub named: bool,
-    /// How often a game turn over SIU shows its search, in ms; or not.
-    pub live: Option<u64>,
+    /// How often a game turn over SIU reports its search, in ms; 0: never.
+    pub interval: u64,
+    /// The command line says so, with `--live`.
+    pub live: bool,
     pub rest: Vec<String>,
 }
 
@@ -2555,7 +2579,7 @@ pub fn options(args: &[String], own_flags: bool) -> Result<Options> {
     let mut o = Options {
         data: None, lexicon: "NWL23".into(), threads: cores::default_threads(),
         rack_model: RackBelief::searched_default(),
-        player: BEST.into(), named: false, live: None, rest: Vec::new(),
+        player: BEST.into(), named: false, interval: siu::INTERVAL_MS, live: false, rest: Vec::new(),
     };
     let mut it = args.iter();
     let value = |it: &mut std::slice::Iter<String>, flag: &str| it.next().cloned().ok_or_else(|| anyhow!("usage {flag} needs a value"));
@@ -2571,16 +2595,17 @@ pub fn options(args: &[String], own_flags: bool) -> Result<Options> {
                 o.threads = v.parse().map_err(|_| anyhow!("usage --threads takes 1 to 256, not {v}"))?;
                 ensure!((1..=256).contains(&o.threads), "usage --threads takes 1 to 256, not {v}");
             }
+            // 0.2.5 needed it for what every turn does now.
             "--live" => {
                 let ms = it.clone().next().filter(|v| v.starts_with(|c: char| c.is_ascii_digit()));
                 let ms = match ms {
                     Some(v) => {
                         it.next();
-                        v.parse().ok().filter(|ms| siu::LIVE_MS.contains(ms)).ok_or_else(|| anyhow!("usage --live takes 100 to 60000 ms, not {v}"))?
+                        v.parse().ok().filter(|ms| (50..=60_000).contains(ms)).ok_or_else(|| anyhow!("usage --live takes 50 to 60000 ms, not {v}"))?
                     }
-                    None => 1000,
+                    None => siu::INTERVAL_MS,
                 };
-                o.live = Some(ms);
+                (o.interval, o.live) = (ms, true);
             }
             "--rack-model" => {
                 // Parsed only: the weights resolve after the handshake.
@@ -2708,7 +2733,7 @@ pub fn dispatch(args: &[String]) -> Result<bool> {
     }
     let (mode, rest) = if named { (args[0].as_str(), &args[1..]) } else { ("", args) };
     let opts = options(rest, matches!(mode, "analyze" | "fetch" | "lexica" | "import" | "leaves")).unwrap_or_else(|e| die(e));
-    if opts.live.is_some() && !matches!(mode, "siu" | "") {
+    if opts.live && !matches!(mode, "siu" | "") {
         die(anyhow!("usage --live is for crab siu"));
     }
     if opts.player == HYBRID && opts.lexicon != "NWL23" {

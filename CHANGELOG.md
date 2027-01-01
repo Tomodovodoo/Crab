@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.6
+
+### For programs that play with Crab
+
+- **Every turn now shows what Crab thinks, without being asked.** About once a second `go auto` sends its
+  best moves with their win chance and its guess of the opponent's tiles, and at the end the win chance of
+  the move it plays and the time each search took. They are the lines of `go sim` and `go infer`, so a
+  program that can read those can read a turn. `setoption name X-Crab-Interval value 0` turns it off.
+  [Turn reports](docs/api/siu.md#turn-reports)
+- **Changed from 0.2.5:** the lines that began with `info x-crab-live` are gone. `crab siu --live` still
+  starts Crab, but is no longer needed.
+
 ## 0.2.5
 
 ### Playing and analysing
@@ -24,8 +36,8 @@ and the time each search took. `--live 500` makes it twice a second. Without `--
 took less than 1% of the search's time when we measured it.
 
 `crab siu` is what you enter as the engine in another program, such as Macondo or a stream's own tool.
-That program has to show the new lines. For the people who write one: [the lines, and how to switch them
-on for one move](docs/api/siu.md#live-turns)
+That program has to show the new lines. For the people who write one: the lines of 0.2.5 are in
+[its guide](https://github.com/Tomodovodoo/Crab/blob/v0.2.5/docs/api/siu.md#live-turns)
 
 ## 0.2.4
 

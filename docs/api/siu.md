@@ -14,7 +14,7 @@ adds starts with `x-crab-` (`X-Crab-` for options).
 
 ```
 > siu
-< id name Crab 0.2.5
+< id name Crab 0.2.6
 < id author Crab authors
 < id protocol siu 0.3
 < capability gen sim infer endgame peg auto stream stop seed top
@@ -121,7 +121,7 @@ pre-endgame ([Results](#results)).
 | `FullRacks` | `true`, `false` (also `1`/`0`, `on`/`off`, `yes`/`no`) | Macondo's option: the opponent holds a full rack of unknown tiles, which is always Crab's model. A false value gets `info string ignored option fullracks`; any other spelling gets `bad-option` |
 | `X-Crab-RackModel` | `uniform`, `bayesian`, `bayesian:<T>`, `racknet` | How sampled worlds deal the opponent's rack ([cli.md](cli.md#rack-models)). `<T>` is a plain decimal (`3`, `0.5`, `.5`); any other spelling, such as `1e2`, `+3` or `3.`, gets `bad-option` and leaves the setting unchanged. `racknet` is the learned rack model. Crab downloads its V2 file on first use and has a small V1 model built in. Both need NWL23 as Crab downloads it, or the NWL23 files of Macondo or MAGPIE |
 | `X-Crab-Engine` | `best` (the default), `crab-deep-v2`, `crab-deep-hybrid` (also `v2`/`cpu`, `hybrid`/`gpu`) | The player for `go auto`, and for analysis at bag 8 and above where the hybrid is named. `best` is the hybrid where it can run at once, without a download, and the word list is NWL23, and else crab-deep-v2; the provenance names it, and one line on stderr. Before 0.2.3 the default was `crab-deep-v2`: set that if your program needs it. Declared as a `combo` option for hosts with an engine-option UI. The hybrid needs a CUDA build and its verified weights |
-| `X-Crab-Live` | `0` (default) or 100–60000 | Ms between the reports of every game turn, as `x-crab-live` on a `go auto` ([Live turns](#live-turns)); `0` is off. `crab siu --live` starts with 1000. Added in 0.2.5 |
+| `X-Crab-Interval` | `0`, or 50–60000, default `1000` | Ms between the reports of a game turn ([Turn reports](#turn-reports)) and of an analysis that names no `x-crab-interval`. `0` keeps game turns quiet. Added in 0.2.6; 0.2.5 had `X-Crab-Live`, which is still taken |
 | `X-Crab-Opp-Kept`, `X-Crab-Opp-Drawn`, `X-Crab-Opp-Known` | up to seven tiles, `A`–`Z` in any case and `?`, `.` or `_` for a blank | Pin tiles of the opponent's rack: kept through their last move, drawn after it, or held either way ([cli.md](cli.md#opponent-tiles)). They need a position (`no-position` otherwise) and apply to it; a new `position` clears all three. An empty value or `<empty>` unpins. Pins that do not fit get `bad-position opponent-pins: …` and change nothing. While the bag holds tiles, `go sim` and `go auto` on a position with known opponent tiles write `info string x-crab-opp-rack <display>` after `info string x-crab-known-opponent-tiles conditioned: …`. `go gen` writes neither line, `go infer` refuses the position with `cannot-infer opponent-tiles-known`, and `go endgame` (an empty bag) shows nothing |
 
 These options are accepted with `info string ignored option <name>`, so that
@@ -196,13 +196,13 @@ seven with tiles in the bag) is refused at `position`
 | `depth <n>` | endgame | `info string ignored depth`. Crab's endgame search has no depth limit: it deepens until the value is exact or `movetime` or `stop` ends it, and a value cut short is not exact |
 | `useinference` | sim | Deals the opponent's rack from Crab's last-move inference (`bayesian:3`) unless a Bayesian model is already set |
 | `firstwin` | endgame | `info string ignored firstwin` |
-| `x-crab-interval <ms>` | sim, endgame | Time between progress reports (default 1000, SIU's "about once a second"), clamped to 50–60000 |
-| `x-crab-live <ms>` | auto | A game turn shows its search while it runs, about once in this time (100–60000): [Live turns](#live-turns). Off unless given. Added in 0.2.5 |
+| `x-crab-interval <ms>` | auto, sim, endgame | Time between progress reports (default 1000, SIU's "about once a second", or the option `X-Crab-Interval`), clamped to 50–60000. `0` keeps a game turn quiet, and gives an analysis the default |
 
 With no mode, `auto` is assumed. `go auto` with only `movetime` or a game
 clock, or with no limit at all, plays the engine's own turn as in a game
 (10000 ms by default). It says `info string mode sim` or `info string mode
-endgame`, then `info x-crab-turn score <points> …` ([Clock
+endgame`, reports as it searches ([Turn reports](#turn-reports)), then writes
+`info x-crab-turn score <points> …` ([Clock
 report](#clock-report)) and `bestmove`. `go auto` with
 `iterations`, `stopcondition`, `only` or `also`, with or without `movetime`,
 is an analysis instead: it runs what `go sim` (bag ≥ 1) or `go endgame`
@@ -293,8 +293,9 @@ the search behind it when that is not the classical analyser, and `model=`
 names the hybrid's checkpoint. The provenance names the player that
 actually searched: a hybrid analysis whose build resolved to `crab-deep-v2`
 has no `model=` or `x-crab-search`. While the hybrid's player is still
-building, the opening can stream before the provenance line, which comes once
-the job knows who searched.
+building, the classical analyser searches and is named first. If the hybrid
+gives the answer, a second provenance line before the final lines says so: the
+last one counts.
 
 **gen.** `info gen move <m> score <n> eq <x> leave <tiles>`, best first,
 then any `also` moves outside the top. `eq` is static equity: score plus
@@ -376,7 +377,10 @@ With `top` above 1 or with `also`, ranked lines follow the best one.
 | `x-crab-stop` | On the last lines, why the search ended: `exact`, `movetime`, `stop`, `depth` or `error`. New reasons can appear, here and in `info sim status`: take one you do not know as "stopped before the end" |
 
 **auto.** A game turn writes `info string mode <sim|endgame>` and its notes
-when it starts. At its end it writes the provenance line, `info string trace
+when it starts, then [reports](#turn-reports) as it searches. The provenance
+line comes before the first report. A second one comes at the end only if another
+player gave the answer than the one that searched at first (or its tiles were dealt
+otherwise), so the last one counts. Then it writes `info string trace
 <text>` (for people), `info x-crab-turn score <n>` with its [clock
 report](#clock-report), then `bestmove`. A turn ends in one of these ways:
 
@@ -443,36 +447,37 @@ info x-crab-turn score <n> grant <ms> limit <ms> time <ms> loading <ms> waiting 
 | `waiting` | Then, how long until an earlier, stopped search had ended |
 | `stop` | Why it ended: `time` (the search ran to its grant), `done` (the search ended by itself), `late` (the search had not returned at the limit), `stop`, `loading`, `busy` or `spent` (the time went on loading, on an earlier search, or before the turn began), `error`. New values may be added |
 
-### Live turns
+### Turn reports
 
-`go auto movetime 60000 x-crab-live 1000` plays the same turn and shows it as it goes. Each report is a
-`status` line and what there is of the others:
-
-```
-info x-crab-live status time <ms> [search <name> rounds <n> best <m>] [table <name> nodes <n>]
-info x-crab-live move <m> score <n> wp <x> iters <n> racing <0|1>
-info x-crab-live leave <tiles> chance <x> weighed <n>
-```
-
-Just before the end comes one more report, with the move that is played and the searches that took part:
+A game turn reports as an analysis does, about once in `x-crab-interval`, and once more just before it
+ends. So a program that reads a `go sim` and a `go infer` can read a turn:
 
 ```
-info x-crab-live played <m> [wp <x>] [proved-by <name>] stop <reason> cost <ms>
-info x-crab-live stage <name> from <ms> to <ms>
+info progress time <ms> nodes <n> nps <n> [iters <n> wp <x>] best <m> x-crab-search <name> [x-crab-proved 1]
+info sim move <m> score <n> leave <tiles> wp <x> iters <n> x-crab-racing <0|1>
+info infer leave <tiles> prob <p> rank <r> x-crab-scored <n>
 ```
 
-| Line | Meaning |
+The last report has the move that is played as `best`, with its win chance, and after it the searches that
+took part:
+
+```
+info x-crab-stage name <name> from <ms> to <ms>
+```
+
+| Key | Meaning |
 | --- | --- |
-| `status` | Ms since the `go`; the search that leads, how many rounds it has done and its best move; the search that the `move` lines are from, which can be the one before it, and the samples of all its moves together |
-| `move` | Up to 15 moves, those still in the race first. `wp` is the win chance in %, as the search counts it at that moment. `racing 0`: the search has dropped the move, so its `wp` is an old one |
-| `leave` | Up to 15 sets of tiles the opponent may have kept after their last move, with their chance in %, and how many sets were weighed so far. It changes while the search weighs more of them, and then stays. There is none after an exchange or a pass, without a last move, or with `uniform` and `racknet` |
-| `played` | `cost` is the time the reports took of the search's own thread |
-| `stage` | `screen`, `race`, `reply-halving`, `finalists`, `late-mid`, `peg`, `one-tile`, `pre-endgame`, `endgame`, `analysis`. New names may be added |
+| `nodes` | The samples of all moves, over the searches of the turn so far |
+| `wp` | The win chance in %, as the search counts it at that moment |
+| `x-crab-racing` | `0`: the search has dropped the move, so its `wp` is an old one. Up to 15 moves are shown, the best one first and then those still in the race, once they have 16 samples (one in `finalists` and `pre-endgame`). They can be from the search before the one that `x-crab-search` names |
+| `prob`, `x-crab-scored` | How likely it is that the opponent kept these tiles, from 0 to 1, and how many leaves were weighed so far. Up to 15 are shown. It changes while the search weighs more. There are none after an exchange or a pass, without a last move, or with `uniform` and `racknet` |
+| `x-crab-search`, `x-crab-stage` | `screen`, `race`, `reply-halving`, `finalists`, `late-mid`, `peg`, `one-tile`, `pre-endgame`, `endgame`, `analysis`. New names may be added |
 
-A program that cannot change its `go` can set the option `X-Crab-Live`, or start `crab siu --live`.
+There is no `eq`: a turn decides by win chance and keeps no spread. With few tiles in the bag the searches
+prove moves, and show fewer of them or none. For every figure of a position, use `go sim`.
 
-There is no expected spread: a turn decides by win chance and does not keep one. With few tiles in the bag
-the searches prove moves, and show fewer of them or none. For every figure of a position, use `go sim`.
+Since 0.2.6. In 0.2.5 a turn did this only when asked, with lines of its own (`info x-crab-live`). Its
+`x-crab-live <ms>` now means `x-crab-interval <ms>`, and `crab siu --live` is no longer needed.
 
 ### Partial answers
 

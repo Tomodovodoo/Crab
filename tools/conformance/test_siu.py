@@ -320,35 +320,43 @@ class Searches(unittest.TestCase):
         self.assertTrue(is_bestmove(got[-1]), got[-3:])
         self.assertTrue(MOVE.match(got[-1].split()[1]), got[-1])
 
-    def test_a_live_turn_shows_its_search(self):
+    def test_a_turn_reports_as_an_analysis_does(self):
         self.s.position(MIDGAME)
-        head = "info x-crab-live "
-        quiet = self.s.go("auto movetime 1500", timeout=20)
-        self.assertFalse([l for l in quiet if l.startswith(head)], quiet)
-        got = self.s.go("auto movetime 2500 x-crab-live 500", timeout=20)
+        heads = ("info progress ", "info sim move ", "info infer leave ", "info x-crab-stage ")
+        got = self.s.go("auto movetime 2500 x-crab-interval 500", timeout=20)
         self.assertTrue(is_bestmove(got[-1]), got[-3:])
-        live = [l[len(head):].split() for l in got if l.startswith(head)]
-        status = [l for l in live if l[0] == "status"]
-        self.assertGreaterEqual(len(status), 3, got)
-        moves = [l for l in live if l[0] == "move"]
+        progress = [l.split() for l in got if l.startswith("info progress ")]
+        self.assertGreaterEqual(len(progress), 3, got)
+        last = dict(zip(progress[-1][2::2], progress[-1][3::2]))
+        self.assertEqual(last["best"], got[-1].split()[1], got)
+        moves = [l.split() for l in got if l.startswith("info sim move ")]
         self.assertTrue(moves, got)
         for m in moves:
-            keys = dict(zip(m[2::2], m[3::2]))
-            self.assertTrue(MOVE.match(m[1]), m)
-            self.assertTrue(0 <= float(keys["wp"]) <= 100 and int(keys["iters"]) > 0, m)
-        played = [l for l in live if l[0] == "played"]
-        self.assertEqual([l[1] for l in played], [got[-1].split()[1]], got)
-        self.assertTrue([l for l in live if l[0] == "stage"], got)
-        self.s.e.send("setoption name X-Crab-Live value 300")
+            keys = dict(zip(m[4::2], m[5::2]))
+            self.assertTrue(MOVE.match(m[3]), m)
+            self.assertTrue(0 <= float(keys["wp"]) <= 100 and int(keys["iters"]) > 0 and keys["leave"], m)
+        self.assertTrue([l for l in got if l.startswith("info x-crab-stage name ")], got)
+        # The protocol's own rules: who searches comes before any result, and
+        # an info line is a kind and then pairs.
+        who = [i for i, l in enumerate(got) if l.startswith("info string provenance ")]
+        first = next(i for i, l in enumerate(got) if l.startswith(("info sim ", "info infer ")))
+        self.assertLess(who[0], first, got)
+        for l in got:
+            if l.startswith("info ") and not l.startswith("info string "):
+                keys = l.split()[2::2]
+                self.assertTrue(len(l.split()) % 2 == 0 and all(re.match(r"[a-z][a-z0-9_-]*$", k) for k in keys), l)
+        # By default too, and never when told not to.
         got = self.s.go("auto movetime 1000", timeout=20)
-        self.assertTrue([l for l in got if l.startswith(head + "played ")], got)
-        self.s.e.send("setoption name X-Crab-Live value 0")
-        got = self.s.go("auto movetime 500", timeout=20)
-        self.assertFalse([l for l in got if l.startswith(head)], got)
-        refused = self.s.go("auto movetime 500 x-crab-live 5")
-        self.assertTrue(refused[-1].startswith("info string error bad-go x-crab-live"), refused)
-        analysis = self.s.go("sim movetime 500 x-crab-live 500", timeout=20)
-        self.assertIn("info string ignored x-crab-live", analysis)
+        self.assertTrue([l for l in got if l.startswith("info progress ")], got)
+        for quiet in ["go", "option"]:
+            if quiet == "option":
+                self.s.e.send("setoption name X-Crab-Interval value 0")
+            got = self.s.go("auto movetime 500" + (" x-crab-interval 0" if quiet == "go" else ""), timeout=20)
+            self.assertFalse([l for l in got if l.startswith(heads)], got)
+        # The names of 0.2.5.
+        got = self.s.go("auto movetime 500 x-crab-live 100", timeout=20)
+        self.assertTrue([l for l in got if l.startswith("info progress ")], got)
+        self.s.e.send("setoption name X-Crab-Live value 1000")
 
     def test_unknown_parameter_refuses_go(self):
         self.s.position(MIDGAME)
@@ -382,8 +390,8 @@ class Searches(unittest.TestCase):
         self.assertLess(time.monotonic() - t, 1.0)
 
     def test_auto_says_its_mode_and_plays(self):
-        # siu.md, Output: a game turn writes its mode first and its provenance
-        # at the end, before bestmove. After `isready` the player is loaded,
+        # siu.md, Output: a game turn writes its mode first, then its provenance
+        # before its results and bestmove. After `isready` the player is loaded,
         # so the turn is the player's own and not the still-loading fallback.
         # The position is a positive control that solves in milliseconds, so
         # the assertion holds on a loaded machine; static-fallback cases are

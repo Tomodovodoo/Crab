@@ -145,7 +145,7 @@ fn data_dir() -> Option<String> {
 /// A session's options as the command line gives them by default, on two
 /// threads: the rack model is bayesian.
 fn opts(dir: &str) -> Options {
-    Options { data: Some(dir.into()), lexicon: "NWL23".into(), threads: 2, rack_model: RackBelief::searched_default(), player: CHAMPION.into(), named: true, live: None, rest: Vec::new() }
+    Options { data: Some(dir.into()), lexicon: "NWL23".into(), threads: 2, rack_model: RackBelief::searched_default(), player: CHAMPION.into(), named: true, interval: super::siu::INTERVAL_MS, live: false, rest: Vec::new() }
 }
 
 /// `siu`, for a test about the player that searched a timed turn rather than
@@ -1269,7 +1269,8 @@ fn fuzzed_siu_input_never_panics_and_every_started_go_answers_once() {
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         let out = siu_piped(&refs);
         assert!(!out.contains("x-crab-internal"), "seed {seed}:\n{out}");
-        assert_eq!(count(&out, "info string provenance"), count(&out, "bestmove"), "seed {seed}:\n{out}");
+        // Or two: another player answered than the one that searched at first.
+        assert!(count(&out, "info string provenance") >= count(&out, "bestmove"), "seed {seed}:\n{out}");
     }
 }
 

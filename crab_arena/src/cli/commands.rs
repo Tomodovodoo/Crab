@@ -198,7 +198,7 @@ Exit code 3: a word list could not be had; 4: a network file.",
         example: "crab setup best",
     },
     Page { name: "", line: "For other programs", usage: "", options: "", example: "" },
-    Page { name: "siu", line: "the SIU 0.3 engine protocol on standard input and output", usage: "crab siu [--live [MS]]", options: "  --live [MS]               every game turn shows its moves, win chances and read of the\n                            opponent's tiles while it runs, each second unless given", example: "crab siu --live" },
+    Page { name: "siu", line: "the SIU 0.3 engine protocol on standard input and output", usage: "crab siu", options: "", example: "crab siu" },
     Page { name: "json", line: "one JSON command a line in, one JSON object a line out", usage: "crab json", options: "", example: "crab json" },
     Page { name: "bot", line: "the line protocol of match runners: mode time bag cgp", usage: "crab bot", options: "", example: "crab bot" },
 ];

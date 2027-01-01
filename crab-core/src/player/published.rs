@@ -76,6 +76,9 @@ pub struct Live {
     pub source: &'static str,
     pub rounds: u64,
     pub rows: Vec<Row>,
+    /// The samples of every table so far. A search that starts to count anew
+    /// adds to those before it.
+    pub nodes: u64,
     /// What the opponent may have kept, by the worlds weighed so far: the
     /// likeliest first, as shares of one, and how many leaves were weighed.
     pub leaves: Vec<(crate::Rack, f64)>,
@@ -90,6 +93,8 @@ pub struct Live {
 struct Watch {
     every: Duration,
     live: Live,
+    /// Of `live.nodes`, those of the tables before this one.
+    before: u64,
     table_at: Option<Instant>,
     leaves_at: Option<Instant>,
 }
@@ -137,7 +142,7 @@ impl Board {
     /// opponent's leave, for a caller that looks once in `every`: eight
     /// times as often, so that what it finds is fresh.
     pub fn watched(root: &View, every: Duration) -> Self {
-        Self { watch: Some(Mutex::new(Watch { every: every / 8, live: Live::default(), table_at: None, leaves_at: None })), ..Self::for_root(root) }
+        Self { watch: Some(Mutex::new(Watch { every: every / 8, live: Live::default(), before: 0, table_at: None, leaves_at: None })), ..Self::for_root(root) }
     }
 
     /// What a watched search has shown so far.
@@ -320,6 +325,12 @@ fn table_key(key: Key, source: &'static str, rounds: u64, rows: impl FnOnce() ->
         }
         let rows: Vec<Row> = rows().into_iter().filter(|r| r.samples > 0).collect();
         if !rows.is_empty() {
+            let sum = |rows: &[Row]| rows.iter().map(|r| r.samples).sum::<u64>();
+            let (old, new) = (sum(&w.live.rows), sum(&rows));
+            if new < old {
+                w.before += old;
+            }
+            w.live.nodes = w.before + new;
             (w.live.source, w.live.rounds, w.live.rows) = (source, rounds, rows);
             w.table_at = Some(Instant::now());
         }
@@ -548,6 +559,22 @@ mod tests {
             assert_eq!((held(), board.latest().map(|l| l.samples)), (None, Some(10)));
         });
         assert!(!answered() && answered_flag().is_none(), "only inside `with`");
+    }
+
+    #[test]
+    fn a_watched_board_counts_across_the_searches_of_a_turn() {
+        let root = view(1);
+        let row = |samples| Row { action: Action::Pass, score: 0, win: 0.5, samples, racing: true };
+        let board = Arc::new(Board::watched(&root, Duration::ZERO));
+        with(&board, || {
+            let mut nodes = Vec::new();
+            // The race goes on from the screen's samples; the finalists' are new.
+            for (source, n) in [("screen", 10), ("race", 30), ("race", 50), ("finalists", 4), ("finalists", 9)] {
+                table(&root, source, 1, || vec![row(n), row(n)]);
+                nodes.push(board.live().unwrap().nodes);
+            }
+            assert_eq!(nodes, [20, 60, 100, 108, 118]);
+        });
     }
 
     /// NWL23 from CRAB_KWG and CRAB_KLV, its word map built.

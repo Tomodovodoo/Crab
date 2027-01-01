@@ -25,11 +25,11 @@ All three intervals include 50%. [Full results and settings](docs/benchmarks.md#
 3. Type `hint` to see three moves, then `commit 1` to play the top choice.
 
 <details>
-<summary>Direct downloads · v0.2.5</summary>
+<summary>Direct downloads · v0.2.6</summary>
 
-- Windows · [x64](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.5/crab-v0.2.5-windows-x86_64.zip) · [x64 v3](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.5/crab-v0.2.5-windows-x86_64-v3.zip) · [CUDA](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.5/crab-v0.2.5-windows-x86_64-cuda.zip)
-- macOS · [Apple silicon](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.5/crab-v0.2.5-osx-arm64.zip)
-- Linux · [x64](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.5/crab-v0.2.5-linux-x86_64.zip) · [x64 v3](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.5/crab-v0.2.5-linux-x86_64-v3.zip) · [Arm64](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.5/crab-v0.2.5-linux-aarch64.zip) · [CUDA](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.5/crab-v0.2.5-linux-x86_64-cuda.zip)
+- Windows · [x64](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.6/crab-v0.2.6-windows-x86_64.zip) · [x64 v3](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.6/crab-v0.2.6-windows-x86_64-v3.zip) · [CUDA](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.6/crab-v0.2.6-windows-x86_64-cuda.zip)
+- macOS · [Apple silicon](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.6/crab-v0.2.6-osx-arm64.zip)
+- Linux · [x64](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.6/crab-v0.2.6-linux-x86_64.zip) · [x64 v3](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.6/crab-v0.2.6-linux-x86_64-v3.zip) · [Arm64](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.6/crab-v0.2.6-linux-aarch64.zip) · [CUDA](https://github.com/Tomodovodoo/Crab/releases/download/v0.2.6/crab-v0.2.6-linux-x86_64-cuda.zip)
 
 </details>
 
